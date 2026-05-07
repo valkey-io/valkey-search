@@ -161,3 +161,6 @@ target_link_libraries(valkey_utils_test PRIVATE intrusive_list)
 target_link_libraries(valkey_utils_test PRIVATE lru)
 target_link_libraries(valkey_utils_test PRIVATE segment_tree)
 finalize_test_flags(valkey_utils_test)
+
+# 8. Expr Test Suite
+add_subdirectory(expr)

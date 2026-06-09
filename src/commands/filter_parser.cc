@@ -395,6 +395,9 @@ absl::StatusOr<std::unique_ptr<query::Predicate>> FilterParser::ParseExpression(
         return UnexpectedChar(expression_, pos_ - 1);
       }
       VMSDK_ASSIGN_OR_RETURN(predicate, ParseExpression(level));
+      if (!predicate) {
+        return absl::InvalidArgumentError("Missing OR term");
+      }
       if (prev_predicate) {
         node_count_++;  // Count the ComposedPredicate Node
       }

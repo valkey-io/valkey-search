@@ -250,6 +250,9 @@ class IndexSchema : public KeyspaceEventSubscription,
                         vmsdk::ThreadPool::Priority priority,
                         absl::BlockingCounter *blocking_counter);
   void EnqueueMultiMutation(const InternedStringPtr &key);
+  // Drains the multi/exec queue on the calling thread, for when the mutations
+  // thread pool is suspended.
+  void ProcessMultiQueueInline();
 
   bool IsTrackedByAnyIndex(const InternedStringPtr &key) const;
   void SyncProcessMutation(ValkeyModuleCtx *ctx,

@@ -305,7 +305,10 @@ class IndexSchema : public KeyspaceEventSubscription,
     // Queries waiting for this mutation to complete
     std::vector<std::unique_ptr<query::SearchParameters>> waiting_queries;
     MutationSequenceNumber sequence_number{0};
-    std::vector<uint8_t> weighted_buffer;
+    // External charge for the queued attributes, transferred to the worker.
+    size_t weighted_memory{0};
+    // Allocate the legacy vector only on servers without external accounting.
+    std::unique_ptr<std::vector<uint8_t>> weighted_buffer;
     bool consume_in_progress{false};
     bool from_backfill{false};
     bool from_multi{false};
@@ -627,10 +630,25 @@ class IndexSchema : public KeyspaceEventSubscription,
                           float document_score = kDefaultDocumentScore)
       ABSL_LOCKS_EXCLUDED(mutated_records_mutex_);
 
-  size_t ComputeWeightedBufferSize(const MutatedAttributes &attributes) const;
+  size_t ComputeWeightedMemory(const MutatedAttributes &attributes) const;
+  void UpdateWeightedMemory(DocumentMutation &mutation, size_t memory)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutated_records_mutex_);
+
+  struct InFlightMutation {
+    explicit InFlightMutation(DocumentMutation &queued);
+    InFlightMutation(const InFlightMutation &) = delete;
+    InFlightMutation &operator=(const InFlightMutation &) = delete;
+    ~InFlightMutation();
+
+    MutatedAttributes attributes;
+
+   private:
+    const size_t weighted_memory_;
+    std::unique_ptr<std::vector<uint8_t>> weighted_buffer_;
+  };
 
   // REQUIRES: time_sliced_mutex_ held in write phase
-  std::optional<MutatedAttributes> ConsumeTrackedMutatedAttribute(
+  std::optional<InFlightMutation> ConsumeTrackedMutatedAttribute(
       const Key &key, bool first_time)
       ABSL_SHARED_LOCKS_REQUIRED(time_sliced_mutex_)
           ABSL_LOCKS_EXCLUDED(mutated_records_mutex_);
@@ -683,7 +701,8 @@ class IndexSchema : public KeyspaceEventSubscription,
   FRIEND_TEST(IndexSchemaFriendTest, ConsistencyTest);
   FRIEND_TEST(IndexSchemaFriendTest, FlatConsistencyTest);
   FRIEND_TEST(IndexSchemaFriendTest, MutatedAttributes);
-  FRIEND_TEST(IndexSchemaFriendTest, WeightedBuffer);
+  FRIEND_TEST(IndexSchemaFriendTest, WeightedMemoryAccounting);
+  FRIEND_TEST(IndexSchemaFriendTest, WeightedMemoryFallback);
   FRIEND_TEST(IndexSchemaFriendTest, WaitForContendedKeysWhileSuspended);
   FRIEND_TEST(IndexSchemaFriendTest, WaitForContendedKeysUntilApplied);
   FRIEND_TEST(IndexSchemaFriendTest, WaitForContendedKeysDeadlineWhileBlocked);

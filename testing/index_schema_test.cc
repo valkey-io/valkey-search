@@ -1918,7 +1918,7 @@ IndexSchema::MutatedAttributes CreateMutatedAttributes(
   return mutated_attributes;
 }
 
-TEST_F(IndexSchemaFriendTest, WeightedBuffer) {
+TEST_F(IndexSchemaFriendTest, WeightedMemoryAccounting) {
   // The IndexSchemaFriendTest fixture already has an HNSW index with alias
   // "hnsw_id". Add additional index types for testing.
   auto numeric_index =
@@ -1938,6 +1938,18 @@ TEST_F(IndexSchemaFriendTest, WeightedBuffer) {
   VMSDK_EXPECT_OK(
       index_schema->AddIndex("text_id", "text_identifier", text_index));
 
+  const auto baseline = test_external_memory_bytes.load();
+  // Vector storage can also charge external memory while preparing attributes.
+  auto track_record = [&](const InternedStringPtr &key,
+                          IndexSchema::MutatedAttributes &&attributes,
+                          int64_t expected_delta) {
+    const auto before = test_external_memory_bytes.load();
+    bool inserted = index_schema->TrackMutatedRecord(
+        nullptr, key, std::move(attributes), 0, false, false, false);
+    EXPECT_EQ(test_external_memory_bytes.load() - before, expected_delta);
+    return inserted;
+  };
+
   // Default weights: vector=130, text=550, numeric=430, tag=330
   // Test 1: New entry with vector data (HNSW index)
   {
@@ -1945,13 +1957,12 @@ TEST_F(IndexSchemaFriendTest, WeightedBuffer) {
     auto key1 = StringInternStore::Intern("weighted_key_1");
     auto mutated_attrs = CreateMutatedAttributes(
         attribute_identifier, vector_data, key1, hnsw_index.get());
-    EXPECT_TRUE(index_schema->TrackMutatedRecord(
-        nullptr, key1, std::move(mutated_attrs), 0, false, false, false));
+    EXPECT_TRUE(track_record(key1, std::move(mutated_attrs), 520));
     absl::MutexLock lock(&index_schema->mutated_records_mutex_);
     auto itr = index_schema->tracked_mutated_records_.find(key1);
     ASSERT_NE(itr, index_schema->tracked_mutated_records_.end());
     // 400 * 130 / 100 = 520
-    EXPECT_EQ(itr->second.weighted_buffer.size(), 520);
+    EXPECT_EQ(itr->second.weighted_memory, 520);
   }
 
   // Test 2: New entry with text data
@@ -1959,13 +1970,13 @@ TEST_F(IndexSchemaFriendTest, WeightedBuffer) {
     std::string text_data(200, 'a');  // 200 bytes
     auto mutated_attrs = CreateMutatedAttributes("text_id", text_data);
     auto key2 = StringInternStore::Intern("weighted_key_2");
-    EXPECT_TRUE(index_schema->TrackMutatedRecord(
-        nullptr, key2, std::move(mutated_attrs), 0, false, false, false));
+    EXPECT_TRUE(track_record(key2, std::move(mutated_attrs), 1100));
     absl::MutexLock lock(&index_schema->mutated_records_mutex_);
     auto itr = index_schema->tracked_mutated_records_.find(key2);
     ASSERT_NE(itr, index_schema->tracked_mutated_records_.end());
     // 200 * 550 / 100 = 1100
-    EXPECT_EQ(itr->second.weighted_buffer.size(), 1100);
+    EXPECT_EQ(itr->second.weighted_memory, 1100);
+    EXPECT_EQ(itr->second.weighted_buffer, nullptr);
   }
 
   // Test 3: New entry with numeric data
@@ -1973,13 +1984,12 @@ TEST_F(IndexSchemaFriendTest, WeightedBuffer) {
     std::string numeric_data(8, 'n');  // 8 bytes
     auto mutated_attrs = CreateMutatedAttributes("numeric_id", numeric_data);
     auto key3 = StringInternStore::Intern("weighted_key_3");
-    EXPECT_TRUE(index_schema->TrackMutatedRecord(
-        nullptr, key3, std::move(mutated_attrs), 0, false, false, false));
+    EXPECT_TRUE(track_record(key3, std::move(mutated_attrs), 34));
     absl::MutexLock lock(&index_schema->mutated_records_mutex_);
     auto itr = index_schema->tracked_mutated_records_.find(key3);
     ASSERT_NE(itr, index_schema->tracked_mutated_records_.end());
     // 8 * 430 / 100 = 34
-    EXPECT_EQ(itr->second.weighted_buffer.size(), 34);
+    EXPECT_EQ(itr->second.weighted_memory, 34);
   }
 
   // Test 4: New entry with tag data
@@ -1987,13 +1997,12 @@ TEST_F(IndexSchemaFriendTest, WeightedBuffer) {
     std::string tag_data(100, 't');  // 100 bytes
     auto mutated_attrs = CreateMutatedAttributes("tag_id", tag_data);
     auto key4 = StringInternStore::Intern("weighted_key_4");
-    EXPECT_TRUE(index_schema->TrackMutatedRecord(
-        nullptr, key4, std::move(mutated_attrs), 0, false, false, false));
+    EXPECT_TRUE(track_record(key4, std::move(mutated_attrs), 330));
     absl::MutexLock lock(&index_schema->mutated_records_mutex_);
     auto itr = index_schema->tracked_mutated_records_.find(key4);
     ASSERT_NE(itr, index_schema->tracked_mutated_records_.end());
     // 100 * 330 / 100 = 330
-    EXPECT_EQ(itr->second.weighted_buffer.size(), 330);
+    EXPECT_EQ(itr->second.weighted_memory, 330);
   }
 
   // Test 5: Null data contributes 0 to size
@@ -2002,40 +2011,48 @@ TEST_F(IndexSchemaFriendTest, WeightedBuffer) {
     mutated_attrs[attribute_identifier] =
         AttributeData(indexes::DeletionType::kRecord);
     auto key5 = StringInternStore::Intern("weighted_key_5");
-    EXPECT_TRUE(index_schema->TrackMutatedRecord(
-        nullptr, key5, std::move(mutated_attrs), 0, false, false, false));
+    EXPECT_TRUE(track_record(key5, std::move(mutated_attrs), 0));
     absl::MutexLock lock(&index_schema->mutated_records_mutex_);
     auto itr = index_schema->tracked_mutated_records_.find(key5);
     ASSERT_NE(itr, index_schema->tracked_mutated_records_.end());
-    EXPECT_EQ(itr->second.weighted_buffer.size(), 0);
+    EXPECT_EQ(itr->second.weighted_memory, 0);
   }
 
-  // Test 6: Buffer resize on attribute merge (update path)
+  // Test 6: Memory accounting update on attribute merge.
   {
     std::string initial_data(200, 'a');  // 200 bytes
     auto mutated_attrs = CreateMutatedAttributes("text_id", initial_data);
     auto key6 = StringInternStore::Intern("weighted_key_6");
-    EXPECT_TRUE(index_schema->TrackMutatedRecord(
-        nullptr, key6, std::move(mutated_attrs), 0, false, false, false));
+    EXPECT_TRUE(track_record(key6, std::move(mutated_attrs), 1100));
     {
       absl::MutexLock lock(&index_schema->mutated_records_mutex_);
       auto itr = index_schema->tracked_mutated_records_.find(key6);
       ASSERT_NE(itr, index_schema->tracked_mutated_records_.end());
       // 200 * 550 / 100 = 1100
-      EXPECT_EQ(itr->second.weighted_buffer.size(), 1100);
+      EXPECT_EQ(itr->second.weighted_memory, 1100);
     }
 
-    // Update with larger data — buffer should resize
+    // Update with larger data.
     std::string larger_data(500, 'b');  // 500 bytes
     auto mutated_attrs2 = CreateMutatedAttributes("text_id", larger_data);
-    EXPECT_FALSE(index_schema->TrackMutatedRecord(
-        nullptr, key6, std::move(mutated_attrs2), 0, false, false, false));
+    EXPECT_FALSE(track_record(key6, std::move(mutated_attrs2), 1650));
     {
       absl::MutexLock lock(&index_schema->mutated_records_mutex_);
       auto itr = index_schema->tracked_mutated_records_.find(key6);
       ASSERT_NE(itr, index_schema->tracked_mutated_records_.end());
       // 500 * 550 / 100 = 2750
-      EXPECT_EQ(itr->second.weighted_buffer.size(), 2750);
+      EXPECT_EQ(itr->second.weighted_memory, 2750);
+    }
+
+    // Update with smaller data: decrement the difference in external memory.
+    auto mutated_attrs3 = CreateMutatedAttributes("text_id", initial_data);
+    EXPECT_FALSE(track_record(key6, std::move(mutated_attrs3), -1650));
+    {
+      absl::MutexLock lock(&index_schema->mutated_records_mutex_);
+      auto itr = index_schema->tracked_mutated_records_.find(key6);
+      ASSERT_NE(itr, index_schema->tracked_mutated_records_.end());
+      // 200 * 550 / 100 = 1100
+      EXPECT_EQ(itr->second.weighted_memory, 1100);
     }
   }
 
@@ -2052,15 +2069,70 @@ TEST_F(IndexSchemaFriendTest, WeightedBuffer) {
     auto key7 = StringInternStore::Intern("weighted_key_7");
     auto mutated_attrs = CreateMutatedAttributes(attribute_identifier, data,
                                                  key7, hnsw_index.get());
-    EXPECT_TRUE(index_schema->TrackMutatedRecord(
-        nullptr, key7, std::move(mutated_attrs), 0, false, false, false));
+    EXPECT_TRUE(track_record(key7, std::move(mutated_attrs), 800));
     {
       absl::MutexLock lock(&index_schema->mutated_records_mutex_);
       auto itr = index_schema->tracked_mutated_records_.find(key7);
       ASSERT_NE(itr, index_schema->tracked_mutated_records_.end());
       // 400 * 200 / 100 = 800
-      EXPECT_EQ(itr->second.weighted_buffer.size(), 800);
+      EXPECT_EQ(itr->second.weighted_memory, 800);
     }
+  }
+
+  // A new mutation for the same key only changes the queued charge. Dropping
+  // the schema releases queued work while the worker still owns its batch.
+  {
+    vmsdk::WriterMutexLock lock(&index_schema->GetTimeSlicedMutex());
+    auto key6 = StringInternStore::Intern("weighted_key_6");
+    auto in_flight = index_schema->ConsumeTrackedMutatedAttribute(key6, true);
+    ASSERT_TRUE(in_flight.has_value());
+    EXPECT_FALSE(track_record(key6, CreateMutatedAttributes("text_id", ""), 0));
+    EXPECT_FALSE(
+        track_record(key6, CreateMutatedAttributes("text_id", "xx"), 11));
+    index_schema->MarkAsDestructing();
+    EXPECT_EQ(test_external_memory_bytes.load() - baseline, 1100);
+  }
+  EXPECT_EQ(test_external_memory_bytes.load(), baseline);
+}
+
+TEST_F(IndexSchemaFriendTest, WeightedMemoryFallback) {
+  const auto incr = ValkeyModule_IncrExternalMemory;
+  const auto decr = ValkeyModule_DecrExternalMemory;
+  absl::Cleanup restore = [=] {
+    ValkeyModule_IncrExternalMemory = incr;
+    ValkeyModule_DecrExternalMemory = decr;
+  };
+  const auto baseline = test_external_memory_bytes.load();
+  for (const auto &[have_incr, have_decr] :
+       {std::pair{false, false}, {true, false}, {false, true}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "incr=" << have_incr << " decr=" << have_decr);
+    ValkeyModule_IncrExternalMemory = have_incr ? incr : nullptr;
+    ValkeyModule_DecrExternalMemory = have_decr ? decr : nullptr;
+
+    absl::MutexLock lock(&index_schema->mutated_records_mutex_);
+    IndexSchema::DocumentMutation queued;
+    queued.attributes.emplace();
+    index_schema->UpdateWeightedMemory(queued, 0);
+    EXPECT_EQ(queued.weighted_buffer, nullptr);
+    index_schema->UpdateWeightedMemory(queued, 64);
+    index_schema->UpdateWeightedMemory(queued, 256);
+    ASSERT_NE(queued.weighted_buffer, nullptr);
+    EXPECT_EQ(queued.weighted_memory, 0u);
+    EXPECT_EQ(queued.weighted_buffer->size(), 256u);
+    const auto *buffer = queued.weighted_buffer->data();
+    index_schema->UpdateWeightedMemory(queued, 32);
+    EXPECT_EQ(queued.weighted_buffer->size(), 32u);
+    EXPECT_EQ(queued.weighted_buffer->data(), buffer);
+    {
+      IndexSchema::InFlightMutation in_flight(queued);
+      EXPECT_EQ(queued.weighted_buffer, nullptr);
+      EXPECT_EQ(queued.weighted_memory, 0u);
+      index_schema->UpdateWeightedMemory(queued, 256);
+      ASSERT_NE(queued.weighted_buffer, nullptr);
+      EXPECT_NE(queued.weighted_buffer->data(), buffer);
+    }
+    EXPECT_EQ(test_external_memory_bytes.load(), baseline);
   }
 }
 
@@ -2090,14 +2162,15 @@ TEST_F(IndexSchemaFriendTest, MutatedAttributesSanity) {
       attribute_identifier, data_ptr, key, hnsw_index.get());
   EXPECT_FALSE(index_schema->TrackMutatedRecord(
       nullptr, key, std::move(mutated_attributes_4), 0, false, false, false));
-  consumed_data = index_schema->ConsumeTrackedMutatedAttribute(key, true);
-  EXPECT_FALSE(consumed_data.has_value());
+  EXPECT_FALSE(
+      index_schema->ConsumeTrackedMutatedAttribute(key, true).has_value());
   EXPECT_EQ(index_schema->GetMutatedRecordsSize(), 1);
-  consumed_data = index_schema->ConsumeTrackedMutatedAttribute(key, false);
-  EXPECT_TRUE(consumed_data.has_value());
+  consumed_data.reset();
+  EXPECT_TRUE(
+      index_schema->ConsumeTrackedMutatedAttribute(key, false).has_value());
   EXPECT_EQ(index_schema->GetMutatedRecordsSize(), 1);
-  consumed_data = index_schema->ConsumeTrackedMutatedAttribute(key, false);
-  EXPECT_FALSE(consumed_data.has_value());
+  EXPECT_FALSE(
+      index_schema->ConsumeTrackedMutatedAttribute(key, false).has_value());
   EXPECT_EQ(index_schema->GetMutatedRecordsSize(), 0);
 }
 
@@ -2175,25 +2248,26 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
     auto consumed_data =
         index_schema->ConsumeTrackedMutatedAttribute(key, true);
     ASSERT_TRUE(consumed_data.has_value());
-    ASSERT_FALSE(consumed_data->empty());
+    ASSERT_FALSE(consumed_data->attributes.empty());
     indexes::VectorRecord consumed_vector;
     absl::string_view data_view;
     if (!data_ptr.empty()) {
-      EXPECT_TRUE(consumed_data->begin()->second.IsVector());
-      consumed_vector = consumed_data->begin()->second.ConsumeVector();
+      EXPECT_TRUE(consumed_data->attributes.begin()->second.IsVector());
+      consumed_vector =
+          consumed_data->attributes.begin()->second.ConsumeVector();
       ASSERT_NE(consumed_vector, nullptr);
       data_view = absl::string_view(consumed_vector.GetRawVector(),
                                     dimensions * sizeof(float));
     } else {
-      EXPECT_TRUE(consumed_data->begin()->second.IsNull());
+      EXPECT_TRUE(consumed_data->attributes.begin()->second.IsNull());
     }
-    VLOG(1) << "consumed_data size: " << consumed_data->size();
+    VLOG(1) << "consumed_data size: " << consumed_data->attributes.size();
     EXPECT_EQ(data_view, data_ptr);
     EXPECT_EQ(index_schema->GetMutatedRecordsSize(), 1);
     if (!track_before_consumption_data_ptr.empty()) {
       VLOG(1) << "before consumed_data due to "
                  "track_before_consumption_data_ptr not empty: "
-              << consumed_data->size();
+              << consumed_data->attributes.size();
       auto consumed_data =
           index_schema->ConsumeTrackedMutatedAttribute(key, false);
       EXPECT_FALSE(consumed_data.has_value());
@@ -2213,16 +2287,17 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
       auto consumed_data =
           index_schema->ConsumeTrackedMutatedAttribute(key, false);
       ASSERT_TRUE(consumed_data.has_value());
-      ASSERT_FALSE(consumed_data->empty());
-      EXPECT_TRUE(consumed_data->begin()->second.IsVector());
-      auto consumed_vector2 = consumed_data->begin()->second.ConsumeVector();
+      ASSERT_FALSE(consumed_data->attributes.empty());
+      EXPECT_TRUE(consumed_data->attributes.begin()->second.IsVector());
+      auto consumed_vector2 =
+          consumed_data->attributes.begin()->second.ConsumeVector();
       ASSERT_NE(consumed_vector2, nullptr);
       absl::string_view data_view2(consumed_vector2.GetRawVector(),
                                    dimensions * sizeof(float));
       EXPECT_EQ(data_view2, track_after_consumption_data_ptr);
     }
-    consumed_data = index_schema->ConsumeTrackedMutatedAttribute(key, false);
-    EXPECT_FALSE(consumed_data.has_value());
+    EXPECT_FALSE(
+        index_schema->ConsumeTrackedMutatedAttribute(key, false).has_value());
     EXPECT_EQ(index_schema->GetMutatedRecordsSize(), 0);
     WaitWorkerTasksAreCompleted(mutations_thread_pool);
   };

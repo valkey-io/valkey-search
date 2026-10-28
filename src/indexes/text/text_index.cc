@@ -15,6 +15,7 @@
 #include "absl/synchronization/mutex.h"
 #include "libstemmer.h"
 #include "src/valkey_search_options.h"
+#include "vmsdk/src/debug.h"
 #include "vmsdk/src/memory_allocation.h"
 namespace valkey_search::indexes::text {
 
@@ -335,12 +336,20 @@ void TextIndexSchema::DeleteKeyData(const InternedStringPtr &key) {
     iter.Next();
   }
 
+  BACKGROUND_PAUSEPOINT("delete_key_data_stem_update");
   if (!empty_words.empty() && stem_text_field_mask_) {
     absl::WriterMutexLock stem_lock(&stem_tree_mutex_);
     for (const auto &word : empty_words) {
       std::string stem(word);
       lexer_.StemWordInPlace(stem, lexer_.GetStemmer(), min_stem_size_);
       if (stem != word) {
+        {
+          // Another key may have re-added the word concurrently; keep it.
+          absl::ReaderMutexLock tree_read(&text_index_mutex_);
+          if (text_index_->GetPrefix().FindPostingsTarget(word)) {
+            continue;
+          }
+        }
         auto stem_remove_fn = CreateSimpleTargetMutateFn<StemParents>(
             [&word](InvasivePtr<StemParents> existing) {
               // The term may not exist in the stem tree if it was only present

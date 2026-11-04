@@ -133,8 +133,12 @@ absl::StatusOr<std::shared_ptr<VectorHNSW<T>>> VectorHNSW<T>::LoadFromRDB(
           ++keys_changed_since_save;
         }
       }
-      return VectorRecord::Construct(
-          vector_data, 1.0f, static_cast<FixedSizeAllocator *>(allocator));
+      // For normalized indexes, tombstones are saved already normalized (see
+      // AlgoDeleteRecord), so restore them with a reciprocal magnitude of
+      // exactly 1.0; the HNSW distance path relies on this invariant. For
+      // other indexes the magnitude is not used.
+      return VectorRecord::Construct<MagnitudeT>(vector_data, MagnitudeT{1},
+                                                 allocator);
     };
     VMSDK_RETURN_IF_ERROR(index->algo_->LoadIndex(
         input, index->space_.get(), vector_index_proto.initial_cap(),
@@ -170,9 +174,8 @@ absl::Status VectorHNSW<T>::AddRecordImpl(uint64_t internal_id,
     try {
       absl::ReaderMutexLock lock(&resize_mutex_);
 
-      algo_->addPoint(QueryVector(vector_record, GetVectorDataSize(),
-                                  normalize_, GetVectorDataType()),
-                      internal_id, algo_->allow_replace_deleted_);
+      algo_->addPoint(Query(vector_record), internal_id,
+                      algo_->allow_replace_deleted_);
       return absl::OkStatus();
     } catch (const std::exception &e) {
       std::string error_msg = e.what();
@@ -281,10 +284,11 @@ absl::Status VectorHNSW<T>::AlgoDeleteRecord(uint64_t label) {
     // copy, so that it does not keep a vector shared with others busy.
     const auto &stored_record = algo_->GetDataByInternalId(*hnsw_internal_id);
     if (stored_record.RefCount() > 1) {
-      auto vector_record = VectorRecord::Construct(
+      auto vector_record = VectorRecord::Construct<MagnitudeT>(
           absl::string_view(stored_record.GetRawVector(), GetVectorDataSize()),
           stored_record.GetReciprocalMagnitude(), GetVectorAllocator());
-      algo_->SetDataByInternalId(*hnsw_internal_id, std::move(vector_record));
+      algo_->SetDataByInternalId(*hnsw_internal_id,
+                                 StoredVector(std::move(vector_record)));
     }
     algo_->markDeletedInternal(*hnsw_internal_id);
     return absl::OkStatus();
@@ -297,8 +301,9 @@ absl::Status VectorHNSW<T>::AlgoDeleteRecord(uint64_t label) {
 
   absl::string_view norm_view(norm_record.data(), norm_record.size());
   auto vector_record =
-      VectorRecord::Construct(norm_view, 1.0f, GetVectorAllocator());
-  algo_->SetDataByInternalId(*hnsw_internal_id, std::move(vector_record));
+      VectorRecord::Construct<MagnitudeT>(norm_view, 1, GetVectorAllocator());
+  algo_->SetDataByInternalId(*hnsw_internal_id,
+                             StoredVector(std::move(vector_record)));
   algo_->markDeletedInternal(*hnsw_internal_id);
   return absl::OkStatus();
 }
@@ -309,9 +314,8 @@ absl::Status VectorHNSW<T>::ModifyRecordImpl(uint64_t internal_id,
   try {
     absl::ReaderMutexLock lock(&resize_mutex_);
     // addPoint() routes an existing label to an in-place update.
-    algo_->addPoint(QueryVector(vector_record, GetVectorDataSize(), normalize_,
-                                GetVectorDataType()),
-                    internal_id, /*replace_deleted=*/false);
+    algo_->addPoint(Query(vector_record), internal_id,
+                    /*replace_deleted=*/false);
   } catch (const std::exception &e) {
     DCHECK(false) << "Unexpected error while modifying a record: " << e.what();
     ++Metrics::GetStats().hnsw_modify_exceptions_cnt;
@@ -339,19 +343,16 @@ absl::Status VectorHNSW<T>::RemoveRecordImpl(uint64_t internal_id) {
 
 namespace {
 
-// Compute the range traversal shell outside float arithmetic: FLT_MAX with
-// even the default epsilon overflows in float. GetSearchEpsilon() keeps epsilon
-// finite, and the double product of two finite floats cannot overflow double.
-float ComputeRangeShell(float radius, float epsilon) {
-  CHECK(!scoring::IsNaN(radius));
-  CHECK(!scoring::IsInf(radius));
-  CHECK(!scoring::IsNaN(epsilon));
-  CHECK(!scoring::IsInf(epsilon));
-  const double shell =
-      static_cast<double>(radius) * (1.0 + static_cast<double>(epsilon));
-  constexpr float kMaxShell = std::numeric_limits<float>::max();
-  return shell >= static_cast<double>(kMaxShell) ? kMaxShell
-                                                 : static_cast<float>(shell);
+// Compute the shell in at least double precision and saturate before the
+// multiplication if it would exceed the distance type's finite range.
+template <typename DistanceT>
+DistanceT ComputeRangeShell(DistanceT radius, float epsilon) {
+  const double factor = 1.0 + static_cast<double>(epsilon);
+  constexpr DistanceT kMaxShell = std::numeric_limits<DistanceT>::max();
+  if (radius >= static_cast<double>(kMaxShell) / factor) {
+    return kMaxShell;
+  }
+  return static_cast<DistanceT>(radius * factor);
 }
 
 // Stop condition of the HNSW range traversal. A node is expanded while it is
@@ -364,12 +365,13 @@ float ComputeRangeShell(float radius, float epsilon) {
 // immediately stops the current adjacency scan. Seeing `max_results` results
 // within the shell without that witness requests a bounded exact fallback from
 // SearchRange.
-class RangeStopCondition : public hnswlib::BaseSearchStopCondition<float> {
+template <typename DistanceT>
+class RangeStopCondition : public hnswlib::BaseSearchStopCondition<DistanceT> {
  public:
   // `ef_cap` bounds the beam independently of `max_results`, so a planner
   // probe with a small result cap still walks with the query's EF_RUNTIME.
-  RangeStopCondition(float shell, float radius, bool normalize, size_t ef,
-                     size_t max_results, size_t ef_cap)
+  RangeStopCondition(DistanceT shell, DistanceT radius, bool normalize,
+                     size_t ef, size_t max_results, size_t ef_cap)
       : shell_(shell),
         radius_(radius),
         normalize_(normalize),
@@ -380,7 +382,7 @@ class RangeStopCondition : public hnswlib::BaseSearchStopCondition<float> {
     CHECK(!scoring::IsInf(shell_));
   }
 
-  bool observe_distance(float dist) override {
+  bool observe_distance(DistanceT dist) override {
     if (!scoring::IsNaN(dist) && !(normalize_ && scoring::IsInf(dist))) {
       return false;
     }
@@ -388,7 +390,7 @@ class RangeStopCondition : public hnswlib::BaseSearchStopCondition<float> {
     return true;
   }
 
-  bool observe_result(float dist) override {
+  bool observe_result(DistanceT dist) override {
     if (dist <= shell_) {
       ++shell_results_seen_;
     }
@@ -400,7 +402,7 @@ class RangeStopCondition : public hnswlib::BaseSearchStopCondition<float> {
   }
 
   void add_point_to_result(hnswlib::labeltype, const void *,
-                           float dist) override {
+                           DistanceT dist) override {
     ++num_results_;
     if (dist <= shell_) {
       return;
@@ -413,10 +415,11 @@ class RangeStopCondition : public hnswlib::BaseSearchStopCondition<float> {
     }
   }
   void remove_point_from_result(hnswlib::labeltype, const void *,
-                                float) override {
+                                DistanceT) override {
     --num_results_;
   }
-  bool should_stop_search(float candidate_dist, float lower_bound) override {
+  bool should_stop_search(DistanceT candidate_dist,
+                          DistanceT lower_bound) override {
     if (requires_exact_fallback_) {
       return true;
     }
@@ -429,7 +432,8 @@ class RangeStopCondition : public hnswlib::BaseSearchStopCondition<float> {
     return candidate_dist > shell_ && EfFull() &&
            candidate_dist > nearest_.top();
   }
-  bool should_consider_candidate(float dist, float lower_bound) override {
+  bool should_consider_candidate(DistanceT dist,
+                                 DistanceT lower_bound) override {
     if (dist <= radius_) {
       return true;
     }
@@ -440,7 +444,7 @@ class RangeStopCondition : public hnswlib::BaseSearchStopCondition<float> {
   }
   bool should_remove_extra() override { return num_results_ > max_fetched_; }
   void filter_results(
-      std::vector<std::pair<float, hnswlib::labeltype>> &results) override {
+      std::vector<std::pair<DistanceT, hnswlib::labeltype>> &results) override {
     while (!results.empty() && results.back().first > shell_) {
       results.pop_back();
     }
@@ -455,8 +459,8 @@ class RangeStopCondition : public hnswlib::BaseSearchStopCondition<float> {
   // may fold comparisons with an infinite constant.
   bool EfFull() const { return nearest_.size() >= ef_; }
 
-  const float shell_;
-  const float radius_;
+  const DistanceT shell_;
+  const DistanceT radius_;
   const bool normalize_;
   const size_t ef_;
   const size_t max_results_;
@@ -470,7 +474,8 @@ class RangeStopCondition : public hnswlib::BaseSearchStopCondition<float> {
   size_t matching_results_seen_{0};
   bool requires_exact_fallback_{false};
   bool truncated_{false};
-  std::priority_queue<float> nearest_;  // The ef nearest distances, max on top.
+  std::priority_queue<DistanceT>
+      nearest_;  // The ef nearest distances, max on top.
 };
 
 }  // namespace
@@ -486,17 +491,15 @@ absl::StatusOr<std::vector<Neighbor>> VectorHNSW<T>::Search(
         query.size(), ") does not match index's expected size (",
         dimensions_ * GetDataTypeSize(), ")."));
   }
-  float reciprocal_magnitude =
+  MagnitudeT reciprocal_magnitude =
       normalize_ ? CalcReciprocalMagnitude(
                        reinterpret_cast<const T *>(query.data()), dimensions_)
                  : kDefaultMagnitude;
   try {
     CancelCondition cancel_condition(cancellation_token);
     // Query vectors are short-lived; keep them out of the index allocator.
-    VectorRecord query_record =
-        VectorRecord::Construct(query, reciprocal_magnitude, nullptr);
-    QueryVector embedding(query_record, query.size(), normalize_,
-                          GetVectorDataType());
+    Query embedding(VectorRecord::Construct<MagnitudeT>(
+        query, reciprocal_magnitude, nullptr));
     auto res = algo_->searchKnn(embedding, count, ef_runtime, filter.get(),
                                 &cancel_condition);
     if (!enable_partial_results && cancellation_token->IsCancelled()) {
@@ -514,8 +517,9 @@ template <typename T>
 absl::StatusOr<RangeResult> VectorHNSW<T>::SearchRange(
     absl::string_view query, const RangeQuery &range,
     cancel::Token &cancellation_token) {
-  VMSDK_ASSIGN_OR_RETURN(const float radius,
+  VMSDK_ASSIGN_OR_RETURN(const double validated_radius,
                          this->ValidateRangeSearchInputs(query, range));
+  const DistanceT radius = this->RangeRadius(validated_radius);
   const size_t configured_cap = static_cast<size_t>(
       options::GetMaxNonVectorSearchResultsFetched().GetValue());
   const size_t max_candidates = RangeResultLimit(range, configured_cap);
@@ -539,24 +543,21 @@ absl::StatusOr<RangeResult> VectorHNSW<T>::SearchRange(
   }
 
   auto nq = this->NormalizeQueryIfNeeded(query);
-  float reciprocal_magnitude =
-      this->normalize_
-          ? CalcReciprocalMagnitude(nq.view, this->GetVectorDataType())
-          : kDefaultMagnitude;
+  const MagnitudeT reciprocal_magnitude =
+      this->QueryReciprocalMagnitude(nq.view);
 
   // The traversal also expands nodes within radius * (1 + epsilon), so paths
   // that leave the ball briefly near its boundary are still followed; only keys
   // within the radius are emitted. Distances are in the radius's own space for
   // every metric (squared for L2).
   // Query vectors are short-lived; keep them out of the index allocator.
-  QueryVector embedding(
-      VectorRecord::Construct(nq.view, reciprocal_magnitude, nullptr),
-      nq.view.size(), normalize_, GetVectorDataType());
-  std::vector<std::pair<float, hnswlib::labeltype>> raw_results;
-  RangeStopCondition stop_condition(ComputeRangeShell(radius, range.epsilon),
-                                    radius, normalize_,
-                                    range.ef_runtime.value_or(GetEfRuntime()),
-                                    max_candidates, configured_cap);
+  Query embedding(VectorRecord::Construct<MagnitudeT>(
+      nq.view, reciprocal_magnitude, nullptr));
+  std::vector<std::pair<DistanceT, hnswlib::labeltype>> raw_results;
+  RangeStopCondition<DistanceT> stop_condition(
+      ComputeRangeShell(radius, range.epsilon), radius, normalize_,
+      range.ef_runtime.value_or(GetEfRuntime()), max_candidates,
+      configured_cap);
   try {
     CancelCondition cancel_condition(cancellation_token);
     raw_results = algo_->searchStopConditionClosest(
@@ -588,7 +589,7 @@ absl::StatusOr<RangeResult> VectorHNSW<T>::SearchRange(
   // radius and ranks last, so filter_results has already trimmed it; an IP
   // -inf is an ordinary distance, within every radius.
   for (const auto &[dist, label] : raw_results) {
-    const float clamped_dist = this->ClampCosineDistance(dist);
+    const DistanceT clamped_dist = this->ClampCosineDistance(dist);
     if (clamped_dist > radius) {
       continue;
     }
@@ -633,9 +634,9 @@ void VectorHNSW<T>::ToProtoImpl(
 }
 
 template <typename T>
-float VectorHNSW<T>::ComputeDistance(absl::string_view query,
-                                     const VectorRecord &vector_record,
-                                     float query_magnitude) const {
+typename VectorHNSW<T>::DistanceT VectorHNSW<T>::ComputeDistance(
+    absl::string_view query, const VectorRecord &vector_record,
+    MagnitudeT query_magnitude) const {
   return algo_->fstdistfunc_(query.data(), vector_record.GetRawVector(),
                              algo_->dist_func_param_, query_magnitude);
 }

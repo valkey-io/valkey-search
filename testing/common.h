@@ -251,9 +251,8 @@ class MockIndex : public indexes::VectorBase {
     return p;
   }
   indexes::VectorRecord GetVector(uint64_t) const override { return {}; }
-  float ComputeDistance(absl::string_view, const indexes::VectorRecord &,
-                        float) const override {
-    return 0.0f;
+  std::vector<char> NormalizeVectorForRDB(absl::string_view) const override {
+    return {};
   }
   std::optional<hnswlib::tableint> GetAlgoIdLockFree(uint64_t) const override {
     return std::nullopt;
@@ -261,8 +260,9 @@ class MockIndex : public indexes::VectorBase {
   data_model::VectorDataType GetVectorDataType() const override {
     return data_model::VECTOR_DATA_TYPE_FLOAT32;
   }
-  float ComputeReciprocalMagnitude(absl::string_view) const override {
-    return 1.0f;
+  indexes::VectorRecord ConstructRecord(absl::string_view record,
+                                        Allocator *allocator) const override {
+    return indexes::VectorRecord::Construct(record, 1.0f, allocator);
   }
   vmsdk::UniqueValkeyString NormalizeStringAttribute(
       vmsdk::UniqueValkeyString attribute) const override {
@@ -278,6 +278,22 @@ class MockIndex : public indexes::VectorBase {
                                                    const indexes::RangeQuery &,
                                                    cancel::Token &) override {
     return indexes::RangeResult{};
+  }
+  absl::StatusOr<std::optional<double>> IsWithinVectorRange(
+      const InternedStringPtr &, absl::string_view, double) const override {
+    return std::nullopt;
+  }
+  absl::StatusOr<std::optional<double>> RecomputeRangeDistance(
+      absl::string_view, absl::string_view, double) const override {
+    return std::nullopt;
+  }
+  absl::StatusOr<double> RecomputeDistance(absl::string_view,
+                                           absl::string_view) const override {
+    return 0.0;
+  }
+  std::unique_ptr<NearestKeys> CreateNearestKeys(absl::string_view,
+                                                 uint64_t) override {
+    return nullptr;
   }
 };
 

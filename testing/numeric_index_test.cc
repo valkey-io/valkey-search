@@ -82,6 +82,29 @@ TEST_F(NumericIndexTest, SimpleAddModifyRemove) {
   EXPECT_FALSE(index.ModifyRecord("key5", "aaa").value());
 }
 
+TEST_F(NumericIndexTest, RejectsEveryNaNSpelling) {
+  const std::vector<std::string> nans = {"nan",  "NaN",    "-nan", "+nan",
+                                         "-NaN", "nan(1)", " nan", "nan "};
+  for (size_t i = 0; i < nans.size(); ++i) {
+    const std::string key = "add_" + std::to_string(i);
+    EXPECT_FALSE(index.AddRecord(key, nans[i]).value()) << nans[i];
+    EXPECT_FALSE(index.IsTracked(key)) << nans[i];
+  }
+  for (size_t i = 0; i < nans.size(); ++i) {
+    const std::string key = "mod_" + std::to_string(i);
+    EXPECT_TRUE(index.AddRecord(key, "1").value());
+    EXPECT_FALSE(index.ModifyRecord(key, nans[i]).value()) << nans[i];
+    EXPECT_FALSE(index.IsTracked(key)) << nans[i];
+  }
+}
+
+TEST_F(NumericIndexTest, AcceptsInfinities) {
+  EXPECT_TRUE(index.AddRecord("pos", "inf").value());
+  EXPECT_TRUE(index.AddRecord("neg", "-inf").value());
+  EXPECT_TRUE(index.IsTracked("pos"));
+  EXPECT_TRUE(index.IsTracked("neg"));
+}
+
 TEST_F(NumericIndexTest, SimpleAddModifyRemove1) {
   VMSDK_EXPECT_OK(index.AddRecord("key1", "1.5"));
   VMSDK_EXPECT_OK(index.AddRecord("key2", "2.0"));

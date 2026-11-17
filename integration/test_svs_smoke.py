@@ -884,17 +884,22 @@ class TestSVSVamanaDebugMode(ValkeySearchTestCaseDebugMode):
         )
         assert _v_index(client, index)["algorithm"]["memory_bytes"] == 0
 
+        def memory_bytes():
+            return _v_index(client, index)["algorithm"]["memory_bytes"]
+
         def add(start, n):
             for i in range(start, start + n):
                 client.hset(f"{prefix}{i}",
                             mapping={"v": _fp32([float(i + 1), 1.0, 0.0, 0.0])})
             waiters.wait_for_equal(
                 lambda: _v_index(client, index)["size"], start + n, timeout=30)
-            return _v_index(client, index)["algorithm"]["memory_bytes"]
 
-        small = add(0, 10)
-        assert small > 0
-        assert add(10, 1000) > small
+        # FT.INFO refreshes memory_bytes in the background, so poll it.
+        add(0, 10)
+        waiters.wait_for_true(lambda: memory_bytes() > 0, timeout=30)
+        small = memory_bytes()
+        add(10, 1000)
+        waiters.wait_for_true(lambda: memory_bytes() > small, timeout=30)
 
     def test_info_counts_svs_vector_field(self):
         """An SVS_VAMANA field is counted in number_of_vector_attributes and

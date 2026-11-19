@@ -719,8 +719,9 @@ TEST(SchemaManagerValidateMetadataTest, ChecksIdAgainstContents) {
   // Pre-9.0 entries have no db_num and a bare-name id.
   VMSDK_EXPECT_OK(
       SchemaManager::ValidateMetadata("idx", pack("idx", std::nullopt)));
-  // A db-0 name that looks like a db prefix is stored unencoded.
-  VMSDK_EXPECT_OK(SchemaManager::ValidateMetadata("{5}idx", pack("{5}idx", 0)));
+  // A db-0 name that looks like a db prefix is stored under "{0}".
+  VMSDK_EXPECT_OK(
+      SchemaManager::ValidateMetadata("{0}{5}idx", pack("{5}idx", 0)));
 
   EXPECT_EQ(code("{3}idx", pack("other", 3)),
             absl::StatusCode::kInvalidArgument);

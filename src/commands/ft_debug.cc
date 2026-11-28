@@ -411,8 +411,8 @@ absl::Status FTDebugCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   } else if (keyword == "LIST_CONFIGS") {
     return ListConfigsCmd(ctx, itr);
   } else {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Unknown subcommand: ", keyword, " try HELP subcommand"));
+    return absl::InvalidArgumentError(
+        absl::StrCat("Unknown subcommand: ", keyword, " try HELP subcommand"));
   }
 }
 

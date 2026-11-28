@@ -221,18 +221,31 @@ TEST_F(FTCursorTest, IndexRemovalDiscardsCursors) {
 TEST_F(FTCursorTest, CursorOfAReplacedIndexIsDiscarded) {
   // A cursor whose index is no longer the one registered under its name is
   // discarded by READ and DEL alike, rather than checked against, or read
-  // through, the index now holding that name.
-  for (auto subcommand : {"READ", "DEL"}) {
-    std::atomic<bool> destroyed{false};
-    auto id = CursorTable::Instance().Insert(
-        std::make_unique<FakeCursor>(5, "idx", std::weak_ptr<IndexSchema>{},
-                                     CursorOptions{}, &destroyed),
-        0, absl::Now());
-    auto status = Run(absl::StrCat("FT.CURSOR ", subcommand, " idx ", id));
-    EXPECT_EQ(status.code(), absl::StatusCode::kNotFound) << subcommand;
-    EXPECT_EQ(fake_ctx_.reply_capture.GetReply(), "") << subcommand;
-    EXPECT_TRUE(destroyed) << subcommand;
-    EXPECT_EQ(CursorTable::Instance().Size(), 0) << subcommand;
+  // through, the index now holding that name. The cursor's own index may be
+  // gone, or still alive (e.g. held by a query that was running when it was
+  // replaced) while a different index is registered under its name.
+  auto replaced = GetIndex("idx");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(0, "idx"));
+  CreateIndex("idx", 0);
+  ASSERT_NE(GetIndex("idx"), replaced);
+  struct {
+    std::string name;
+    std::weak_ptr<IndexSchema> index;
+  } cases[] = {{"expired", {}}, {"replaced", replaced}};
+  for (const auto &c : cases) {
+    for (std::string subcommand : {"READ", "DEL"}) {
+      const auto label = c.name + " " + subcommand;
+      std::atomic<bool> destroyed{false};
+      auto id = CursorTable::Instance().Insert(
+          std::make_unique<FakeCursor>(5, "idx", c.index, CursorOptions{},
+                                       &destroyed),
+          0, absl::Now());
+      auto status = Run(absl::StrCat("FT.CURSOR ", subcommand, " idx ", id));
+      EXPECT_EQ(status.code(), absl::StatusCode::kNotFound) << label;
+      EXPECT_EQ(fake_ctx_.reply_capture.GetReply(), "") << label;
+      EXPECT_TRUE(destroyed) << label;
+      EXPECT_EQ(CursorTable::Instance().Size(), 0) << label;
+    }
   }
 }
 

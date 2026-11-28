@@ -14,7 +14,7 @@ from valkey_search_test_case import (
 )
 from valkeytestframework.conftest import resource_port_tracker
 from valkeytestframework.util import waiters
-from utils import IndexingTestHelper
+from utils import IndexingTestHelper, run_in_thread
 
 QUERY = "@price:[-inf inf]"
 NUM_DOCS = 5
@@ -456,6 +456,40 @@ class TestCursorReadDefaultCount(ValkeySearchTestCaseBase):
         batch, cursor = aggregate(client)
         assert len(prices(batch)) == NUM_DOCS
         assert cursor == 0
+
+
+class TestCursorIndexReplacedDuringQuery(ValkeySearchTestCaseDebugMode):
+    @pytest.mark.parametrize("subcommand, error", [
+        ("DEL", "Cursor does not exist"),
+        ("READ", "The index was dropped while the cursor was idle"),
+    ])
+    def test_cursor_of_replaced_index_is_discarded(self, subcommand, error):
+        # A NOCONTENT FT.SEARCH (no SORTBY) completes without revisiting its
+        # index, so one that is still running when its index is dropped and
+        # recreated leaves a cursor on the dropped index, filed under the
+        # name of the new one.
+        client: Valkey = self.server.get_new_client()
+        create_index(client)
+        populate(client)
+        pausepoint = "background_search_completing"
+        client.execute_command("FT._DEBUG", "PAUSEPOINT", "SET", pausepoint)
+        thread, result, err = run_in_thread(
+            lambda: self.server.get_new_client().execute_command(
+                "FT.SEARCH", "idx", QUERY, "NOCONTENT", "WITHCURSOR", "COUNT", "1"))
+        waiters.wait_for_true(lambda: client.execute_command(
+            "FT._DEBUG", "PAUSEPOINT", "TEST", pausepoint) > 0)
+        client.execute_command("FT.DROPINDEX", "idx")
+        create_index(client)
+        client.execute_command("FT._DEBUG", "PAUSEPOINT", "RESET", pausepoint)
+        thread.join()
+        assert err[0] is None
+        _, rows, cursor = result[0]
+        assert len(rows) == 1 and cursor != 0
+        assert num_cursors(client) == 1
+
+        with pytest.raises(ResponseError, match=error):
+            client.execute_command("FT.CURSOR", subcommand, "idx", cursor)
+        assert num_cursors(client) == 0
 
 
 class TestCursorInFlightAccounting(ValkeySearchTestCaseDebugMode):

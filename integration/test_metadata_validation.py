@@ -99,10 +99,11 @@ class TestMetadataValidation(ValkeySearchClusterTestCaseDebugMode):
         assert not self._has_index(target.client, "idx_peer")
 
         # The rejection is specific to validation: once it passes, the next
-        # metadata broadcast is accepted.
+        # periodic metadata broadcast is accepted. Broadcasts are up to 37.5s
+        # apart (30s +/- 25% jitter), so allow more than that.
         self._force_failure(target.client, False)
         waiters.wait_for_true(
-            lambda: self._has_index(target.client, "idx_peer"), timeout=30)
+            lambda: self._has_index(target.client, "idx_peer"), timeout=60)
 
     def test_replica_rejects_metadata_in_rdb(self):
         rg = self.get_replication_group(0)

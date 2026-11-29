@@ -352,6 +352,8 @@ absl::Status HelpCmd(ValkeyModuleCtx *ctx, vmsdk::ArgsIterator &itr) {
       {"FT_DEBUG SHOW_METADATA",
        "list internal metadata manager table namespace"},
       {"FT_DEBUG SHOW_INDEXSCHEMAS", "list internal index schema tables"},
+      {"FT._DEBUG BROADCAST_METADATA",
+       "send this node's metadata version to the cluster now"},
       {"FT._DEBUG SHOW_CURSORS",
        "list each cursor's id and milliseconds until expiration"},
       {"FT._DEBUG LIST_METRICS [APP|DEV] [NAMES_ONLY]",
@@ -396,6 +398,15 @@ absl::Status FTDebugCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   } else if (keyword == "SHOW_METADATA") {
     return valkey_search::coordinator::MetadataManager::Instance().ShowMetadata(
         ctx, itr);
+  } else if (keyword == "BROADCAST_METADATA") {
+    VMSDK_RETURN_IF_ERROR(CheckEndOfArgs(itr));
+    if (!valkey_search::coordinator::MetadataManager::IsInitialized()) {
+      return absl::FailedPreconditionError("Coordinator is not enabled");
+    }
+    valkey_search::coordinator::MetadataManager::Instance().BroadcastMetadata(
+        ctx);
+    ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    return absl::OkStatus();
   } else if (keyword == "SHOW_INDEXSCHEMAS") {
     return valkey_search::SchemaManager::Instance().ShowIndexSchemas(ctx, itr);
   } else if (keyword == "SHOW_CURSORS") {

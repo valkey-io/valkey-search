@@ -422,6 +422,12 @@ static vmsdk::info_field::Integer vector_registry_pending_unshare_cnt(
       return VectorRegistry::Instance().GetPendingUnsharesCount();
     }));
 
+static vmsdk::info_field::Integer vector_registry_unshare_stalled_batches(
+    "vector_registry", "vector_registry_unshare_stalled_batches",
+    vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
+      return VectorRegistry::Instance().GetStats().unshare_stalled_batches;
+    }));
+
 static vmsdk::info_field::Integer vector_registry_active_allocations(
     "vector_registry", "vector_registry_active_allocations",
     vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
@@ -438,6 +444,12 @@ static vmsdk::info_field::Integer ft_internal_update_process_failures_cnt(
     "coordinator", "ft_internal_update_process_failures_cnt",
     vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
       return Metrics::GetStats().ft_internal_update_process_failures_cnt;
+    }));
+
+static vmsdk::info_field::Integer metadata_validation_failures_cnt(
+    "coordinator", "metadata_validation_failures_cnt",
+    vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
+      return Metrics::GetStats().metadata_validation_failures_cnt;
     }));
 
 static vmsdk::info_field::Integer process_internal_update_callback_failures_cnt(

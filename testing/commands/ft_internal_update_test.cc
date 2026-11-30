@@ -47,9 +47,9 @@ TEST_F(FTInternalUpdateTest, WrongArguments) {
   argv[1] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "test_id");
 
   auto status = FTInternalUpdateCmd(&fake_ctx_, argv, 2);
-  EXPECT_FALSE(status.ok());
-  EXPECT_TRUE(absl::IsInvalidArgument(status));
-  EXPECT_THAT(status.message(), testing::HasSubstr("wrong argument count"));
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(status.message(),
+            "ERR wrong number of arguments for 'FT.INTERNAL_UPDATE' command");
 
   TestValkeyModule_FreeString(&fake_ctx_, argv[0]);
   TestValkeyModule_FreeString(&fake_ctx_, argv[1]);
@@ -238,10 +238,10 @@ TEST_F(FTInternalUpdateTest, TooManyArguments) {
   argv[3] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "data2");
   argv[4] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "extra");
 
-  // The new keyword/value format accepts extra args (parsed as optional
-  // keyword args). With invalid keyword format it returns an error.
   auto status = FTInternalUpdateCmd(&fake_ctx_, argv, 5);
-  EXPECT_FALSE(status.ok());
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(status.message(),
+            "ERR wrong number of arguments for 'FT.INTERNAL_UPDATE' command");
 
   for (int i = 0; i < 5; i++) {
     TestValkeyModule_FreeString(&fake_ctx_, argv[i]);

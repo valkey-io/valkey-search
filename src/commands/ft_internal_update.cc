@@ -12,6 +12,7 @@
 #include "src/metrics.h"
 #include "src/schema_manager.h"
 #include "src/valkey_search_options.h"
+#include "vmsdk/src/utils.h"
 
 namespace valkey_search {
 
@@ -56,8 +57,7 @@ absl::Status FTInternalUpdateCmd(ValkeyModuleCtx *ctx,
                                  ValkeyModuleString **argv, int argc) {
   if (argc < kFTInternalUpdateMinArgCount) {
     return absl::InvalidArgumentError(
-        "FT.INTERNAL_UPDATE called with wrong argument count: " +
-        std::to_string(argc));
+        vmsdk::WrongArity(kInternalUpdateCommand));
   }
 
   auto id_view = vmsdk::ToStringView(argv[1]);
@@ -76,8 +76,8 @@ absl::Status FTInternalUpdateCmd(ValkeyModuleCtx *ctx,
     if (i >= argc) {
       return HandleInternalUpdateFailure(
           ctx, "optional arguments parse", id,
-          absl::InvalidArgumentError("FT.INTERNAL_UPDATE: keyword '" +
-                                     std::string(key) + "' missing arg count"));
+          absl::InvalidArgumentError(
+              vmsdk::WrongArity(kInternalUpdateCommand)));
     }
     auto count_str = vmsdk::ToStringView(argv[i]);
     int arg_count = 0;
@@ -93,8 +93,7 @@ absl::Status FTInternalUpdateCmd(ValkeyModuleCtx *ctx,
       return HandleInternalUpdateFailure(
           ctx, "optional arguments parse", id,
           absl::InvalidArgumentError(
-              "FT.INTERNAL_UPDATE: not enough args for keyword '" +
-              std::string(key) + "'"));
+              vmsdk::WrongArity(kInternalUpdateCommand)));
     }
     if (key == coordinator::kFTInternalUpdateTypeKeyword && arg_count >= 1) {
       type_name = vmsdk::ToStringView(argv[i]);

@@ -96,12 +96,19 @@ class CancelTest : public vmsdk::ValkeyTest {
 TEST_F(CancelTest, ConcurrentPollersSeeCancel) {
   VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "1"));
   auto token = cancel::Make(kOneHourMs, nullptr);
+  constexpr int kPollers = 2;
+  std::atomic<int> polling{0};
   std::vector<std::thread> pollers;
-  for (int i = 0; i < 2; ++i) {
-    pollers.emplace_back([&token] {
+  for (int i = 0; i < kPollers; ++i) {
+    pollers.emplace_back([&] {
+      token->IsCancelled();
+      polling.fetch_add(1);
       while (!token->IsCancelled()) {
       }
     });
+  }
+  // Cancel only once both threads are polling, so a poll races the cancel.
+  while (polling.load() < kPollers) {
   }
   token->Cancel();
   for (auto &poller : pollers) {

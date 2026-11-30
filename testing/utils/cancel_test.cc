@@ -1,0 +1,142 @@
+/*
+ * Copyright (c) 2025, valkey-search contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD 3-Clause
+ *
+ */
+
+#include "src/utils/cancel.h"
+
+#include <atomic>
+#include <cstdlib>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "gtest/gtest.h"
+#include "vmsdk/src/debug.h"
+#include "vmsdk/src/info.h"
+#include "vmsdk/src/module_config.h"
+#include "vmsdk/src/testing_infra/module.h"
+#include "vmsdk/src/testing_infra/utils.h"
+
+namespace valkey_search {
+namespace {
+
+constexpr long long kOneHourMs = 60LL * 60 * 1000;
+
+void SetModuleArgs(const char *args) {
+  auto argv = vmsdk::ToValkeyStringVector(args);
+  VMSDK_EXPECT_OK(
+      vmsdk::config::ModuleConfigManager::Instance().ParseAndLoadArgv(
+          nullptr, argv.data(), argv.size()));
+  for (auto *arg : argv) {
+    TestValkeyModule_FreeString(nullptr, arg);
+  }
+}
+
+long long ForceCancels() {
+  ValkeyModuleInfoCtx info_ctx;
+  vmsdk::info_field::DoSection(&info_ctx, "test-counters",
+                               /*for_crash_report=*/0);
+  const std::string info = info_ctx.info_capture.GetInfo();
+  const std::string field = "test-counter-ForceCancels: ";
+  const auto pos = info.find(field);
+  EXPECT_NE(pos, std::string::npos) << info;
+  return pos == std::string::npos
+             ? -1
+             : std::atoll(info.c_str() + pos + field.size());
+}
+
+// Starts the threads together; each polls the token once.
+void PollOnceConcurrently(cancel::Token &token, int threads) {
+  std::atomic<int> ready{0};
+  std::vector<std::thread> pollers;
+  for (int i = 0; i < threads; ++i) {
+    pollers.emplace_back([&] {
+      ready.fetch_add(1);
+      while (ready.load() < threads) {
+      }
+      token->IsCancelled();
+    });
+  }
+  for (auto &poller : pollers) {
+    poller.join();
+  }
+}
+
+class CancelTest : public vmsdk::ValkeyTest {
+ protected:
+  void SetUp() override {
+    vmsdk::ValkeyTest::SetUp();
+    auto poll_frequency = vmsdk::debug::ControlledGet("TimeoutPollFrequency");
+    ASSERT_TRUE(poll_frequency.ok()) << poll_frequency.status();
+    saved_poll_frequency_ = *poll_frequency;
+    auto force_timeout = vmsdk::debug::ControlledGet("ForceTimeout");
+    ASSERT_TRUE(force_timeout.ok()) << force_timeout.status();
+    saved_force_timeout_ = *force_timeout;
+    SetModuleArgs("--info-developer-visible yes");
+  }
+
+  void TearDown() override {
+    SetModuleArgs("--info-developer-visible no");
+    VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency",
+                                                saved_poll_frequency_));
+    VMSDK_EXPECT_OK(
+        vmsdk::debug::ControlledSet("ForceTimeout", saved_force_timeout_));
+    vmsdk::ValkeyTest::TearDown();
+  }
+
+  std::string saved_poll_frequency_;
+  std::string saved_force_timeout_;
+};
+
+// Several threads poll one token while another cancels it (#1427).
+// TSAN reports a data race here if the token state is not thread-safe.
+TEST_F(CancelTest, ConcurrentPollersSeeCancel) {
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "1"));
+  auto token = cancel::Make(kOneHourMs, nullptr);
+  std::vector<std::thread> pollers;
+  for (int i = 0; i < 2; ++i) {
+    pollers.emplace_back([&token] {
+      while (!token->IsCancelled()) {
+      }
+    });
+  }
+  token->Cancel();
+  for (auto &poller : pollers) {
+    poller.join();
+  }
+  EXPECT_TRUE(token->IsCancelled());
+}
+
+// Two threads that see one forced timeout count it once.
+TEST_F(CancelTest, ConcurrentForcedTimeoutCountedOnce) {
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "0"));
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("ForceTimeout", "yes"));
+  constexpr int kTokens = 1000;
+  const long long before = ForceCancels();
+  for (int i = 0; i < kTokens; ++i) {
+    auto token = cancel::Make(kOneHourMs, nullptr);
+    PollOnceConcurrently(token, 2);
+    EXPECT_TRUE(token->IsCancelled());
+  }
+  EXPECT_EQ(ForceCancels() - before, kTokens);
+}
+
+// Each token checks for a timeout within TimeoutPollFrequency + 1 polls.
+TEST_F(CancelTest, ForcedTimeoutLandsWithinPollFrequency) {
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "10"));
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("ForceTimeout", "yes"));
+  for (int i = 0; i < 3; ++i) {
+    auto token = cancel::Make(kOneHourMs, nullptr);
+    int polls = 1;
+    while (!token->IsCancelled()) {
+      ++polls;
+      ASSERT_LE(polls, 11);
+    }
+  }
+}
+
+}  // namespace
+}  // namespace valkey_search

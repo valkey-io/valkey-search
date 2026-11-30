@@ -7,6 +7,9 @@
 
 #include "src/utils/cancel.h"
 
+#include <atomic>
+
+#include "absl/base/attributes.h"
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
@@ -32,40 +35,58 @@ struct TokenImpl : public Base {
   TokenImpl(long long deadline_ms, grpc::CallbackServerContext *context)
       : deadline_ms_(deadline_ms), context_(context) {}
 
-  void Cancel() override {
-    is_cancelled_ = true;  // Once cancelled, stay cancelled
-  }
+  void Cancel() override { cancelled_.store(true, std::memory_order_relaxed); }
 
   bool IsCancelled() override {
-    if (++count_ > TimeoutPollFrequency.GetValue()) {
-      count_ = 0;
-      if (!is_cancelled_) {
-        if (ValkeyModule_Milliseconds() >= deadline_ms_) {
-          is_cancelled_ = true;  // Operation should be cancelled
-          Timeouts.Increment(1);
-          VMSDK_LOG(DEBUG, nullptr)
-              << "CANCEL: Timeout reached, cancelling operation";
-        } else if (context_ && context_->IsCancelled()) {
-          is_cancelled_ = true;  // Operation should be cancelled
-          gRPCCancels.Increment(1);
-          VMSDK_LOG(DEBUG, nullptr) << "CANCEL: gRPC context cancelled";
-        } else if (ForceTimeout.GetValue()) {
-          is_cancelled_ = true;  // Operation should be cancelled
-          ForceCancels.Increment(1);
-          VMSDK_LOG(WARNING, nullptr) << "CANCEL: Timeout forced";
-        } else if (!vmsdk::IsMainThread()) {
-          PAUSEPOINT("Cancel");
-        }
-      }
+    // A relaxed load and store, not a fetch_add: threads that share a token
+    // (the FT.HYBRID arms) may lose a poll, which only delays the next check.
+    const size_t polls = polls_.load(std::memory_order_relaxed) + 1;
+    if (polls <= TimeoutPollFrequency.GetValue()) {
+      polls_.store(polls, std::memory_order_relaxed);
+      return cancelled_.load(std::memory_order_relaxed);
     }
-    return is_cancelled_;
+    polls_.store(0, std::memory_order_relaxed);
+    return CheckSources();
   }
 
-  bool is_cancelled_{false};  // Once cancelled, stay cancelled
+  // Out of line so that the common path above needs no stack frame.
+  ABSL_ATTRIBUTE_NOINLINE bool CheckSources() {
+    if (!cancelled_.load(std::memory_order_relaxed)) {
+      if (ValkeyModule_Milliseconds() >= deadline_ms_) {
+        if (CancelAndCount(Timeouts)) {
+          VMSDK_LOG(DEBUG, nullptr)
+              << "CANCEL: Timeout reached, cancelling operation";
+        }
+      } else if (context_ && context_->IsCancelled()) {
+        if (CancelAndCount(gRPCCancels)) {
+          VMSDK_LOG(DEBUG, nullptr) << "CANCEL: gRPC context cancelled";
+        }
+      } else if (ForceTimeout.GetValue()) {
+        if (CancelAndCount(ForceCancels)) {
+          VMSDK_LOG(WARNING, nullptr) << "CANCEL: Timeout forced";
+        }
+      } else if (!vmsdk::IsMainThread()) {
+        PAUSEPOINT("Cancel");
+      }
+    }
+    return cancelled_.load(std::memory_order_relaxed);
+  }
+
+  // Only the call that cancels the token counts it and returns true.
+  bool CancelAndCount(vmsdk::info_field::Integer &counter) {
+    if (cancelled_.exchange(true, std::memory_order_relaxed)) {
+      return false;
+    }
+    counter.Increment(1);
+    return true;
+  }
+
+  // Relaxed is enough: the flag publishes no other data.
+  std::atomic<bool> cancelled_{false};  // Once cancelled, stay cancelled
 
   long long deadline_ms_;
   grpc::CallbackServerContext *context_;
-  int count_{0};
+  std::atomic<size_t> polls_{0};
 };
 
 Token Make(long long timeout_ms, grpc::CallbackServerContext *context) {

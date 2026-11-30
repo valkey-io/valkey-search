@@ -2,8 +2,8 @@ name: PR Search Benchmark
 
 # One workflow, two ways to start it:
 #   1. Manually (workflow_dispatch) — you type the PR number.
-#   2. By labeling a PR (pull_request_target) — add 'run-search-benchmark' or
-#      'run-search-benchmark-skip-profiling'.
+#   2. By labeling a PR (pull_request_target) — add 'run-search-benchmark',
+#      'run-search-benchmark-skip-profiling', or 'run-search-benchmark-cluster-mode'.
 # Both paths run the exact same benchmark: build the search module at the PR
 # merge commit AND at the base branch, benchmark each, and post a comparison.
 on:
@@ -84,7 +84,9 @@ jobs:
       github.repository == 'valkey-io/valkey-search' && (
         github.event_name == 'workflow_dispatch' ||
         (github.event.action == 'labeled' &&
-         (github.event.label.name == 'run-search-benchmark' || github.event.label.name == 'run-search-benchmark-skip-profiling'))
+         (github.event.label.name == 'run-search-benchmark' ||
+          github.event.label.name == 'run-search-benchmark-skip-profiling' ||
+          github.event.label.name == 'run-search-benchmark-cluster-mode'))
       )
     runs-on: ubuntu-latest
     permissions:
@@ -113,6 +115,7 @@ jobs:
             const benchmarkLabels = new Set([
               'run-search-benchmark',
               'run-search-benchmark-skip-profiling',
+              'run-search-benchmark-cluster-mode',
             ]);
 
             if (context.eventName === 'workflow_dispatch') {
@@ -150,8 +153,8 @@ jobs:
               core.setOutput('base_ref', pr.base.ref);
               core.setOutput('base_sha', pr.base.sha);
               core.setOutput('pr_number', String(pr.number));
-              core.setOutput('cluster_filter', '');
-              core.setOutput('skip_profiling', label === 'run-search-benchmark-skip-profiling' ? 'true' : 'false');
+              core.setOutput('cluster_filter', label === 'run-search-benchmark-cluster-mode' ? 'true' : '');
+              core.setOutput('skip_profiling', (label === 'run-search-benchmark-skip-profiling' || label === 'run-search-benchmark-cluster-mode') ? 'true' : 'false');
               core.setOutput('label', label);
             }
 
@@ -527,6 +530,7 @@ jobs:
             const benchmarkLabels = new Set([
               'run-search-benchmark',
               'run-search-benchmark-skip-profiling',
+              'run-search-benchmark-cluster-mode',
             ]);
             const label = process.env.TARGET_LABEL || '';
             const prNumber = Number(process.env.TARGET_PR_NUMBER);
@@ -557,6 +561,7 @@ jobs:
             const benchmarkLabels = new Set([
               'run-search-benchmark',
               'run-search-benchmark-skip-profiling',
+              'run-search-benchmark-cluster-mode',
             ]);
             const prNumber = Number(process.env.TARGET_PR_NUMBER);
             const label = process.env.TARGET_LABEL || '';

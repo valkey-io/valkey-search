@@ -896,6 +896,7 @@ jobs:
               // their workflow default.
               ['run-search-benchmark',                { skip_profiling: 'false' }],
               ['run-search-benchmark-skip-profiling', { skip_profiling: 'true'  }],
+              ['run-search-benchmark-cluster-mode',   { skip_profiling: 'true',  cluster_mode: 'true' }],
             ]);
 
             const labelMatch = body.match(/^\/label\s+(.+)$/m);

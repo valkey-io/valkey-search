@@ -3,8 +3,7 @@
     "acl_categories": [
       "ADMIN",
       "SLOW",
-      "READ",
-      "SEARCH"
+      "DANGEROUS"
     ],
     "arguments": [],
     "complexity": "O(1)",

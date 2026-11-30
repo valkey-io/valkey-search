@@ -301,7 +301,7 @@ class CursorSearchResult : public Cursor {
  public:
   CursorSearchResult(std::unique_ptr<SearchCommand> command, size_t next,
                      size_t end)
-      : Cursor(command->index_schema_name, command->index_schema,
+      : Cursor(command->index_schema->GetName(), command->index_schema,
                *command->cursor_options),
         command_(std::move(command)),
         next_(next),

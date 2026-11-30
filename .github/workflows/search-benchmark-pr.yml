@@ -2,8 +2,8 @@ name: PR Search Benchmark
 
 # One workflow, two ways to start it:
 #   1. Manually (workflow_dispatch) — you type the PR number.
-#   2. By labeling a PR (pull_request_target) — add 'run-search-benchmark',
-#      'run-search-benchmark-skip-profiling', or 'run-search-benchmark-cluster-mode'.
+#   2. By labeling a PR (pull_request_target) — add any label listed in
+#      BENCHMARK_LABELS in the resolve job (e.g. 'run-search-benchmark').
 # Both paths run the exact same benchmark: build the search module at the PR
 # merge commit AND at the base branch, benchmark each, and post a comparison.
 on:
@@ -84,9 +84,7 @@ jobs:
       github.repository == 'valkey-io/valkey-search' && (
         github.event_name == 'workflow_dispatch' ||
         (github.event.action == 'labeled' &&
-         (github.event.label.name == 'run-search-benchmark' ||
-          github.event.label.name == 'run-search-benchmark-skip-profiling' ||
-          github.event.label.name == 'run-search-benchmark-cluster-mode'))
+         startsWith(github.event.label.name, 'run-search-benchmark'))
       )
     runs-on: ubuntu-latest
     permissions:
@@ -112,10 +110,12 @@ jobs:
           script: |
             const {owner, repo} = context.repo;
             const noMerge = "The PR has no mergeable commit (likely conflicts with the base branch, or merge not yet computed - try again in a moment).";
-            const benchmarkLabels = new Set([
-              'run-search-benchmark',
-              'run-search-benchmark-skip-profiling',
-              'run-search-benchmark-cluster-mode',
+            // label -> run settings. Keep in sync with BENCHMARK_LABELS in slash-commands.yml.
+            const BENCHMARK_LABELS = new Map([
+              ['run-search-benchmark',                              { cluster_filter: '',     skip_profiling: 'false' }],
+              ['run-search-benchmark-skip-profiling',               { cluster_filter: '',     skip_profiling: 'true'  }],
+              ['run-search-benchmark-cluster-mode',                 { cluster_filter: 'true', skip_profiling: 'false' }],
+              ['run-search-benchmark-cluster-mode-skip-profiling',  { cluster_filter: 'true', skip_profiling: 'true'  }],
             ]);
 
             if (context.eventName === 'workflow_dispatch') {
@@ -136,25 +136,31 @@ jobs:
               core.setOutput('pr_number', String(prNumber));
               const clusterInput = '${{ github.event.inputs.cluster_mode }}';
               const triggerLabel = process.env.TRIGGER_LABEL_INPUT || '';
-              const normalizedTriggerLabel = benchmarkLabels.has(triggerLabel) ? triggerLabel : '';
+              const normalizedTriggerLabel = BENCHMARK_LABELS.has(triggerLabel) ? triggerLabel : '';
               core.setOutput('cluster_filter', clusterInput || '');
               core.setOutput('skip_profiling', '${{ github.event.inputs.skip_profiling }}' === 'true' ? 'true' : 'false');
               core.setOutput('label', normalizedTriggerLabel);
             } else {
               // pull_request_target: the PR context is already in the payload.
               const pr = context.payload.pull_request;
+              const label = context.payload.label.name;
+              const settings = BENCHMARK_LABELS.get(label);
+              // The job-level if: matches by prefix; failing here lets cleanup remove an unknown label.
+              if (!settings) {
+                core.setFailed(`Unknown benchmark label '${label}'`);
+                return;
+              }
               if (!pr.merge_commit_sha) {
                 core.setFailed(noMerge);
                 return;
               }
-              const label = context.payload.label.name;
               core.setOutput('merge_commit_sha', pr.merge_commit_sha);
               core.setOutput('head_sha', pr.head.sha);
               core.setOutput('base_ref', pr.base.ref);
               core.setOutput('base_sha', pr.base.sha);
               core.setOutput('pr_number', String(pr.number));
-              core.setOutput('cluster_filter', label === 'run-search-benchmark-cluster-mode' ? 'true' : '');
-              core.setOutput('skip_profiling', (label === 'run-search-benchmark-skip-profiling' || label === 'run-search-benchmark-cluster-mode') ? 'true' : 'false');
+              core.setOutput('cluster_filter', settings.cluster_filter);
+              core.setOutput('skip_profiling', settings.skip_profiling);
               core.setOutput('label', label);
             }
 
@@ -527,14 +533,9 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const benchmarkLabels = new Set([
-              'run-search-benchmark',
-              'run-search-benchmark-skip-profiling',
-              'run-search-benchmark-cluster-mode',
-            ]);
             const label = process.env.TARGET_LABEL || '';
             const prNumber = Number(process.env.TARGET_PR_NUMBER);
-            if (!benchmarkLabels.has(label) || !Number.isInteger(prNumber) || prNumber <= 0) return;
+            if (!label.startsWith('run-search-benchmark') || !Number.isInteger(prNumber) || prNumber <= 0) return;
             await github.rest.issues.removeLabel({
               issue_number: prNumber,
               owner: context.repo.owner,
@@ -558,14 +559,9 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const benchmarkLabels = new Set([
-              'run-search-benchmark',
-              'run-search-benchmark-skip-profiling',
-              'run-search-benchmark-cluster-mode',
-            ]);
             const prNumber = Number(process.env.TARGET_PR_NUMBER);
             const label = process.env.TARGET_LABEL || '';
-            if (!benchmarkLabels.has(label) || !Number.isInteger(prNumber) || prNumber <= 0) return;
+            if (!label.startsWith('run-search-benchmark') || !Number.isInteger(prNumber) || prNumber <= 0) return;
             await github.rest.issues.removeLabel({
               issue_number: prNumber,
               owner: context.repo.owner,

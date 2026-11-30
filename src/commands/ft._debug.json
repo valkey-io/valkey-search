@@ -118,6 +118,11 @@
             "token": "SHOW_METADATA"
           },
           {
+            "name": "BROADCAST_METADATA",
+            "type": "pure-token",
+            "token": "BROADCAST_METADATA"
+          },
+          {
             "name": "SHOW_INDEXSCHEMAS",
             "type": "pure-token",
             "token": "SHOW_INDEXSCHEMAS"

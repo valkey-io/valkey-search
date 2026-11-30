@@ -19,6 +19,15 @@ class TestAliasCompatibility(BaseCompatibilityTest):
         load_data(self.client, "alias", key_type)
         self.data_set_name = "alias"
         self.key_type = key_type
+        self._reload_next = True
+
+    def execute_command(self, cmd, *args, **kwargs):
+        # Every test starts from a fresh load, and alias moves or drops must
+        # not carry into the next test on replay.
+        super().execute_command(cmd, *args, **kwargs)
+        if self._reload_next:
+            self.answers[-1]["reload"] = True
+            self._reload_next = False
 
     def test_aliasadd_search(self, key_type):
         """FT.SEARCH through an alias."""
@@ -37,25 +46,21 @@ class TestAliasCompatibility(BaseCompatibilityTest):
     def test_aliasadd_collides_with_existing_index(self, key_type):
         """FT.ALIASADD where alias name matches a different existing index."""
         if key_type == "hash":
-            self.client.execute_command(
-                "FT.CREATE", "second_idx", "ON", "HASH", "PREFIX", "1", "bdoc:",
-                "SCHEMA", "val", "NUMERIC")
+            self.execute_command(["FT.CREATE", "second_idx", "ON", "HASH",
+                "PREFIX", "1", "bdoc:", "SCHEMA", "val", "NUMERIC"])
         else:
-            self.client.execute_command(
-                "FT.CREATE", "second_idx", "ON", "JSON", "PREFIX", "1", "bdoc:",
-                "SCHEMA", "$.val", "AS", "val", "NUMERIC")
+            self.execute_command(["FT.CREATE", "second_idx", "ON", "JSON",
+                "PREFIX", "1", "bdoc:", "SCHEMA", "$.val", "AS", "val", "NUMERIC"])
         self.execute_command(["FT.ALIASADD", "second_idx", f"{key_type}_idx1"])
 
     def test_aliasupdate_collides_with_existing_index(self, key_type):
         """FT.ALIASUPDATE where alias name matches a different existing index."""
         if key_type == "hash":
-            self.client.execute_command(
-                "FT.CREATE", "second_idx", "ON", "HASH", "PREFIX", "1", "bdoc:",
-                "SCHEMA", "val", "NUMERIC")
+            self.execute_command(["FT.CREATE", "second_idx", "ON", "HASH",
+                "PREFIX", "1", "bdoc:", "SCHEMA", "val", "NUMERIC"])
         else:
-            self.client.execute_command(
-                "FT.CREATE", "second_idx", "ON", "JSON", "PREFIX", "1", "bdoc:",
-                "SCHEMA", "$.val", "AS", "val", "NUMERIC")
+            self.execute_command(["FT.CREATE", "second_idx", "ON", "JSON",
+                "PREFIX", "1", "bdoc:", "SCHEMA", "$.val", "AS", "val", "NUMERIC"])
         self.execute_command(["FT.ALIASUPDATE", "second_idx", f"{key_type}_idx1"])
 
     def test_aliasadd_duplicate(self, key_type):

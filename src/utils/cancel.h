@@ -10,7 +10,6 @@
 
 #include <cstddef>
 #include <functional>
-#include <memory>
 #include <stop_token>
 
 #include "absl/base/attributes.h"
@@ -35,7 +34,7 @@ class Token {
  public:
   // A token with no deadline and no stop state: it never reports cancelled,
   // and Cancel() has no effect. Make() returns a token that can be cancelled.
-  Token();
+  Token() noexcept;
   // A copy, made or assigned, shares the stop state and starts its own poll
   // counter. A move keeps the counter: the token stays with the same holder.
   Token(const Token &other);

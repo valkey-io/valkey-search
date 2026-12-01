@@ -40,7 +40,7 @@ bool StopAndCount(std::stop_source &stop, vmsdk::info_field::Integer &counter) {
 
 }  // namespace
 
-Token::Token()
+Token::Token() noexcept
     : poll_frequency_(std::numeric_limits<size_t>::max()),
       stop_(std::nostopstate),
       deadline_ms_(std::numeric_limits<long long>::max()),
@@ -60,13 +60,10 @@ Token::Token(const Token &other)
       context_(other.context_),
       check_for_testing_(other.check_for_testing_) {}
 
+// Copy first, then move: a throwing copy leaves *this unchanged.
 Token &Token::operator=(const Token &other) {
-  polls_ = 0;
-  poll_frequency_ = other.poll_frequency_;
-  stop_ = other.stop_;
-  deadline_ms_ = other.deadline_ms_;
-  context_ = other.context_;
-  check_for_testing_ = other.check_for_testing_;
+  Token copy(other);
+  *this = std::move(copy);
   return *this;
 }
 

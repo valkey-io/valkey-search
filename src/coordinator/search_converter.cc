@@ -12,7 +12,6 @@
 #include <string>
 #include <utility>
 
-#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -122,15 +121,12 @@ query::HybridPolicy HybridPolicyFromGRPC(HybridPolicy hybrid_policy) {
 }
 
 static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
-    const Predicate& predicate, std::shared_ptr<IndexSchema> index_schema,
-    absl::flat_hash_set<std::string>& attribute_identifiers);
+    const Predicate& predicate, std::shared_ptr<IndexSchema> index_schema);
 
 absl::StatusOr<std::unique_ptr<query::Predicate>> GRPCPredicateToPredicate(
-    const Predicate& predicate, std::shared_ptr<IndexSchema> index_schema,
-    absl::flat_hash_set<std::string>& attribute_identifiers) {
-  VMSDK_ASSIGN_OR_RETURN(
-      auto result,
-      BuildPredicateFromGRPC(predicate, index_schema, attribute_identifiers));
+    const Predicate& predicate, std::shared_ptr<IndexSchema> index_schema) {
+  VMSDK_ASSIGN_OR_RETURN(auto result,
+                         BuildPredicateFromGRPC(predicate, index_schema));
   if (predicate.has_weight()) {
     result->SetWeight(predicate.weight());
   }
@@ -138,8 +134,7 @@ absl::StatusOr<std::unique_ptr<query::Predicate>> GRPCPredicateToPredicate(
 }
 
 static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
-    const Predicate& predicate, std::shared_ptr<IndexSchema> index_schema,
-    absl::flat_hash_set<std::string>& attribute_identifiers) {
+    const Predicate& predicate, std::shared_ptr<IndexSchema> index_schema) {
   switch (predicate.predicate_case()) {
     case Predicate::kTag: {
       VMSDK_ASSIGN_OR_RETURN(
@@ -153,7 +148,6 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
       VMSDK_ASSIGN_OR_RETURN(
           auto identifier,
           index_schema->GetIdentifier(predicate.tag().attribute_alias()));
-      attribute_identifiers.insert(identifier);
       auto tag_index = dynamic_cast<indexes::Tag*>(index.get());
 
       // Parsing QUERY STRING: raw_tag_string originates from user query.
@@ -179,7 +173,6 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
       VMSDK_ASSIGN_OR_RETURN(
           auto identifier,
           index_schema->GetIdentifier(predicate.numeric().attribute_alias()));
-      attribute_identifiers.insert(identifier);
       auto numeric_index = dynamic_cast<indexes::Numeric*>(index.get());
       auto numeric_predicate = std::make_unique<query::NumericPredicate>(
           numeric_index, predicate.numeric().attribute_alias(), identifier,
@@ -191,9 +184,8 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
       std::vector<std::unique_ptr<query::Predicate>> children;
       children.reserve(predicate.and_().children_size());
       for (const auto& child_predicate : predicate.and_().children()) {
-        VMSDK_ASSIGN_OR_RETURN(
-            auto child, GRPCPredicateToPredicate(child_predicate, index_schema,
-                                                 attribute_identifiers));
+        VMSDK_ASSIGN_OR_RETURN(auto child, GRPCPredicateToPredicate(
+                                               child_predicate, index_schema));
         children.push_back(std::move(child));
       }
       // Extract slop and inorder if present
@@ -211,19 +203,17 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
       std::vector<std::unique_ptr<query::Predicate>> children;
       children.reserve(predicate.or_().children_size());
       for (const auto& child_predicate : predicate.or_().children()) {
-        VMSDK_ASSIGN_OR_RETURN(
-            auto child, GRPCPredicateToPredicate(child_predicate, index_schema,
-                                                 attribute_identifiers));
+        VMSDK_ASSIGN_OR_RETURN(auto child, GRPCPredicateToPredicate(
+                                               child_predicate, index_schema));
         children.push_back(std::move(child));
       }
       return std::make_unique<query::ComposedPredicate>(
           query::LogicalOperator::kOr, std::move(children));
     }
     case Predicate::kNegate: {
-      VMSDK_ASSIGN_OR_RETURN(
-          auto predicate,
-          GRPCPredicateToPredicate(predicate.negate().predicate(), index_schema,
-                                   attribute_identifiers));
+      VMSDK_ASSIGN_OR_RETURN(auto predicate,
+                             GRPCPredicateToPredicate(
+                                 predicate.negate().predicate(), index_schema));
       return std::make_unique<query::NegatePredicate>(std::move(predicate));
     }
     case Predicate::kTerm: {
@@ -231,9 +221,6 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
       if (!text_index_schema) {
         return absl::InvalidArgumentError("Index does not have any text field");
       }
-      auto identifiers = index_schema->GetTextIdentifiersByFieldMask(
-          predicate.term().field_mask());
-      attribute_identifiers.insert(identifiers.begin(), identifiers.end());
       return std::make_unique<query::TermPredicate>(
           text_index_schema, predicate.term().field_mask(),
           predicate.term().content(), predicate.term().exact());
@@ -243,9 +230,6 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
       if (!text_index_schema) {
         return absl::InvalidArgumentError("Index does not have any text field");
       }
-      auto identifiers = index_schema->GetTextIdentifiersByFieldMask(
-          predicate.prefix().field_mask());
-      attribute_identifiers.insert(identifiers.begin(), identifiers.end());
       return std::make_unique<query::PrefixPredicate>(
           text_index_schema, predicate.prefix().field_mask(),
           predicate.prefix().content());
@@ -255,9 +239,6 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
       if (!text_index_schema) {
         return absl::InvalidArgumentError("Index does not have any text field");
       }
-      auto identifiers = index_schema->GetTextIdentifiersByFieldMask(
-          predicate.suffix().field_mask());
-      attribute_identifiers.insert(identifiers.begin(), identifiers.end());
       return std::make_unique<query::SuffixPredicate>(
           text_index_schema, predicate.suffix().field_mask(),
           predicate.suffix().content());
@@ -267,9 +248,6 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
       if (!text_index_schema) {
         return absl::InvalidArgumentError("Index does not have any text field");
       }
-      auto identifiers = index_schema->GetTextIdentifiersByFieldMask(
-          predicate.infix().field_mask());
-      attribute_identifiers.insert(identifiers.begin(), identifiers.end());
       return std::make_unique<query::InfixPredicate>(
           text_index_schema, predicate.infix().field_mask(),
           predicate.infix().content());
@@ -279,9 +257,6 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
       if (!text_index_schema) {
         return absl::InvalidArgumentError("Index does not have any text field");
       }
-      auto identifiers = index_schema->GetTextIdentifiersByFieldMask(
-          predicate.fuzzy().field_mask());
-      attribute_identifiers.insert(identifiers.begin(), identifiers.end());
       return std::make_unique<query::FuzzyPredicate>(
           text_index_schema, predicate.fuzzy().field_mask(),
           predicate.fuzzy().content(), predicate.fuzzy().distance());
@@ -304,7 +279,6 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
                          ") does not match index dimensions (",
                          vector_index->GetVectorDataSize(), ")"));
       }
-      attribute_identifiers.insert(identifier);
       std::optional<std::string> score_as;
       if (vr.has_score_as()) {
         score_as = vr.score_as();
@@ -369,10 +343,14 @@ absl::Status GRPCSearchRequestToParameters(
   if (request.has_root_filter_predicate()) {
     VMSDK_ASSIGN_OR_RETURN(
         parameters->filter_parse_results.root_predicate,
-        GRPCPredicateToPredicate(
-            request.root_filter_predicate(), parameters->index_schema,
-            parameters->filter_parse_results.filter_identifiers));
+        GRPCPredicateToPredicate(request.root_filter_predicate(),
+                                 parameters->index_schema));
   }
+  // The wire carries no identifier set. The shard derives it from the decoded
+  // tree with the function the coordinator's parser uses, so both agree.
+  parameters->filter_parse_results.filter_identifiers =
+      FilterIdentifiers(parameters->filter_parse_results.root_predicate.get(),
+                        *parameters->index_schema);
   for (auto& return_parameter : request.return_parameters()) {
     parameters->return_attributes.emplace_back(query::ReturnAttribute(
         vmsdk::MakeUniqueValkeyString(return_parameter.identifier()),

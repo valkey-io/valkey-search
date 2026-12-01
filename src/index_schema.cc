@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -433,13 +434,16 @@ void IndexSchema::UpdateTextFieldMasksForIndex(const std::string &identifier,
                                                indexes::IndexBase *index) {
   if (index->GetIndexerType() == indexes::IndexerType::kText) {
     const auto *text_index = dynamic_cast<const indexes::Text *>(index);
-    uint64_t field_bit = 1ULL << text_index->GetTextFieldNumber();
+    size_t field_number = text_index->GetTextFieldNumber();
+    uint64_t field_bit = 1ULL << field_number;
     // Update field masks and identifiers
     all_text_field_mask_ |= field_bit;
-    all_text_identifiers_.insert(identifier);
+    if (text_identifier_by_field_number_.size() <= field_number) {
+      text_identifier_by_field_number_.resize(field_number + 1);
+    }
+    text_identifier_by_field_number_[field_number] = identifier;
     if (text_index->WithSuffixTrie()) {
       suffix_text_field_mask_ |= field_bit;
-      suffix_text_identifiers_.insert(identifier);
     }
     // Track fields with stemming enabled (note: stemming not run for suffix)
     if (text_index->IsStemmingEnabled()) {
@@ -450,17 +454,6 @@ void IndexSchema::UpdateTextFieldMasksForIndex(const std::string &identifier,
       }
     }
   }
-}
-
-// Returns a vector of all the text (field) identifiers within the text
-// index schema. This is intended to be used by queries where there
-// is no field specification, and we want to include results from all
-// text fields.
-// If `with_suffix` is true, we only include the fields that have suffix tree
-// enabled.
-const absl::flat_hash_set<std::string> &IndexSchema::GetAllTextIdentifiers(
-    bool with_suffix) const {
-  return with_suffix ? suffix_text_identifiers_ : all_text_identifiers_;
 }
 
 // Returns the field mask including all the text fields.
@@ -474,18 +467,12 @@ FieldMaskPredicate IndexSchema::GetAllTextFieldMask(bool with_suffix) const {
 // FieldMaskPredicate.
 absl::flat_hash_set<std::string> IndexSchema::GetTextIdentifiersByFieldMask(
     FieldMaskPredicate field_mask) const {
+  // A bit no text field owns selects nothing.
+  FieldMaskPredicate owned = field_mask & all_text_field_mask_;
   absl::flat_hash_set<std::string> matches;
-  for (const auto &identifier : all_text_identifiers_) {
-    auto index_result = GetIndex(identifier);
-    if (index_result.ok() &&
-        index_result.value()->GetIndexerType() == indexes::IndexerType::kText) {
-      const auto *text_index =
-          dynamic_cast<const indexes::Text *>(index_result.value().get());
-      FieldMaskPredicate field_bit = 1ULL << text_index->GetTextFieldNumber();
-      if (field_mask & field_bit) {
-        matches.insert(identifier);
-      }
-    }
+  matches.reserve(std::popcount(owned));
+  for (FieldMaskPredicate bits = owned; bits != 0; bits &= bits - 1) {
+    matches.insert(text_identifier_by_field_number_[std::countr_zero(bits)]);
   }
   return matches;
 }

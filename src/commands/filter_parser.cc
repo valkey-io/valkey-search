@@ -318,7 +318,6 @@ FilterParser::ParseNumericPredicate(const std::string& attribute_alias) {
         "`", attribute_alias, "` is not indexed as a numeric field"));
   }
   auto identifier = index_schema_.GetIdentifier(attribute_alias).value();
-  filter_identifiers_.insert(identifier);
   bool is_inclusive_start = true;
   if (Match('(')) {
     is_inclusive_start = false;
@@ -429,7 +428,6 @@ FilterParser::ParseVectorRangePredicate(const std::string& attribute_alias) {
         "'", attribute_alias, "' is not indexed as a vector field"));
   }
   auto identifier = index_schema_.GetIdentifier(attribute_alias).value();
-  filter_identifiers_.insert(identifier);
 
   // Parse radius: either a literal number or $param reference
   SkipWhitespace();
@@ -610,7 +608,6 @@ FilterParser::ParseTagPredicate(const std::string& attribute_alias) {
         absl::StrCat("`", attribute_alias, "` is not indexed as a tag field"));
   }
   auto identifier = index_schema_.GetIdentifier(attribute_alias).value();
-  filter_identifiers_.insert(identifier);
 
   auto tag_index = dynamic_cast<indexes::Tag*>(index.value().get());
   VMSDK_ASSIGN_OR_RETURN(auto tag_string, ParseTagString());
@@ -681,6 +678,65 @@ void FilterParser::FlagNestedComposedPredicate(
   }
 }
 
+static void CollectFilterIdentifiers(
+    const query::Predicate& predicate,
+    absl::flat_hash_set<std::string>& identifiers,
+    FieldMaskPredicate& text_mask) {
+  switch (predicate.GetType()) {
+    case query::PredicateType::kTag:
+      identifiers.emplace(
+          static_cast<const query::TagPredicate&>(predicate).GetIdentifier());
+      return;
+    case query::PredicateType::kNumeric:
+      identifiers.emplace(static_cast<const query::NumericPredicate&>(predicate)
+                              .GetIdentifier());
+      return;
+    case query::PredicateType::kVectorRange:
+      identifiers.emplace(
+          static_cast<const query::VectorRangePredicate&>(predicate)
+              .GetIdentifier());
+      return;
+    case query::PredicateType::kText:
+      text_mask |=
+          static_cast<const query::TextPredicate&>(predicate).GetFieldMask();
+      return;
+    case query::PredicateType::kComposedAnd:
+    case query::PredicateType::kComposedOr:
+      for (const auto& child :
+           static_cast<const query::ComposedPredicate&>(predicate)
+               .GetChildren()) {
+        CollectFilterIdentifiers(*child, identifiers, text_mask);
+      }
+      return;
+    case query::PredicateType::kNegate:
+      CollectFilterIdentifiers(
+          *static_cast<const query::NegatePredicate&>(predicate).GetPredicate(),
+          identifiers, text_mask);
+      return;
+    case query::PredicateType::kNone:
+      return;
+  }
+}
+
+absl::flat_hash_set<std::string> FilterIdentifiers(
+    const query::Predicate* root, const IndexSchema& index_schema) {
+  absl::flat_hash_set<std::string> identifiers;
+  if (root == nullptr) {
+    return identifiers;
+  }
+  FieldMaskPredicate text_mask = 0;
+  CollectFilterIdentifiers(*root, identifiers, text_mask);
+  if (text_mask == 0) {
+    return identifiers;
+  }
+  auto text_identifiers = index_schema.GetTextIdentifiersByFieldMask(text_mask);
+  if (identifiers.empty()) {
+    return text_identifiers;
+  }
+  identifiers.merge(text_identifiers);
+  return identifiers;
+}
+
 absl::StatusOr<FilterParseResults> FilterParser::Parse() {
   VMSDK_ASSIGN_OR_RETURN(auto is_match_all_expression, IsMatchAllExpression());
   FilterParseResults results;
@@ -702,7 +758,6 @@ absl::StatusOr<FilterParseResults> FilterParser::Parse() {
         },
         []() -> absl::Status { return absl::OkStatus(); }));
   }
-  filter_identifiers_.clear();
   pos_ = 0;
   VMSDK_ASSIGN_OR_RETURN(auto parse_result, ParseExpression(0));
   if (!IsEnd()) {
@@ -710,7 +765,8 @@ absl::StatusOr<FilterParseResults> FilterParser::Parse() {
   }
   results.root_predicate = std::move(parse_result.prev_predicate);
   FlagNestedComposedPredicate(results.root_predicate);
-  results.filter_identifiers.swap(filter_identifiers_);
+  results.filter_identifiers =
+      FilterIdentifiers(results.root_predicate.get(), index_schema_);
   results.query_operations = query_operations_;
   // Only generate query syntax tree output if debug logging is enabled.
   if (valkey_search::options::GetLogLevel().GetValue() ==
@@ -1113,24 +1169,16 @@ absl::Status FilterParser::SetupTextFieldConfiguration(
     if (with_suffix && !text_index->WithSuffixTrie()) {
       return absl::InvalidArgumentError("Field does not support suffix search");
     }
-    auto identifier = index_schema_.GetIdentifier(*field_name).value();
-    filter_identifiers_.insert(identifier);
     field_mask = 1ULL << text_index->GetTextFieldNumber();
   } else {
-    // Set identifiers to include all text fields in the index schema.
-    auto text_identifiers = index_schema_.GetAllTextIdentifiers(with_suffix);
     // Set field mask to include all text fields in the index schema.
     field_mask = index_schema_.GetAllTextFieldMask(with_suffix);
-    if (text_identifiers.size() == 0 || field_mask == 0ULL) {
+    if (field_mask == 0ULL) {
       if (with_suffix) {
         return absl::InvalidArgumentError("No fields support suffix search");
       }
       return absl::InvalidArgumentError("Index does not have any text field");
     }
-    filter_identifiers_.reserve(filter_identifiers_.size() +
-                                text_identifiers.size());
-    filter_identifiers_.insert(text_identifiers.begin(),
-                               text_identifiers.end());
   }
   return absl::OkStatus();
 }

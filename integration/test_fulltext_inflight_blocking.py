@@ -446,6 +446,40 @@ class TestFullTextInFlightBlockingCMD(ValkeySearchTestCaseDebugMode):
         assert b"Index with name 'idx' not found in database 0" in str(search_err[0]).encode()
 
 
+    def test_revalidation_with_aliased_text_field(self):
+        """A document mutated after its search is revalidated when the text
+        field's alias differs from its identifier (`content AS c`)."""
+        client: Valkey = self.server.get_new_client()
+        client.execute_command(
+            "FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:",
+            "SCHEMA", "content", "AS", "c", "TEXT"
+        )
+        client.execute_command("HSET", "doc:control", "content", "hello control")
+        client.execute_command("HSET", "doc:1", "content", "hello world")
+        IndexingTestHelper.wait_for_indexing_complete_on_node(client, "idx")
+        before = int(client.info("SEARCH")["search_predicate_revalidation"])
+
+        client.execute_command("FT._DEBUG PAUSEPOINT SET background_search_completing")
+        search_thread, search_res, search_err = run_in_thread(
+            lambda: self.server.get_new_client().execute_command(
+                "FT.SEARCH", "idx", "@c:hello", "RETURN", "1", "c"
+            )
+        )
+        waiters.wait_for_true(
+            lambda: client.execute_command(
+                "FT._DEBUG PAUSEPOINT TEST background_search_completing"
+            ) > 0
+        )
+        client.execute_command("HSET", "doc:1", "content", "goodbye")
+        IndexingTestHelper.wait_for_indexing_complete_on_node(client, "idx")
+        client.execute_command("FT._DEBUG PAUSEPOINT RESET background_search_completing")
+        search_thread.join()
+
+        assert search_err[0] is None
+        assert search_res[0] == [1, b"doc:control", [b"c", b"hello control"]]
+        assert int(client.info("SEARCH")["search_predicate_revalidation"]) > before
+
+
 class TestFullTextInFlightBlockingCME(ValkeySearchClusterTestCaseDebugMode):
     """Tests for CME (cluster) mode."""
 
@@ -700,3 +734,45 @@ class TestFullTextInFlightBlockingCME(ValkeySearchClusterTestCaseDebugMode):
         # After mutations complete, no document contains "hello"
         result = search_res[0]
         assert result[0] == 0
+
+    def test_revalidation_with_aliased_text_field(self):
+        """A shard revalidates a document mutated after its search when the text
+        field's alias differs from its identifier (`content AS c`)."""
+        coordinator: Valkey = self.client_for_primary(0)
+        cluster_client: ValkeyCluster = self.new_cluster_client()
+        primary_clients = self.get_all_primary_clients()
+
+        coordinator.execute_command(
+            "FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:",
+            "SCHEMA", "content", "AS", "c", "TEXT"
+        )
+        control_key = self._find_key_for_node(primary_clients[2], "doc:control:")
+        cluster_client.execute_command("HSET", control_key, "content", "hello control")
+
+        # The coordinator's own shard and a remote shard each decode the request.
+        for owner in primary_clients[:2]:
+            key = self._find_key_for_node(owner, "doc:owner:")
+            cluster_client.execute_command("HSET", key, "content", "hello world")
+            IndexingTestHelper.wait_for_indexing_complete_on_all_nodes(primary_clients, "idx")
+            before = int(owner.info("SEARCH")["search_predicate_revalidation"])
+
+            owner.execute_command("FT._DEBUG PAUSEPOINT SET background_search_completing")
+            search_thread, search_res, search_err = run_in_thread(
+                lambda: coordinator.execute_command(
+                    "FT.SEARCH", "idx", "@c:hello", "RETURN", "1", "c"
+                )
+            )
+            waiters.wait_for_true(
+                lambda: owner.execute_command(
+                    "FT._DEBUG PAUSEPOINT TEST background_search_completing"
+                ) > 0
+            )
+            cluster_client.execute_command("HSET", key, "content", "goodbye")
+            IndexingTestHelper.wait_for_indexing_complete_on_node(owner, "idx")
+            owner.execute_command("FT._DEBUG PAUSEPOINT RESET background_search_completing")
+            search_thread.join()
+
+            assert search_err[0] is None
+            assert search_res[0] == [
+                1, control_key.encode(), [b"c", b"hello control"]]
+            assert int(owner.info("SEARCH")["search_predicate_revalidation"]) > before

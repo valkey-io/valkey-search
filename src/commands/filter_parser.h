@@ -66,6 +66,10 @@ struct FilterParseResults {
   QueryOperations query_operations = QueryOperations::kNone;
   bool is_match_all = false;
 };
+// The identifiers of the attributes a predicate tree reads.
+absl::flat_hash_set<std::string> FilterIdentifiers(
+    const query::Predicate* root, const IndexSchema& index_schema);
+
 class FilterParser {
  public:
   FilterParser(const IndexSchema& index_schema, absl::string_view expression,
@@ -87,7 +91,6 @@ class FilterParser {
   bool expression_valid_utf8_{false};
   size_t pos_{0};
   size_t node_count_{0};
-  absl::flat_hash_set<std::string> filter_identifiers_;
   QueryOperations query_operations_{QueryOperations::kNone};
 
   struct TokenResult {

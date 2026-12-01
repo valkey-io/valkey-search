@@ -140,7 +140,7 @@ SchemaManager::SchemaManager(
           return this->OnMetadataCallback(obj_name, metadata, fingerprint,
                                           version);
         },
-        [this](auto) { return this->GetMinVersion(); });
+        [this](auto) { return this->GetMinVersion(); }, ValidateMetadata);
   }
 }
 
@@ -473,6 +473,24 @@ absl::flat_hash_set<std::string> SchemaManager::GetIndexSchemasInDB(
     int db_num) const {
   absl::MutexLock lock(&db_to_index_schemas_mutex_);
   return GetIndexSchemasInDBInternal(db_num);
+}
+
+absl::Status SchemaManager::ValidateMetadata(
+    absl::string_view encoded_id, const google::protobuf::Any &metadata) {
+  data_model::IndexSchema schema;
+  if (!metadata.UnpackTo(&schema)) {
+    return absl::InvalidArgumentError("Unable to unpack index schema");
+  }
+  // Compare against the id this schema would be stored under, not the decoded
+  // id: decoding is ambiguous for db-0 names that start with a {<digits>} tag.
+  if (coordinator::ObjName(schema.db_num(), schema.name()).Encode() !=
+      encoded_id) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("index schema ", schema.db_num(), "/",
+                     vmsdk::config::RedactIfNeeded(schema.name()),
+                     " does not match its id"));
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<uint64_t> SchemaManager::ComputeFingerprint(
@@ -939,6 +957,29 @@ void SchemaManager::OnServerCronCallback(ValkeyModuleCtx *ctx,
                                          [[maybe_unused]] void *data) {
   SchemaManager::Instance().PerformBackfill(
       ctx, options::GetBackfillBatchSize().GetValue());
+}
+
+void SchemaManager::AtFork() {
+  // The queue is main-thread state, so a fork from another thread (popen)
+  // skips it; the manager may not exist yet for an early fork.
+  if (!vmsdk::IsMainThread() || *schema_manager_instance == nullptr) {
+    return;
+  }
+  auto &manager = Instance();
+  // Copy the schemas out so ProcessMultiQueue, which waits on the writer pool,
+  // does not run under db_to_index_schemas_mutex_.
+  std::vector<std::shared_ptr<IndexSchema>> schemas;
+  {
+    absl::MutexLock lock(&manager.db_to_index_schemas_mutex_);
+    for (const auto &[db_num, schema_map] : manager.db_to_index_schemas_) {
+      for (const auto &[name, schema] : schema_map) {
+        schemas.push_back(schema);
+      }
+    }
+  }
+  for (const auto &schema : schemas) {
+    schema->ProcessMultiQueue();
+  }
 }
 
 void SchemaManager::OnShutdownCallback(ValkeyModuleCtx *ctx,

@@ -10,6 +10,8 @@
 
 #include <optional>
 
+#include "absl/container/inlined_vector.h"
+#include "absl/strings/string_view.h"
 #include "src/commands/commands.h"
 #include "src/query/search.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
@@ -69,16 +71,37 @@ struct SearchCommand : public QueryCommand {
     bool sort_by_vec_score{false};
     bool nil_absent_sort_key{false};
     std::string sort_key_prefix;
+    std::optional<query::SortByKey> sortby_key;
     // The single VR distance field name (query::GetVrScoreFieldName).
     // Empty unless the query named the distance ($yield_distance_as or AS).
     std::string vr_field;
   };
   RowFormat GetRowFormat() const;
+  // One RETURN field of a document, as replied: the name, then the value.
+  struct ReturnField {
+    absl::string_view name;
+    absl::string_view value;
+    // The value is the neighbor's distance, formatted when replied.
+    bool is_distance{false};
+  };
+  using ReturnFields = absl::InlinedVector<ReturnField, 8>;
+  // The RETURN fields this document has, in RETURN order. Views into the
+  // command and the neighbor, valid while both are.
+  ReturnFields CollectReturnFields(const indexes::Neighbor &neighbor,
+                                   const RowFormat &format) const;
   // Replies a document's elements: key, [score], [sort key], fields. Returns
-  // the number of elements replied.
+  // the number of elements replied, always RowElementCount().
   size_t ReplyRowElements(ValkeyModuleCtx *ctx,
                           const indexes::Neighbor &neighbor,
                           const RowFormat &format) const;
+  // Number of elements ReplyRowElements replies for any row, so arrays can be
+  // replied with their length up front rather than VALKEYMODULE_POSTPONED_LEN
+  // (each postponed length costs the server a reply-list node).
+  size_t RowElementCount() const;
+  // Same as the public ReplyRows, with the row format computed once by the
+  // caller: GetRowFormat() counts compatibility uses.
+  void ReplyRows(ValkeyModuleCtx *ctx, const query::SearchResult &search_result,
+                 size_t start, size_t end, const RowFormat &format) const;
 };
 
 }  // namespace valkey_search

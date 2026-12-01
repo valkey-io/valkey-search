@@ -32,6 +32,7 @@
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/search_converter.h"
 #include "src/coordinator/util.h"
+#include "src/index_schema.h"
 #include "src/indexes/vector_base.h"
 #include "src/query/content_bounded_fanout.h"
 #include "src/query/fanout_merge.h"
@@ -142,10 +143,18 @@ struct SearchPartitionResultsTracker {
     if (content_sizes) {
       content_sizes->Record(response);
     }
+    std::optional<std::string> refile_to;
+    if (!response.sortby_keyed_by_lookup_key()) {
+      refile_to = OldShardSortByRefileKey(*parameters);
+    }
     while (response.neighbors_size() > 0) {
       auto neighbor_entry = std::unique_ptr<coordinator::NeighborEntry>(
           response.mutable_neighbors()->ReleaseLast());
       auto neighbor = DecodeNeighborEntry(*neighbor_entry);
+      if (refile_to.has_value() && neighbor.attribute_contents.has_value()) {
+        RefileAliasSortByValue(*neighbor.attribute_contents, *refile_to,
+                               parameters->sortby_parameter->field);
+      }
       AddResult(neighbor);
     }
   }

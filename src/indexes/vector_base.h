@@ -40,6 +40,7 @@
 #include "src/utils/cancel.h"
 #include "src/utils/string_interning.h"
 #include "third_party/hnswlib/hnswlib.h"
+#include "vmsdk/src/huge/flat_hash_map.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
@@ -441,8 +442,10 @@ struct TrackedKeyMetadata {
 // A vector index's key maps, saved ahead of the index content so the index can
 // check each node's key against the keyspace while the node is being loaded.
 struct TrackedKeys {
-  InternedStringHashMap<TrackedKeyMetadata> metadata_by_key;
-  absl::flat_hash_map<uint64_t, InternedStringPtr> key_by_internal_id;
+  vmsdk::HugeFlatHashMap<InternedStringPtr, TrackedKeyMetadata,
+                         InternedStringPtrHash, InternedStringPtrEq>
+      metadata_by_key;
+  vmsdk::HugeFlatHashMap<uint64_t, InternedStringPtr> key_by_internal_id;
 };
 
 class VectorBase : public IndexBase {
@@ -736,7 +739,9 @@ class VectorBase : public IndexBase {
       RDBChunkOutputStream chunked_out) const = 0;
 
   virtual VectorRecord &GetVectorLockFree(uint64_t internal_id) const = 0;
-  virtual VectorRecord &GetVector(uint64_t internal_id) const = 0;
+  // Returns a copy taken under the index lock: a concurrent remove can move
+  // the slot once the lock is released.
+  virtual VectorRecord GetVector(uint64_t internal_id) const = 0;
 
   // The keyspace's shared copy of `key`'s vector if it still equals `saved`,
   // the vector the RDB holds for the key; nullopt if the key changed since.
@@ -781,11 +786,12 @@ class VectorBase : public IndexBase {
   // races can occur during the search phase.
   absl::StatusOr<uint64_t> GetInternalIdDuringSearch(
       const InternedStringPtr &key) const ABSL_NO_THREAD_SAFETY_ANALYSIS;
-  absl::flat_hash_map<uint64_t, InternedStringPtr> key_by_internal_id_
+  vmsdk::HugeFlatHashMap<uint64_t, InternedStringPtr> key_by_internal_id_
       ABSL_GUARDED_BY(key_to_metadata_mutex_);
 
-  InternedStringHashMap<TrackedKeyMetadata> tracked_metadata_by_key_
-      ABSL_GUARDED_BY(key_to_metadata_mutex_);
+  vmsdk::HugeFlatHashMap<InternedStringPtr, TrackedKeyMetadata,
+                         InternedStringPtrHash, InternedStringPtrEq>
+      tracked_metadata_by_key_ ABSL_GUARDED_BY(key_to_metadata_mutex_);
   uint64_t inc_id_ ABSL_GUARDED_BY(key_to_metadata_mutex_){0};
   mutable absl::Mutex key_to_metadata_mutex_;
   absl::StatusOr<std::pair<float, hnswlib::labeltype>>

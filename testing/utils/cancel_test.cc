@@ -57,7 +57,7 @@ void PollOnceConcurrently(cancel::Token &token, int threads) {
       ready.fetch_add(1);
       while (ready.load() < threads) {
       }
-      copy.IsCancelled();
+      EXPECT_TRUE(copy.IsCancelled());
     });
   }
   for (auto &poller : pollers) {

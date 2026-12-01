@@ -159,12 +159,11 @@ class PredicateEvaluator : public query::Evaluator {
       record = converted.get();
     }
     auto distance = vector_index->RecomputeRangeDistance(
-        vmsdk::ToStringView(record), query_vector);
-    if (!distance.ok() ||
-        *distance > static_cast<float>(predicate.GetRadius())) {
+        vmsdk::ToStringView(record), query_vector, predicate.GetRadius());
+    if (!distance.ok() || !distance->has_value()) {
       return EvaluationResult(false);
     }
-    return {true, *distance};
+    return {true, **distance};
   }
 
  private:

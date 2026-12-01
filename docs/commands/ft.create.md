@@ -105,13 +105,13 @@ See [Numeric Field Format](../topics/search-data-formats.md#numeric-fields) for 
 
 - `FLAT:` This algorithm provides exact answers, but has runtime proportional to the number of indexed vectors and thus may not be appropriate for large data sets.
   - `DIM <number>` (required): Specifies the number of dimensions in a vector, from 1 to `search.max-vector-dimensions` (default 32768).
-  - `TYPE [FLOAT32 | FLOAT16 | BFLOAT16]` (required): Element data type. `FLOAT16` and `BFLOAT16` halve the memory used per vector at some cost in precision; see [Supported Data Types](../topics/search-data-formats.md#supported-data-types).
+  - `TYPE [FLOAT32 | FLOAT16 | BFLOAT16 | FLOAT64]` (required): Element data type. `FLOAT16` and `BFLOAT16` halve the memory used per vector at some cost in precision; `FLOAT64` doubles it for higher precision; see [Supported Data Types](../topics/search-data-formats.md#supported-data-types).
   - `DISTANCE_METRIC [L2 | IP | COSINE]` (required): Specifies the distance algorithm
   - `INITIAL_CAP <size>` (optional): Initial index size. The default is 10240; the range is 1 to 10000000.
   - `BLOCK_SIZE <size>` (optional): Number of vectors by which the index capacity grows when it is full. The default is 1024; the range is 1 to 10000000.
 - `HNSW:` The HNSW algorithm provides approximate answers, but operates substantially faster than `FLAT`.
   - `DIM <number>` (required): Specifies the number of dimensions in a vector, from 1 to `search.max-vector-dimensions` (default 32768).
-  - `TYPE [FLOAT32 | FLOAT16 | BFLOAT16]` (required): Element data type. `FLOAT16` and `BFLOAT16` halve the memory used per vector at some cost in precision; see [Supported Data Types](../topics/search-data-formats.md#supported-data-types).
+  - `TYPE [FLOAT32 | FLOAT16 | BFLOAT16 | FLOAT64]` (required): Element data type. `FLOAT16` and `BFLOAT16` halve the memory used per vector at some cost in precision; `FLOAT64` doubles it for higher precision; see [Supported Data Types](../topics/search-data-formats.md#supported-data-types).
   - `INITIAL_CAP <size>` (optional): Initial index size. The default is 10240; the range is 1 to 10000000.
   - `M <number>` (optional): Number of maximum allowed outgoing edges for each node in the graph in each layer. on layer zero the maximal number of outgoing edges will be 2\*M. Default is 16, the minimum is 2. The maximum is set by `search.max-vector-m`.
   - `EF_CONSTRUCTION <number>` (optional): controls the number of vectors examined during index construction. Higher values for this parameter will improve recall ratio at the expense of longer index creation times. The default value is 200. The maximum is set by `search.max-vector-ef-construction`.

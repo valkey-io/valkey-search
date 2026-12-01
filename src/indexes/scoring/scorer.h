@@ -24,6 +24,7 @@ namespace valkey_search::indexes::scoring {
 // built with); detect ±inf and NaN by IEEE 754 bit pattern instead.
 bool IsInf(float f);
 bool IsNaN(float f);
+bool IsInf(double d);
 
 inline bool IsNaN(double d) {
   constexpr uint64_t kExponentMask = uint64_t{0x7ff} << 52;

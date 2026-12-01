@@ -49,7 +49,10 @@ class VectorFlat : public VectorType<T> {
   using VectorType<T>::Init;
 
  public:
-  using FlatIndex = hnswlib::BruteforceSearch<float, VectorRecord>;
+  using typename VectorType<T>::MagnitudeT;
+  using typename VectorType<T>::DistanceT;
+  using typename VectorType<T>::StoredVector;
+  using FlatIndex = hnswlib::BruteforceSearch<DistanceT, StoredVector>;
 
   static absl::StatusOr<std::shared_ptr<VectorFlat<T>>> Create(
       const data_model::VectorIndex &vector_index_proto,
@@ -67,7 +70,7 @@ class VectorFlat : public VectorType<T> {
       TrackedKeys *key_labels = nullptr) ABSL_NO_THREAD_SAFETY_ANALYSIS;
   ~VectorFlat() override = default;
 
-  const hnswlib::SpaceInterface<float> *GetSpace() const {
+  const hnswlib::SpaceInterface<DistanceT> *GetSpace() const {
     return space_.get();
   }
   int GetBlockSize() const { return block_size_; }
@@ -113,9 +116,9 @@ class VectorFlat : public VectorType<T> {
   // Lock-free search optimization: Phase-based locking guarantees that queries
   // and resizes/mutations are strictly mutually exclusive. Therefore, no data
   // races can occur during the search phase.
-  float ComputeDistance(
+  DistanceT ComputeDistance(
       absl::string_view query, const VectorRecord &vector_record,
-      float query_magnitude) const override ABSL_NO_THREAD_SAFETY_ANALYSIS;
+      MagnitudeT query_magnitude) const override ABSL_NO_THREAD_SAFETY_ANALYSIS;
   VectorRecord &GetVectorLockFree(uint64_t internal_id) const override
       ABSL_NO_THREAD_SAFETY_ANALYSIS;
   VectorRecord GetVector(uint64_t internal_id) const override

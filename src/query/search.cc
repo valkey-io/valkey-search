@@ -741,10 +741,9 @@ size_t EvaluateFilterAsPrimary(
         auto *vector_index =
             dynamic_cast<indexes::VectorBase *>(index_result.value().get());
         if (vector_index != nullptr && !vr_pred->GetQueryVector().empty()) {
-          indexes::RangeQuery range{
-              .radius = static_cast<float>(vr_pred->GetRadius()),
-              .epsilon = vr_pred->GetSearchEpsilon(),
-              .ef_runtime = vr_pred->GetEfRuntime()};
+          indexes::RangeQuery range{.radius = vr_pred->GetRadius(),
+                                    .epsilon = vr_pred->GetSearchEpsilon(),
+                                    .ef_runtime = vr_pred->GetEfRuntime()};
           if (range_probe_limit != SIZE_MAX) {
             range.probe_limit = range_probe_limit;
           }
@@ -850,46 +849,33 @@ void EvaluatePrefilteredKeys(
   }
 }
 
-std::priority_queue<std::pair<float, hnswlib::labeltype>>
-CalcBestMatchingPrefilteredKeys(
+absl::StatusOr<std::vector<indexes::Neighbor>> CalcBestMatchingPrefilteredKeys(
     const SearchParameters &parameters,
     std::queue<std::unique_ptr<indexes::EntriesFetcherBase>> &entries_fetchers,
     indexes::VectorBase *vector_index, size_t qualified_entries,
     query::QueryContext &query_ctx) {
-  std::priority_queue<std::pair<float, hnswlib::labeltype>> results;
-  float query_magnitude = indexes::kDefaultMagnitude;
-  if (vector_index->GetNormalize()) {
-    query_magnitude = indexes::CalcReciprocalMagnitude(
-        parameters.query, vector_index->GetVectorDataType());
-  }
+  auto results =
+      vector_index->CreateNearestKeys(parameters.query, parameters.k);
   auto results_appender =
-      [&results, &parameters, vector_index, query_magnitude](
-          const InternedStringPtr &key,
-          absl::flat_hash_set<const char *> &top_keys) -> bool {
-    return vector_index->AddPrefilteredKey(parameters.query, query_magnitude,
-                                           key, parameters.k, results,
-                                           top_keys);
+      [&results](const InternedStringPtr &key,
+                 absl::flat_hash_set<const char *> &top_keys) -> bool {
+    return results->Add(key, top_keys);
   };
   EvaluatePrefilteredKeys(parameters, entries_fetchers,
                           std::move(results_appender), qualified_entries,
                           /*stop_on_fetch_limit=*/false, query_ctx);
-  return results;
+  return results->CreateReply();
 }
 
 // For pure-vector queries with INKEYS: compute K nearest within the set,
 // not the global top-K filtered by INKEYS (which silently drops in-set docs
 // outside the global top-K).
-std::priority_queue<std::pair<float, hnswlib::labeltype>>
-CalcBestMatchingInkeys(const SearchParameters &parameters,
-                       indexes::VectorBase *vector_index) {
-  std::priority_queue<std::pair<float, hnswlib::labeltype>> results;
+absl::StatusOr<std::vector<indexes::Neighbor>> CalcBestMatchingInkeys(
+    const SearchParameters &parameters, indexes::VectorBase *vector_index) {
   CHECK(parameters.inkeys.has_value());
-  float query_magnitude = indexes::kDefaultMagnitude;
-  if (vector_index->GetNormalize()) {
-    query_magnitude = indexes::CalcReciprocalMagnitude(
-        parameters.query, vector_index->GetVectorDataType());
-  }
-  // Passed for API compatibility with AddPrefilteredKey, dedup is a no-op here
+  auto results =
+      vector_index->CreateNearestKeys(parameters.query, parameters.k);
+  // Passed for API compatibility with NearestKeys::Add, dedup is a no-op here
   // since INKEYS are already unique (flat_hash_set, iterated once).
   absl::flat_hash_set<const char *> top_keys;
   for (const auto &key_str : *parameters.inkeys) {
@@ -897,10 +883,9 @@ CalcBestMatchingInkeys(const SearchParameters &parameters,
       break;
     }
     InternedStringPtr key = StringInternStore::Intern(key_str);
-    vector_index->AddPrefilteredKey(parameters.query, query_magnitude, key,
-                                    parameters.k, results, top_keys);
+    results->Add(key, top_keys);
   }
-  return results;
+  return results->CreateReply();
 }
 
 SortByKey::SortByKey(const IndexSchema &schema,
@@ -1184,10 +1169,9 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
       auto *vector_index =
           dynamic_cast<indexes::VectorBase *>(index_result.value().get());
       if (vector_index != nullptr) {
-        const indexes::RangeQuery range{
-            .radius = static_cast<float>(vr_pred->GetRadius()),
-            .epsilon = vr_pred->GetSearchEpsilon(),
-            .ef_runtime = vr_pred->GetEfRuntime()};
+        const indexes::RangeQuery range{.radius = vr_pred->GetRadius(),
+                                        .epsilon = vr_pred->GetSearchEpsilon(),
+                                        .ef_runtime = vr_pred->GetEfRuntime()};
         VMSDK_ASSIGN_OR_RETURN(
             auto range_result,
             vector_index->SearchRange(vr_pred->GetQueryVector(), range,
@@ -1322,16 +1306,16 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
         // that is outside the radius (or not tracked in the vector index) has
         // no VR distance: mark has_vr_distance=false so it sorts after all
         // genuine VR matches and carries no yielded distance, matching a
-        // text-only match with no vdist. The +inf sentinel in the float is the
-        // cross-shard marker (fanout.cc); other readers use has_vr_distance.
-        float distance;
+        // text-only match with no vdist. The +inf sentinel in the distance is
+        // the cross-shard marker (fanout.cc); other readers use
+        // has_vr_distance.
+        double distance;
         bool has_vr_distance = true;
         if (eval_result.HasVrScore()) {
           distance = eval_result.vr_distance;
         } else if (vr_vector_index != nullptr) {
           auto within = vr_vector_index->IsWithinVectorRange(
-              key, vr_predicate->GetQueryVector(),
-              static_cast<float>(vr_predicate->GetRadius()));
+              key, vr_predicate->GetQueryVector(), vr_predicate->GetRadius());
           if (within.ok() && within->has_value()) {
             distance = within->value();
           } else {
@@ -1888,16 +1872,12 @@ absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
         << qualified_entries;
     // Do an exact nearest neighbour search on the reduced search space.
     ++Metrics::GetStats().query_prefiltering_requests_cnt;
-    std::priority_queue<std::pair<float, hnswlib::labeltype>> results;
-    if (has_filter) {
-      results = CalcBestMatchingPrefilteredKeys(parameters, entries_fetchers,
-                                                vector_index, qualified_entries,
-                                                query_ctx);
-    } else {
-      results = CalcBestMatchingInkeys(parameters, vector_index);
-    }
-
-    VMSDK_ASSIGN_OR_RETURN(auto neighbors, vector_index->CreateReply(results));
+    VMSDK_ASSIGN_OR_RETURN(
+        auto neighbors, has_filter
+                            ? CalcBestMatchingPrefilteredKeys(
+                                  parameters, entries_fetchers, vector_index,
+                                  qualified_entries, query_ctx)
+                            : CalcBestMatchingInkeys(parameters, vector_index));
     ApplyHybridTextScore(parameters, neighbors, query_ctx);
     return neighbors;
   }
@@ -2686,7 +2666,7 @@ absl::Status PostParseVectorRangeParameters(
           // the filter parser already rejects as a literal radius. IsNaN
           // reads the bits, since the build uses -ffast-math.
           if (!absl::SimpleAtod(std::string(radius_string), &radius) ||
-              indexes::scoring::IsNaN(static_cast<float>(radius))) {
+              indexes::scoring::IsNaN(radius)) {
             return absl::InvalidArgumentError(
                 absl::StrCat("VECTOR_RANGE radius '", radius_string,
                              "' is not a valid number"));

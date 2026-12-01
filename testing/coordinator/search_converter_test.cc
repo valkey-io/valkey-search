@@ -375,7 +375,8 @@ TEST_F(SearchConverterTest, RejectsMalformedVectorRangeInputs) {
   ASSERT_TRUE(result.ok()) << result.status();
   auto* vr = dynamic_cast<query::VectorRangePredicate*>(result->get());
   ASSERT_NE(vr, nullptr);
-  EXPECT_EQ(vr->GetRadius(), std::numeric_limits<float>::max());
+  // The index converts the decoded radius to its distance type at search time.
+  EXPECT_EQ(vr->GetRadius(), std::numeric_limits<double>::max());
 }
 
 // A per-query VECTOR_RANGE EF_RUNTIME must reach the shard, and its absence

@@ -382,8 +382,8 @@ bool MayExecuteVectorRange(const Predicate *predicate, bool negate) {
 }
 
 struct PrimaryFilterEstimate {
-  size_t size;
-  bool executes_vector_range;
+  size_t size{0};
+  bool executes_vector_range{false};
   // An HNSW walk's cost follows the matches it finds, so a probe capped at a
   // sibling's size stays cheap. A FLAT scan visits every vector regardless,
   // which already costs more than checking that sibling's candidates.

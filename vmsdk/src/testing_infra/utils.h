@@ -30,7 +30,7 @@ struct RLimitGuard {
   }
   ~RLimitGuard() { EXPECT_EQ(setrlimit(type_, &saved_size_), 0); }
   size_t type_;
-  struct rlimit saved_size_;
+  struct rlimit saved_size_ = {};
 };
 
 #define VMSDK_EXPECT_DEATH(statement, matcher) \

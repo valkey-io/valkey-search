@@ -758,7 +758,7 @@ class VectorBase : public IndexBase {
   InternedStringPtr interned_attribute_identifier_;
   bool normalize_{false};
   data_model::AttributeDataType attribute_data_type_;
-  data_model::DistanceMetric distance_metric_;
+  data_model::DistanceMetric distance_metric_{};
   virtual float ComputeDistance(absl::string_view query,
                                 const VectorRecord &vector_record,
                                 float query_magnitude) const = 0;

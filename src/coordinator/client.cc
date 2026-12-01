@@ -146,7 +146,7 @@ void ClientImpl::SearchIndexPartition(
     ::grpc::ClientContext context;
     std::unique_ptr<SearchIndexPartitionRequest> request;
     google::protobuf::Arena arena;
-    SearchIndexPartitionResponse *response;
+    SearchIndexPartitionResponse *response{nullptr};
     SearchIndexPartitionCallback callback;
     std::unique_ptr<vmsdk::StopWatch> latency_sample;
   };

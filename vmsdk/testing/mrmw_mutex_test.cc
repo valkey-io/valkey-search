@@ -305,6 +305,61 @@ TEST_F(MRMWMutexTest, SkipWait) {
   blocking_refcount.Wait();
 }
 
+// Regression for #1783: a writer parked on the exceeded write quota, before a
+// quota-ignoring writer (ProcessMultiQueue) took the lock, must join that
+// writer rather than wait for a switch it blocks.
+TEST_F(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter) {
+  ThreadPool thread_pool("test-pool-", 3);
+  thread_pool.StartWorkers();
+  MRMWMutexOptions options;
+  options.read_quota_duration = absl::Seconds(1);
+  options.read_switch_grace_period = absl::Microseconds(100);
+  options.write_quota_duration = absl::Milliseconds(1);
+  options.write_switch_grace_period = absl::Microseconds(100);
+  TimeSlicedMRMWMutex mrmw_mutex(options);
+  absl::Notification holder_locked;
+  absl::Notification release_holder;
+  absl::Notification parked_writer_locked;
+  absl::BlockingCounter done(3);
+  thread_pool.Schedule(
+      [&]() {
+        {
+          WriterMutexLock lock(&mrmw_mutex);
+          holder_locked.Notify();
+          release_holder.WaitForNotification();
+        }
+        done.DecrementCount();
+      },
+      ThreadPool::Priority::kHigh);
+  holder_locked.WaitForNotification();
+  thread_pool.Schedule(
+      [&]() {
+        { ReaderMutexLock lock(&mrmw_mutex); }
+        done.DecrementCount();
+      },
+      ThreadPool::Priority::kHigh);
+  // Let the write quota expire with the reader waiting, so the next writer
+  // parks until a switch to read mode and back.
+  absl::SleepFor(absl::Milliseconds(50));
+  thread_pool.Schedule(
+      [&]() {
+        { WriterMutexLock lock(&mrmw_mutex); }
+        parked_writer_locked.Notify();
+        done.DecrementCount();
+      },
+      ThreadPool::Priority::kHigh);
+  absl::SleepFor(absl::Milliseconds(50));
+  {
+    WriterMutexLock lock(&mrmw_mutex, false, /*ignore_time_quota=*/true);
+    EXPECT_TRUE(
+        parked_writer_locked.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    release_holder.Notify();
+  }
+  done.Wait();
+  EXPECT_TRUE(thread_pool.MarkForStop(ThreadPool::StopMode::kGraceful).ok());
+  thread_pool.JoinWorkers();
+}
+
 TEST_F(MRMWMutexTest, ReaderLockMetrics) {
   MRMWMutexOptions options;
   options.read_quota_duration = absl::Seconds(1000);

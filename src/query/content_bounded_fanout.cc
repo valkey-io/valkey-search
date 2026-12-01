@@ -19,6 +19,7 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -467,9 +468,10 @@ bool BoundedContentFanout::RemoveUnresolvableCandidates() {
   // be resolved either; they were never returned, so they are not counted.
   const size_t before = candidates_.size();
   size_t dropped = 0;
-  // Read under the lock here: the analysis cannot see that the lambda runs
-  // while it is held.
-  const std::vector<bool> &failed_shards = failed_shards_;
+  // Copied under the lock: the analysis cannot see that the lambda runs while
+  // it is held, and follows a reference back to the guarded member.
+  const absl::InlinedVector<bool, 16> failed_shards(failed_shards_.begin(),
+                                                    failed_shards_.end());
   candidates_.erase(
       std::remove_if(candidates_.begin(), candidates_.end(),
                      [&](const Candidate &candidate) {

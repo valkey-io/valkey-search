@@ -14,6 +14,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
+#include "gtest/gtest_prod.h"
 #include "vmsdk/src/utils.h"
 
 namespace vmsdk {
@@ -139,6 +140,7 @@ class ABSL_LOCKABLE TimeSlicedMRMWMutex {
   int switches_ ABSL_GUARDED_BY(mutex_){0};
   uint32_t may_prolong_count_ ABSL_GUARDED_BY(mutex_){0};
   uint32_t ignore_time_quota_count_ ABSL_GUARDED_BY(mutex_){0};
+  FRIEND_TEST(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter);
 };
 
 class ABSL_SCOPED_LOCKABLE ReaderMutexLock {

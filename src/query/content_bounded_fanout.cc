@@ -467,6 +467,9 @@ bool BoundedContentFanout::RemoveUnresolvableCandidates() {
   // be resolved either; they were never returned, so they are not counted.
   const size_t before = candidates_.size();
   size_t dropped = 0;
+  // Read under the lock here: the analysis cannot see that the lambda runs
+  // while it is held.
+  const std::vector<bool> &failed_shards = failed_shards_;
   candidates_.erase(
       std::remove_if(candidates_.begin(), candidates_.end(),
                      [&](const Candidate &candidate) {
@@ -475,7 +478,7 @@ bool BoundedContentFanout::RemoveUnresolvableCandidates() {
                        }
                        dropped += candidate.requested;
                        return candidate.requested ||
-                              failed_shards_[candidate.shard];
+                              failed_shards[candidate.shard];
                      }),
       candidates_.end());
   total_count_ -= std::min(dropped, total_count_);

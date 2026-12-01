@@ -190,6 +190,9 @@ class Tag : public IndexBase {
   // Normalize a tag for storage / lookup: lowercase if !case_sensitive_,
   // pass-through otherwise.
   std::string Normalize(absl::string_view tag) const;
+  // Normalize each tag in `tags`, for diffing old vs. new tag sets.
+  absl::flat_hash_set<std::string> NormalizeTags(
+      const absl::flat_hash_set<absl::string_view> &tags) const;
 
   mutable absl::Mutex index_mutex_;
   struct TagInfo {

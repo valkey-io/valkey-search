@@ -2713,23 +2713,6 @@ TEST_F(NeighborRecordTest, LoadAllDoesNotOverwriteTheScoreColumn) {
 
 namespace {
 
-// Reports "not cancelled" for the first `grace` polls and cancelled after
-// that, which is how a deadline expiring partway through a stage looks.
-class CancelAfterPolls : public cancel::Base {
- public:
-  explicit CancelAfterPolls(size_t grace) : grace_(grace) {}
-  bool IsCancelled() override {
-    ++polls_;
-    return polls_ > grace_;
-  }
-  void Cancel() override { grace_ = 0; }
-  size_t polls() const { return polls_; }
-
- private:
-  size_t grace_;
-  size_t polls_{0};
-};
-
 // Larger than kCancellationPollInterval (1024) so a stage has to poll partway
 // through, and not a multiple of it so the loop does not end on a poll.
 constexpr size_t kBigRecordCount = 3000;
@@ -2755,8 +2738,8 @@ struct AggregateCancelTest : public AggregateExecTest {};
 
 TEST_F(AggregateCancelTest, ApplyStopsMidStage) {
   auto param = MakeStages("APPLY @n1+1 as fred");
-  auto token = std::make_shared<CancelAfterPolls>(0);
-  param->cancellation_token = token;
+  auto token = std::make_shared<PollCountingToken>(0);
+  param->cancellation_token = token->token();
   auto records = MakeDataFor(param.get(), kBigRecordCount);
   ExpectCancelled(param->stages_[0]->Execute(records));
   // Stopped inside the loop rather than after draining the input.
@@ -2765,8 +2748,8 @@ TEST_F(AggregateCancelTest, ApplyStopsMidStage) {
 
 TEST_F(AggregateCancelTest, FilterStopsMidStage) {
   auto param = MakeStages("FILTER @n1>=0");
-  auto token = std::make_shared<CancelAfterPolls>(1);
-  param->cancellation_token = token;
+  auto token = std::make_shared<PollCountingToken>(1);
+  param->cancellation_token = token->token();
   auto records = MakeDataFor(param.get(), kBigRecordCount);
   ExpectCancelled(param->stages_[0]->Execute(records));
   EXPECT_EQ(token->polls(), 2);
@@ -2774,8 +2757,8 @@ TEST_F(AggregateCancelTest, FilterStopsMidStage) {
 
 TEST_F(AggregateCancelTest, GroupByStopsMidStage) {
   auto param = MakeStages("GROUPBY 1 @n1 REDUCE COUNT 0 AS cnt");
-  auto token = std::make_shared<CancelAfterPolls>(0);
-  param->cancellation_token = token;
+  auto token = std::make_shared<PollCountingToken>(0);
+  param->cancellation_token = token->token();
   auto records = MakeDataFor(param.get(), kBigRecordCount);
   ExpectCancelled(param->stages_[0]->Execute(records));
   EXPECT_EQ(token->polls(), 1);
@@ -2784,8 +2767,8 @@ TEST_F(AggregateCancelTest, GroupByStopsMidStage) {
 TEST_F(AggregateCancelTest, SortByHeapPathStopsMidStage) {
   // The default MAX is 10, so this takes the bounded-heap path.
   auto param = MakeStages("SORTBY 2 @n1 ASC");
-  auto token = std::make_shared<CancelAfterPolls>(0);
-  param->cancellation_token = token;
+  auto token = std::make_shared<PollCountingToken>(0);
+  param->cancellation_token = token->token();
   auto records = MakeDataFor(param.get(), kBigRecordCount);
   ExpectCancelled(param->stages_[0]->Execute(records));
   EXPECT_EQ(token->polls(), 1);
@@ -2800,8 +2783,8 @@ TEST_F(AggregateCancelTest, SortByStableSortPathChecksItsBounds) {
   // A MAX above the input size takes the std::stable_sort path, which cannot
   // be interrupted. It is only as responsive as its two end points.
   auto param = MakeStages("SORTBY 2 @n1 ASC MAX 100000");
-  auto token = std::make_shared<CancelAfterPolls>(0);
-  param->cancellation_token = token;
+  auto token = std::make_shared<PollCountingToken>(0);
+  param->cancellation_token = token->token();
   auto records = MakeDataFor(param.get(), kBigRecordCount);
   ExpectCancelled(param->stages_[0]->Execute(records));
   EXPECT_EQ(token->polls(), 1);
@@ -2815,8 +2798,8 @@ TEST_F(AggregateCancelTest, UncancelledPipelineIsUnchanged) {
       "APPLY @n1+1 as fred FILTER @fred>1 SORTBY 2 @n1 DESC MAX 100000");
   // Never cancels, however often it is polled.
   auto token =
-      std::make_shared<CancelAfterPolls>(std::numeric_limits<size_t>::max());
-  param->cancellation_token = token;
+      std::make_shared<PollCountingToken>(std::numeric_limits<size_t>::max());
+  param->cancellation_token = token->token();
   auto records = MakeDataFor(param.get(), kBigRecordCount);
   for (auto &stage : param->stages_) {
     VMSDK_EXPECT_OK(stage->Execute(records));

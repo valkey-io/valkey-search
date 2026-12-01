@@ -7,9 +7,10 @@
 
 #include "src/utils/cancel.h"
 
-#include <atomic>
+#include <limits>
+#include <memory>
+#include <utility>
 
-#include "absl/base/attributes.h"
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
@@ -27,71 +28,71 @@ static vmsdk::info_field::Integer Timeouts(
 TEST_COUNTER(gRPCCancels);
 TEST_COUNTER(ForceCancels);
 
-//
-// A Concrete implementation of Token that can be used to cancel
-// operations based on a timeout and optionally a gRPC server handle
-//
-struct TokenImpl : public Base {
-  TokenImpl(long long deadline_ms, grpc::CallbackServerContext *context)
-      : deadline_ms_(deadline_ms), context_(context) {}
+namespace {
 
-  void Cancel() override { cancelled_.store(true, std::memory_order_relaxed); }
-
-  bool IsCancelled() override {
-    // A relaxed load and store, not a fetch_add: threads that share a token
-    // (the FT.HYBRID arms) may lose a poll, which only delays the next check.
-    const size_t polls = polls_.load(std::memory_order_relaxed) + 1;
-    if (polls <= TimeoutPollFrequency.GetValue()) {
-      polls_.store(polls, std::memory_order_relaxed);
-      return cancelled_.load(std::memory_order_relaxed);
-    }
-    polls_.store(0, std::memory_order_relaxed);
-    return CheckSources();
+// Only the call that stops `stop` counts it and returns true.
+bool StopAndCount(std::stop_source &stop, vmsdk::info_field::Integer &counter) {
+  if (!stop.request_stop()) {
+    return false;
   }
+  counter.Increment(1);
+  return true;
+}
 
-  // Out of line so that the common path above needs no stack frame.
-  ABSL_ATTRIBUTE_NOINLINE bool CheckSources() {
-    if (!cancelled_.load(std::memory_order_relaxed)) {
-      if (ValkeyModule_Milliseconds() >= deadline_ms_) {
-        if (CancelAndCount(Timeouts)) {
-          VMSDK_LOG(DEBUG, nullptr)
-              << "CANCEL: Timeout reached, cancelling operation";
-        }
-      } else if (context_ && context_->IsCancelled()) {
-        if (CancelAndCount(gRPCCancels)) {
-          VMSDK_LOG(DEBUG, nullptr) << "CANCEL: gRPC context cancelled";
-        }
-      } else if (ForceTimeout.GetValue()) {
-        if (CancelAndCount(ForceCancels)) {
-          VMSDK_LOG(WARNING, nullptr) << "CANCEL: Timeout forced";
-        }
-      } else if (!vmsdk::IsMainThread()) {
-        PAUSEPOINT("Cancel");
+}  // namespace
+
+TokenImpl::TokenImpl(long long deadline_ms,
+                     grpc::CallbackServerContext *context,
+                     size_t poll_frequency,
+                     std::function<bool()> check_for_testing)
+    : poll_frequency_(poll_frequency),
+      deadline_ms_(deadline_ms),
+      context_(context),
+      check_for_testing_(std::move(check_for_testing)) {}
+
+TokenImpl::TokenImpl(const TokenImpl &other)
+    : poll_frequency_(other.poll_frequency_),
+      stop_(other.stop_),
+      deadline_ms_(other.deadline_ms_),
+      context_(other.context_),
+      check_for_testing_(other.check_for_testing_) {}
+
+bool TokenImpl::CheckSources() {
+  if (check_for_testing_) {
+    if (check_for_testing_()) {
+      stop_.request_stop();
+    }
+  } else if (!stop_.stop_requested()) {
+    if (ValkeyModule_Milliseconds() >= deadline_ms_) {
+      if (StopAndCount(stop_, Timeouts)) {
+        VMSDK_LOG(DEBUG, nullptr)
+            << "CANCEL: Timeout reached, cancelling operation";
       }
+    } else if (context_ && context_->IsCancelled()) {
+      if (StopAndCount(stop_, gRPCCancels)) {
+        VMSDK_LOG(DEBUG, nullptr) << "CANCEL: gRPC context cancelled";
+      }
+    } else if (ForceTimeout.GetValue()) {
+      if (StopAndCount(stop_, ForceCancels)) {
+        VMSDK_LOG(WARNING, nullptr) << "CANCEL: Timeout forced";
+      }
+    } else if (!vmsdk::IsMainThread()) {
+      PAUSEPOINT("Cancel");
     }
-    return cancelled_.load(std::memory_order_relaxed);
   }
-
-  // Only the call that cancels the token counts it and returns true.
-  bool CancelAndCount(vmsdk::info_field::Integer &counter) {
-    if (cancelled_.exchange(true, std::memory_order_relaxed)) {
-      return false;
-    }
-    counter.Increment(1);
-    return true;
-  }
-
-  // Relaxed is enough: the flag publishes no other data.
-  std::atomic<bool> cancelled_{false};  // Once cancelled, stay cancelled
-
-  long long deadline_ms_;
-  grpc::CallbackServerContext *context_;
-  std::atomic<size_t> polls_{0};
-};
+  return stop_.stop_requested();
+}
 
 Token Make(long long timeout_ms, grpc::CallbackServerContext *context) {
   long long deadline_ms = timeout_ms + ValkeyModule_Milliseconds();
-  return std::make_shared<TokenImpl>(deadline_ms, context);
+  return std::make_shared<TokenImpl>(deadline_ms, context,
+                                     TimeoutPollFrequency.GetValue());
+}
+
+Token MakeForTesting(std::function<bool()> check) {
+  return std::make_shared<TokenImpl>(std::numeric_limits<long long>::max(),
+                                     nullptr, /*poll_frequency=*/0,
+                                     std::move(check));
 }
 
 }  // namespace cancel

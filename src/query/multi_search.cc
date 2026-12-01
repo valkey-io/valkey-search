@@ -189,7 +189,10 @@ absl::Status PerformMultiSearchLocalAsync(
   for (size_t i = 0; i < arm_count; ++i) {
     arms[i]->tracker = tracker;
     arms[i]->arm_index = i;
-    arms[i]->cancellation_token = shared_token;
+    // A copy per arm: the arms poll concurrently on their own counters.
+    arms[i]->cancellation_token =
+        shared_token ? std::make_shared<cancel::TokenImpl>(*shared_token)
+                     : nullptr;
     // Run the index search only; the database content fetch + mutation check
     // is deferred until after fusion so the multi-arm result is validated
     // atomically as a unit (see FuseThenResolveLocal). With no_content set,

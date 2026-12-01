@@ -16,6 +16,8 @@
 
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "gmock/gmock.h"
 #include "grpcpp/support/status.h"
 #include "gtest/gtest.h"
@@ -23,6 +25,7 @@
 #include "src/indexes/vector_base.h"
 #include "src/query/fanout.h"
 #include "src/query/search.h"
+#include "src/utils/cancel.h"
 #include "src/utils/string_interning.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
@@ -265,6 +268,30 @@ TEST(MultiSearchTrackerTest, ConcurrentCompletions) {
 // Each remote shard's gRPC target must be a valid host:port, which for an IPv6
 // node means a bracketed host.
 class MultiSearchFanoutTest : public ValkeySearchTest {};
+
+class MultiSearchLocalTest : public ValkeySearchTest {};
+
+// Each arm polls its own copy of the query token (#1427). Both arms poll at
+// Search() entry on separate reader threads; TSAN reports a race on the poll
+// counter if they share one token.
+TEST_F(MultiSearchLocalTest, ArmsPollTheirOwnCopiesOfTheQueryToken) {
+  vmsdk::ThreadPool reader_pool("multi-search-local-test", 2);
+  reader_pool.StartWorkers();
+  auto params = MakeParams(2);
+  params->cancellation_token = cancel::Make(60 * 60 * 1000, nullptr);
+  // Already cancelled, so each arm returns at its first poll, before it
+  // touches an index.
+  params->cancellation_token->Cancel();
+  absl::Notification done;
+  params->on_all_arms_complete =
+      [&done](std::unique_ptr<MultiSearchParameters>) { done.Notify(); };
+  VMSDK_EXPECT_OK(
+      PerformMultiSearchLocalAsync(std::move(params), &reader_pool));
+  EXPECT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  VMSDK_EXPECT_OK(
+      reader_pool.MarkForStop(vmsdk::ThreadPool::StopMode::kGraceful));
+  reader_pool.JoinWorkers();
+}
 
 TEST_F(MultiSearchFanoutTest, RemoteTargetsBracketIpv6) {
   auto params = MakeParams(1);

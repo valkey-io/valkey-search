@@ -553,11 +553,13 @@ static auto fanout_uniformity_min_index_size =
 /// Bounded content fan-out (valkey-search#1324): a cluster FT.SEARCH that
 /// returns content asks each shard for K candidates but content for only an
 /// estimated share of them, and fetches any winner that arrived without
-/// content in a second round. See query/fanout_content_limit.h.
+/// content in a second round. Applied only to queries whose content is large
+/// enough to pay for that round (fanout-content-min-bytes). See
+/// query/fanout_content_limit.h.
 constexpr absl::string_view kFanoutBoundedContentConfig{
     "fanout-bounded-content"};
 static auto fanout_bounded_content =
-    config::BooleanBuilder(kFanoutBoundedContentConfig, false).Build();
+    config::BooleanBuilder(kFanoutBoundedContentConfig, true).Build();
 
 /// Register the "fanout-content-refetch-ratio" flag.
 /// Bounded content fan-out: the target fraction of queries that may need the

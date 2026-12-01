@@ -478,6 +478,7 @@ TEST_F(BoundedContentFanoutTest, KnnWithAnOffsetFetchesNothingPastK) {
 TEST_F(BoundedContentFanoutTest, PlanningSkipsBoundsBeyondTheResultsCap) {
   auto &enabled =
       const_cast<vmsdk::config::Boolean &>(options::GetFanoutBoundedContent());
+  const bool was_enabled = enabled.GetValue();
   VMSDK_EXPECT_OK(enabled.SetValue(true));
   auto &min_bytes = options::GetFanoutContentMinBytes();
   const auto default_min_bytes = min_bytes.GetValue();
@@ -490,12 +491,13 @@ TEST_F(BoundedContentFanoutTest, PlanningSkipsBoundsBeyondTheResultsCap) {
       0, options::GetMaxNonVectorSearchResultsFetched().GetValue() + 1ull};
   EXPECT_FALSE(PlanBoundedContentFanout(search, targets_).plan.has_value());
   VMSDK_EXPECT_OK(min_bytes.SetValue(default_min_bytes));
-  VMSDK_EXPECT_OK(enabled.SetValue(false));
+  VMSDK_EXPECT_OK(enabled.SetValue(was_enabled));
 }
 
 TEST_F(BoundedContentFanoutTest, PlanningBoundsOnlyOnceContentIsSeenLarge) {
   auto &enabled =
       const_cast<vmsdk::config::Boolean &>(options::GetFanoutBoundedContent());
+  const bool was_enabled = enabled.GetValue();
   VMSDK_EXPECT_OK(enabled.SetValue(true));
   CapturingSearch search(&completed_);
   search.index_schema = CreateIndexSchema("sized").value();
@@ -510,7 +512,7 @@ TEST_F(BoundedContentFanoutTest, PlanningBoundsOnlyOnceContentIsSeenLarge) {
   EXPECT_FALSE(PlanBoundedContentFanout(search, targets_).plan.has_value());
   sizes.Record(ProjectionKey(search), 1u << 20);
   EXPECT_TRUE(PlanBoundedContentFanout(search, targets_).plan.has_value());
-  VMSDK_EXPECT_OK(enabled.SetValue(false));
+  VMSDK_EXPECT_OK(enabled.SetValue(was_enabled));
 }
 
 TEST_F(BoundedContentFanoutTest, FailedSearchSkipsTheFetchRound) {

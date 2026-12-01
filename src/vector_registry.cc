@@ -680,19 +680,21 @@ size_t VectorRegistry::ProcessPendingUnshares(uint32_t batch_size) {
     // that nothing into tracked_vectors_ is held when the record is erased.
     auto record = tracked_it->second;
     if (hash_vector_sharing_) {
-      int key_type = key_obj ? ValkeyModule_KeyType(key_obj.get())
-                             : VALKEYMODULE_KEYTYPE_EMPTY;
-      // A key that is not visible may be logically expired and still
-      // reference the record; it is erased when the key is deleted. A key
-      // that cannot be opened for write but can be read exists and is busy:
-      // retry it in a later batch.
-      if (key_type == VALKEYMODULE_KEYTYPE_EMPTY) {
-        if (!key_obj &&
-            vmsdk::MakeUniqueValkeyOpenKey(
+      // A key that cannot be opened for write but can be read exists and is
+      // busy: retry it in a later batch. One that cannot be read either may be
+      // logically expired, like an empty key below.
+      if (!key_obj) {
+        if (vmsdk::MakeUniqueValkeyOpenKey(
                 ctx_.get(), key_str.get(),
                 VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_READ)) {
           deferred_nodes.push_back(std::move(item));
         }
+        continue;
+      }
+      // A key that is not visible may be logically expired and still
+      // reference the record; it is erased when the key is deleted.
+      int key_type = ValkeyModule_KeyType(key_obj.get());
+      if (key_type == VALKEYMODULE_KEYTYPE_EMPTY) {
         continue;
       }
       // Likewise a field that is not visible, or a failed copy.

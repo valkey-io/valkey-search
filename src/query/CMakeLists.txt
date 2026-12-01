@@ -106,6 +106,8 @@ set(SRCS_FANOUT ${CMAKE_CURRENT_LIST_DIR}/fanout.cc
                 ${CMAKE_CURRENT_LIST_DIR}/fanout_merge.h
                 ${CMAKE_CURRENT_LIST_DIR}/fanout_content_limit.cc
                 ${CMAKE_CURRENT_LIST_DIR}/fanout_content_limit.h
+                ${CMAKE_CURRENT_LIST_DIR}/fanout_statistics.cc
+                ${CMAKE_CURRENT_LIST_DIR}/fanout_statistics.h
                 ${CMAKE_CURRENT_LIST_DIR}/content_bounded_fanout.cc
                 ${CMAKE_CURRENT_LIST_DIR}/content_bounded_fanout.h
                 ${CMAKE_CURRENT_LIST_DIR}/primary_info_fanout_operation.cc

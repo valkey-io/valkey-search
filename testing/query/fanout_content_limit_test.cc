@@ -115,8 +115,21 @@ std::vector<vmsdk::cluster_map::NodeInfo> Targets(size_t n) {
   return std::vector<vmsdk::cluster_map::NodeInfo>(n);
 }
 
+// Always answers `bound`, to test the planner apart from the gate.
+class FixedGate : public BoundingGate {
+ public:
+  explicit FixedGate(bool bound) : bound_(bound) {}
+  bool ShouldBound(const SearchParameters &) const override { return bound_; }
+
+ private:
+  bool bound_;
+};
+
 // The planner tests build search parameters, which use the module mock.
-class FanoutContentPlannerTest : public ValkeySearchTest {};
+class FanoutContentPlannerTest : public ValkeySearchTest {
+ protected:
+  const FixedGate gate{true};
+};
 
 // Always estimates `value`, to test the planner apart from the estimator.
 class FixedEstimator : public ContentLimitEstimator {
@@ -137,7 +150,7 @@ TEST_F(FanoutContentPlannerTest, PlansKCandidatesAndEstimatedContent) {
   RefetchRateEstimator estimator(0.10);
   auto parameters = TextSearch(0, 10);
   auto targets = Targets(4);
-  auto plan = FanoutContentPlanner(estimator).Plan(parameters, targets);
+  auto plan = FanoutContentPlanner(estimator, gate).Plan(parameters, targets);
   ASSERT_TRUE(plan.has_value());
   EXPECT_EQ(plan->candidate_limit, 10u);
   EXPECT_THAT(plan->content_limits, ElementsAre(5, 5, 5, 5));
@@ -147,7 +160,7 @@ TEST_F(FanoutContentPlannerTest, CandidateLimitIsOffsetPlusCount) {
   FixedEstimator estimator(1);
   auto parameters = TextSearch(5, 10);
   auto targets = Targets(2);
-  auto plan = FanoutContentPlanner(estimator).Plan(parameters, targets);
+  auto plan = FanoutContentPlanner(estimator, gate).Plan(parameters, targets);
   ASSERT_TRUE(plan.has_value());
   EXPECT_EQ(plan->candidate_limit, 15u);
 }
@@ -159,7 +172,7 @@ TEST_F(FanoutContentPlannerTest, VectorQueryUsesK) {
   parameters.k = 20;
   parameters.limit = LimitParameter{0, 10};
   auto targets = Targets(2);
-  auto plan = FanoutContentPlanner(estimator).Plan(parameters, targets);
+  auto plan = FanoutContentPlanner(estimator, gate).Plan(parameters, targets);
   ASSERT_TRUE(plan.has_value());
   EXPECT_EQ(plan->candidate_limit, 20u);
 }
@@ -168,14 +181,40 @@ TEST_F(FanoutContentPlannerTest, NoPlanWhenNothingIsSaved) {
   FixedEstimator estimator(10);
   auto parameters = TextSearch(0, 10);
   auto targets = Targets(4);
-  EXPECT_FALSE(FanoutContentPlanner(estimator).Plan(parameters, targets));
+  EXPECT_FALSE(FanoutContentPlanner(estimator, gate).Plan(parameters, targets));
+}
+
+TEST_F(FanoutContentPlannerTest, NoPlanWhenTheGateDeclines) {
+  FixedEstimator estimator(1);
+  const FixedGate declines(false);
+  auto parameters = TextSearch(0, 10);
+  auto targets = Targets(4);
+  EXPECT_FALSE(
+      FanoutContentPlanner(estimator, declines).Plan(parameters, targets));
+}
+
+TEST_F(FanoutContentPlannerTest, ContentSizeGateBoundsOnlyContentSeenLarge) {
+  ContentSizeStats stats;
+  const ContentSizeGate size_gate(stats, /*min_content_bytes=*/1024);
+  auto parameters = TextSearch(0, 10);
+  EXPECT_FALSE(size_gate.ShouldBound(parameters));  // Not seen yet.
+  stats.Record(ProjectionKey(parameters), 1023);
+  EXPECT_FALSE(size_gate.ShouldBound(parameters));
+  stats.Record(ProjectionKey(parameters), 1u << 20);
+  EXPECT_TRUE(size_gate.ShouldBound(parameters));
+}
+
+TEST_F(FanoutContentPlannerTest, ContentSizeGateWithNoMinimumBoundsAll) {
+  ContentSizeStats stats;
+  auto parameters = TextSearch(0, 10);
+  EXPECT_TRUE(ContentSizeGate(stats, 0).ShouldBound(parameters));
 }
 
 TEST_F(FanoutContentPlannerTest, NoPlanForASingleTarget) {
   FixedEstimator estimator(1);
   auto parameters = TextSearch(0, 10);
   auto targets = Targets(1);
-  EXPECT_FALSE(FanoutContentPlanner(estimator).Plan(parameters, targets));
+  EXPECT_FALSE(FanoutContentPlanner(estimator, gate).Plan(parameters, targets));
 }
 
 TEST_F(FanoutContentPlannerTest, IneligibleShapes) {
@@ -217,7 +256,7 @@ TEST_F(FanoutContentPlannerTest, SharesFollowSlotOwnership) {
   targets[1].shard = &small;
   RefetchRateEstimator estimator(0.10);
   auto parameters = TextSearch(0, 100);
-  auto plan = FanoutContentPlanner(estimator).Plan(parameters, targets);
+  auto plan = FanoutContentPlanner(estimator, gate).Plan(parameters, targets);
   ASSERT_TRUE(plan.has_value());
   std::vector<uint64_t> expected(2);
   estimator.Estimate({100, std::vector<double>{0.75, 0.25}},
@@ -233,7 +272,7 @@ TEST_F(FanoutContentPlannerTest, UnknownSlotOwnershipFallsBackToEqualShares) {
   targets[0].shard = &known;  // targets[1].shard stays null
   RefetchRateEstimator estimator(0.10);
   auto parameters = TextSearch(0, 10);
-  auto plan = FanoutContentPlanner(estimator).Plan(parameters, targets);
+  auto plan = FanoutContentPlanner(estimator, gate).Plan(parameters, targets);
   ASSERT_TRUE(plan.has_value());
   EXPECT_THAT(plan->content_limits, ElementsAre(8, 8));
 }

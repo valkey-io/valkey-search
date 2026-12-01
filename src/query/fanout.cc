@@ -35,6 +35,7 @@
 #include "src/indexes/vector_base.h"
 #include "src/query/content_bounded_fanout.h"
 #include "src/query/fanout_merge.h"
+#include "src/query/fanout_statistics.h"
 #include "src/query/multi_search.h"
 #include "src/query/search.h"
 #include "src/utils/string_interning.h"
@@ -100,6 +101,10 @@ struct SearchPartitionResultsTracker {
   std::shared_ptr<query::MultiSearchTracker> meta_tracker_;
   size_t arm_index_{0};
 
+  // Records the remote replies' content sizes, if this query is sampled for
+  // bounded content planning (fanout_statistics.h).
+  std::shared_ptr<const ContentSizeSampler> content_sizes;
+
   SearchPartitionResultsTracker(int outstanding_requests, int k,
                                 std::unique_ptr<SearchParameters> parameters)
       : outstanding_requests(outstanding_requests),
@@ -134,6 +139,9 @@ struct SearchPartitionResultsTracker {
     absl::MutexLock lock(&mutex);
     accumulated_total_count.fetch_add(response.total_count(),
                                       std::memory_order_relaxed);
+    if (content_sizes) {
+      content_sizes->Record(response);
+    }
     while (response.neighbors_size() > 0) {
       auto neighbor_entry = std::unique_ptr<coordinator::NeighborEntry>(
           response.mutable_neighbors()->ReleaseLast());
@@ -333,10 +341,11 @@ absl::Status PerformSearchFanoutAsync(
     vmsdk::ThreadPool *thread_pool) {
   // Queue depth admission check is in commands.cc (before BlockedClient
   // creation) so that returning an error doesn't crash the blocked client.
-  if (auto plan = PlanBoundedContentFanout(*parameters, search_targets)) {
+  auto content = PlanBoundedContentFanout(*parameters, search_targets);
+  if (content.plan) {
     return PerformBoundedContentFanoutAsync(
         search_targets, coordinator_client_pool, std::move(parameters),
-        std::move(*plan), thread_pool);
+        std::move(*content.plan), std::move(content.sampler), thread_pool);
   }
   auto request = coordinator::ParametersToGRPCSearchRequest(*parameters);
   uint64_t index_size = parameters->index_schema->GetDbKeyInfoSize();
@@ -388,6 +397,7 @@ absl::Status PerformSearchFanoutAsync(
   }
   auto tracker = std::make_shared<SearchPartitionResultsTracker>(
       search_targets.size(), parameters->k, std::move(parameters));
+  tracker->content_sizes = std::move(content.sampler);
   bool has_local_target = false;
   for (auto &node : search_targets) {
     if (node.is_local) {

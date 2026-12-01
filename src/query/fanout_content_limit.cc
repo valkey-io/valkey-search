@@ -16,6 +16,7 @@
 
 #include "absl/container/inlined_vector.h"
 #include "absl/types/span.h"
+#include "src/query/fanout_statistics.h"
 #include "src/query/search.h"
 #include "vmsdk/src/cluster_map.h"
 #include "vmsdk/src/log.h"
@@ -122,6 +123,14 @@ void RefetchRateEstimator::Estimate(const EstimateInput &input,
   }
 }
 
+bool ContentSizeGate::ShouldBound(const SearchParameters &parameters) const {
+  if (min_content_bytes_ == 0) {
+    return true;
+  }
+  const auto average = stats_.AverageBytes(ProjectionKey(parameters));
+  return average.has_value() && *average >= min_content_bytes_;
+}
+
 bool FanoutContentPlanner::IsEligible(const SearchParameters &parameters) {
   // NOCONTENT moves no content, so there is nothing to bound.
   // SORTBY / INKEYS order or filter on content the coordinator does not have
@@ -146,7 +155,8 @@ uint64_t FanoutContentPlanner::CandidateLimit(
 std::optional<BoundedContentPlan> FanoutContentPlanner::Plan(
     const SearchParameters &parameters,
     absl::Span<const vmsdk::cluster_map::NodeInfo> targets) const {
-  if (targets.size() < 2 || !IsEligible(parameters)) {
+  if (targets.size() < 2 || !IsEligible(parameters) ||
+      !gate_.ShouldBound(parameters)) {
     return std::nullopt;
   }
   BoundedContentPlan plan{CandidateLimit(parameters),

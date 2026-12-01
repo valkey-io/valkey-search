@@ -164,6 +164,10 @@ const config::Boolean &GetFanoutBoundedContent();
 /// second round
 double GetFanoutContentRefetchRatio();
 
+/// Return the least average content bytes per result at which a query is
+/// bounded
+config::Number &GetFanoutContentMinBytes();
+
 /// Return the threshold for async fanout operations
 config::Number &GetAsyncFanoutThreshold();
 

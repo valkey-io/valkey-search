@@ -34,6 +34,7 @@
 #include "src/query/content_resolution.h"
 #include "src/query/fanout_content_limit.h"
 #include "src/query/fanout_merge.h"
+#include "src/query/fanout_statistics.h"
 #include "src/query/search.h"
 #include "src/utils/cancel.h"
 #include "src/valkey_search_options.h"
@@ -145,11 +146,13 @@ class BoundedContentFanout
       std::unique_ptr<SearchParameters> parameters,
       std::unique_ptr<coordinator::SearchIndexPartitionRequest> request,
       std::vector<ShardTarget> targets, coordinator::ClientPool *client_pool,
+      std::shared_ptr<const ContentSizeSampler> sampler,
       vmsdk::ThreadPool *thread_pool)
       : request_(std::move(request)),
         targets_(std::move(targets)),
         client_pool_(client_pool),
         thread_pool_(thread_pool),
+        sampler_(std::move(sampler)),
         cancellation_token_(parameters->cancellation_token),
         deadline_(absl::Now() + absl::Milliseconds(parameters->timeout_ms)),
         outcomes_(parameters->enable_partial_results,
@@ -218,6 +221,8 @@ class BoundedContentFanout
   const std::vector<ShardTarget> targets_;
   coordinator::ClientPool *const client_pool_;
   vmsdk::ThreadPool *const thread_pool_;
+  // Records round 1's remote replies, if this query is sampled.
+  const std::shared_ptr<const ContentSizeSampler> sampler_;
   const cancel::Token cancellation_token_;
   // The query's deadline. A fetch carries the time left until it, not the
   // query's full timeout: the shard starts its timeout when the fetch
@@ -370,6 +375,9 @@ void BoundedContentFanout::OnSearchReply(
   // Decode before taking the lock; it is the bulk of the work.
   std::vector<indexes::Neighbor> neighbors;
   if (status.ok()) {
+    if (sampler_) {
+      sampler_->Record(response);
+    }
     neighbors.reserve(response.neighbors_size());
     for (auto &entry : *response.mutable_neighbors()) {
       neighbors.push_back(DecodeNeighborEntry(entry));
@@ -720,26 +728,34 @@ void BoundedContentFanout::Complete() {
 
 }  // namespace
 
-std::optional<BoundedContentPlan> PlanBoundedContentFanout(
+FanoutContentDecision PlanBoundedContentFanout(
     const SearchParameters &parameters,
     const std::vector<vmsdk::cluster_map::NodeInfo> &targets) {
-  if (!options::GetFanoutBoundedContent().GetValue()) {
-    return std::nullopt;
+  if (!options::GetFanoutBoundedContent().GetValue() || targets.size() < 2 ||
+      !FanoutContentPlanner::IsEligible(parameters)) {
+    return {};
   }
   // A shard keeps at most this many results for content resolution, so a
   // larger bound saves nothing; it would only grow the estimator's work.
   if (FanoutContentPlanner::CandidateLimit(parameters) >
       options::GetMaxNonVectorSearchResultsFetched().GetValue()) {
-    return std::nullopt;
+    return {};
   }
+  auto stats = FanoutStatistics::Instance().For(parameters.index_schema);
   const RefetchRateEstimator estimator(options::GetFanoutContentRefetchRatio());
-  return FanoutContentPlanner(estimator).Plan(parameters, targets);
+  const ContentSizeGate gate(
+      stats->content_sizes(),
+      static_cast<uint64_t>(options::GetFanoutContentMinBytes().GetValue()));
+  auto plan = FanoutContentPlanner(estimator, gate).Plan(parameters, targets);
+  return {std::move(plan), ContentSizeSampler::MaybeCreate(
+                               std::move(stats), ProjectionKey(parameters))};
 }
 
 absl::Status PerformBoundedContentFanoutAsync(
     const std::vector<vmsdk::cluster_map::NodeInfo> &targets,
     coordinator::ClientPool *client_pool,
     std::unique_ptr<SearchParameters> parameters, BoundedContentPlan plan,
+    std::shared_ptr<const ContentSizeSampler> sampler,
     vmsdk::ThreadPool *thread_pool) {
   CHECK_EQ(plan.content_limits.size(), targets.size());
   ++Metrics::GetStats().bounded_content_queries;
@@ -759,7 +775,7 @@ absl::Status PerformBoundedContentFanoutAsync(
   }
   std::make_shared<BoundedContentFanout>(
       std::move(parameters), std::move(request), std::move(shard_targets),
-      client_pool, thread_pool)
+      client_pool, std::move(sampler), thread_pool)
       ->Start();
   return absl::OkStatus();
 }

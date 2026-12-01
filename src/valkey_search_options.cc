@@ -574,6 +574,20 @@ static auto fanout_content_refetch_ratio =
         kMinimumFanoutContentRefetchRatio, kMaximumFanoutContentRefetchRatio)
         .Build();
 
+/// Register the "fanout-content-min-bytes" flag.
+/// Bounded content fan-out: the least average content per result, in bytes,
+/// at which a query is bounded. Smaller content saves too little to pay for a
+/// possible second round. 0 bounds every eligible query.
+constexpr absl::string_view kFanoutContentMinBytesConfig{
+    "fanout-content-min-bytes"};
+constexpr uint32_t kDefaultFanoutContentMinBytes{1024};
+constexpr uint32_t kMaximumFanoutContentMinBytes{1u << 30};
+static auto fanout_content_min_bytes =
+    config::NumberBuilder(kFanoutContentMinBytesConfig,
+                          kDefaultFanoutContentMinBytes, 0,
+                          kMaximumFanoutContentMinBytes)
+        .Build();
+
 /// Register the "--async-fanout-threshold" flag. Controls the threshold
 /// for async fanout operations (minimum number of targets to use async)
 constexpr absl::string_view kAsyncFanoutThresholdConfig{
@@ -819,6 +833,10 @@ const vmsdk::config::Boolean &GetFanoutBoundedContent() {
 
 double GetFanoutContentRefetchRatio() {
   return fanout_content_refetch_ratio->GetValue();
+}
+
+vmsdk::config::Number &GetFanoutContentMinBytes() {
+  return dynamic_cast<vmsdk::config::Number &>(*fanout_content_min_bytes);
 }
 
 vmsdk::config::Number &GetAsyncFanoutThreshold() {

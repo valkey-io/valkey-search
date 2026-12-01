@@ -710,6 +710,7 @@ class TestFullTextInFlightBlockingCMEBoundedContent(TestFullTextInFlightBlocking
     def append_startup_args(self, args: dict[str, str]) -> dict[str, str]:
         args = super().append_startup_args(args)
         args["search.fanout-bounded-content"] = "yes"
+        args["search.fanout-content-min-bytes"] = "0"
         return args
 
     def test_inflight_write_past_the_content_limit(self):

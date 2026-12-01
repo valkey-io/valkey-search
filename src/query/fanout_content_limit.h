@@ -25,6 +25,11 @@
 // shards is at most alpha). Small clusters get E_i close to K, where a second
 // round would cost more than it saves; large clusters get E_i close to K * p_i.
 //
+// Whether to bound at all. The content a shard leaves out is what bounding
+// saves; a second round is what it may cost. Small content saves too little to
+// pay for that, so a query is bounded only when its index's results, for what
+// it returns, have been seen to carry enough content (ContentSizeGate).
+//
 // This file is policy only: no I/O, unit-tested directly.
 
 #ifndef VALKEYSEARCH_SRC_QUERY_FANOUT_CONTENT_LIMIT_H_
@@ -35,6 +40,7 @@
 
 #include "absl/container/inlined_vector.h"
 #include "absl/types/span.h"
+#include "src/query/fanout_statistics.h"
 #include "src/query/search.h"
 #include "vmsdk/src/cluster_map.h"
 
@@ -71,6 +77,27 @@ class RefetchRateEstimator final : public ContentLimitEstimator {
   double target_refetch_rate_;
 };
 
+// Decides whether bounding content can pay for a possible second round.
+class BoundingGate {
+ public:
+  virtual ~BoundingGate() = default;
+  virtual bool ShouldBound(const SearchParameters &parameters) const = 0;
+};
+
+// Bounds a query when its results, for its projection, have been seen to
+// carry at least `min_content_bytes` of content on average. A projection not
+// seen yet is not bounded. 0 bounds every query.
+class ContentSizeGate final : public BoundingGate {
+ public:
+  ContentSizeGate(const ContentSizeStats &stats, uint64_t min_content_bytes)
+      : stats_(stats), min_content_bytes_(min_content_bytes) {}
+  bool ShouldBound(const SearchParameters &parameters) const override;
+
+ private:
+  const ContentSizeStats &stats_;
+  const uint64_t min_content_bytes_;
+};
+
 using ShardLimits = absl::InlinedVector<uint64_t, 16>;
 
 struct BoundedContentPlan {
@@ -81,12 +108,13 @@ struct BoundedContentPlan {
 // Decides whether a fan-out bounds per-shard content, and with what limits.
 class FanoutContentPlanner {
  public:
-  explicit FanoutContentPlanner(const ContentLimitEstimator &estimator)
-      : estimator_(estimator) {}
+  FanoutContentPlanner(const ContentLimitEstimator &estimator,
+                       const BoundingGate &gate)
+      : estimator_(estimator), gate_(gate) {}
 
   // A plan for fanning `parameters` out to `targets`, or nullopt when the
-  // query takes the single-round path: it is not eligible, or no shard's
-  // content limit would be below K.
+  // query takes the single-round path: it is not eligible, the gate does not
+  // bound it, or no shard's content limit would be below K.
   std::optional<BoundedContentPlan> Plan(
       const SearchParameters &parameters,
       absl::Span<const vmsdk::cluster_map::NodeInfo> targets) const;
@@ -99,6 +127,7 @@ class FanoutContentPlanner {
 
  private:
   const ContentLimitEstimator &estimator_;
+  const BoundingGate &gate_;
 };
 
 }  // namespace valkey_search::query::fanout

@@ -22,6 +22,7 @@
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/util.h"
 #include "src/query/fanout_content_limit.h"
+#include "src/query/fanout_statistics.h"
 #include "src/query/search.h"
 #include "src/utils/cancel.h"
 #include "src/valkey_search_options.h"
@@ -126,7 +127,8 @@ class BoundedContentFanoutTest : public ValkeySearchTest {
     BoundedContentPlan plan{offset + count,
                             ShardLimits(kShards, content_limit)};
     VMSDK_EXPECT_OK(PerformBoundedContentFanoutAsync(
-        targets_, &pool_, std::move(search), std::move(plan), nullptr));
+        targets_, &pool_, std::move(search), std::move(plan),
+        /*sampler=*/nullptr, /*thread_pool=*/nullptr));
   }
 
   // KNN `k`, every shard bounded to `content_limit`.
@@ -138,7 +140,8 @@ class BoundedContentFanoutTest : public ValkeySearchTest {
     BoundedContentPlan plan{static_cast<uint64_t>(k),
                             ShardLimits(kShards, content_limit)};
     VMSDK_EXPECT_OK(PerformBoundedContentFanoutAsync(
-        targets_, &pool_, std::move(search), std::move(plan), nullptr));
+        targets_, &pool_, std::move(search), std::move(plan),
+        /*sampler=*/nullptr, /*thread_pool=*/nullptr));
   }
 
   template <typename Request>
@@ -476,12 +479,37 @@ TEST_F(BoundedContentFanoutTest, PlanningSkipsBoundsBeyondTheResultsCap) {
   auto &enabled =
       const_cast<vmsdk::config::Boolean &>(options::GetFanoutBoundedContent());
   VMSDK_EXPECT_OK(enabled.SetValue(true));
+  auto &min_bytes = options::GetFanoutContentMinBytes();
+  const auto default_min_bytes = min_bytes.GetValue();
+  VMSDK_EXPECT_OK(min_bytes.SetValue(0));
   CapturingSearch search(&completed_);
+  search.index_schema = CreateIndexSchema("cap").value();
   search.limit = LimitParameter{0, 10};
-  EXPECT_TRUE(PlanBoundedContentFanout(search, targets_).has_value());
+  EXPECT_TRUE(PlanBoundedContentFanout(search, targets_).plan.has_value());
   search.limit = LimitParameter{
       0, options::GetMaxNonVectorSearchResultsFetched().GetValue() + 1ull};
-  EXPECT_FALSE(PlanBoundedContentFanout(search, targets_).has_value());
+  EXPECT_FALSE(PlanBoundedContentFanout(search, targets_).plan.has_value());
+  VMSDK_EXPECT_OK(min_bytes.SetValue(default_min_bytes));
+  VMSDK_EXPECT_OK(enabled.SetValue(false));
+}
+
+TEST_F(BoundedContentFanoutTest, PlanningBoundsOnlyOnceContentIsSeenLarge) {
+  auto &enabled =
+      const_cast<vmsdk::config::Boolean &>(options::GetFanoutBoundedContent());
+  VMSDK_EXPECT_OK(enabled.SetValue(true));
+  CapturingSearch search(&completed_);
+  search.index_schema = CreateIndexSchema("sized").value();
+  search.limit = LimitParameter{0, 10};
+  // Content size not seen yet: single round, as without the setting.
+  EXPECT_FALSE(PlanBoundedContentFanout(search, targets_).plan.has_value());
+
+  auto &sizes =
+      FanoutStatistics::Instance().For(search.index_schema)->content_sizes();
+  sizes.Record(ProjectionKey(search),
+               options::GetFanoutContentMinBytes().GetValue() - 1);
+  EXPECT_FALSE(PlanBoundedContentFanout(search, targets_).plan.has_value());
+  sizes.Record(ProjectionKey(search), 1u << 20);
+  EXPECT_TRUE(PlanBoundedContentFanout(search, targets_).plan.has_value());
   VMSDK_EXPECT_OK(enabled.SetValue(false));
 }
 

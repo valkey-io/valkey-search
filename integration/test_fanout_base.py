@@ -143,9 +143,13 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
     # candidates; winners beyond that are fetched from their shard in a second
     # round (FetchContent). Every reply must match the single-round fan-out.
 
-    def _bounded_set(self, value, clients=None):
+    def _bounded_set(self, value, clients=None, min_bytes=0):
+        # The test documents are small: a content-size threshold of 0 bounds
+        # every eligible query, to exercise the bounded path itself.
         for client in clients or self.get_all_primary_clients():
             assert client.config_set("search.fanout-bounded-content", value)
+            assert client.config_set("search.fanout-content-min-bytes",
+                                     str(min_bytes))
             assert client.config_set("search.info-developer-visible", "yes")
 
     def _bounded_counter(self, name):
@@ -374,6 +378,31 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
         assert rows == [row for row in ranking
                         if row[0] not in (deleted, changed)][:len(winners)]
         assert count == 90 - 2
+
+    def test_bounded_content_bounds_only_large_content(self):
+        """A query is bounded only once its results, for what it returns, are
+        seen to carry at least search.fanout-content-min-bytes of content."""
+        self._bounded_load("sized_hash", "sized_hash:")
+        coordinator = self.new_client_for_primary(0)
+        full = ["@body:hello", "LIMIT", "0", "10"]
+        small = full + ["RETURN", "1", "n"]
+        bounded = lambda: self._bounded_counter("bounded_content_queries")
+        # Enough queries for several to be sampled (1 in 16).
+        run = lambda query: [bounded_rows(coordinator, "sized_hash", query)
+                             for _ in range(64)]
+
+        # Documents of tens of bytes, below the default 1 KB: single round.
+        self._bounded_set("yes", min_bytes=1024)
+        before = bounded()
+        run(full)
+        assert bounded() == before
+
+        # Between the two projections' sizes: only the full one is bounded.
+        self._bounded_set("yes", min_bytes=20)
+        run(small)
+        assert bounded() == before
+        run(full)
+        assert bounded() > before
 
 
 BOUNDED_HASH_SCHEMA = [

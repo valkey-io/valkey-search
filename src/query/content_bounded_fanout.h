@@ -36,24 +36,36 @@
 #include "absl/status/status.h"
 #include "src/coordinator/client_pool.h"
 #include "src/query/fanout_content_limit.h"
+#include "src/query/fanout_statistics.h"
 #include "src/query/search.h"
 #include "vmsdk/src/cluster_map.h"
 #include "vmsdk/src/thread_pool.h"
 
 namespace valkey_search::query::fanout {
 
-// The plan for fanning `parameters` out to `targets` with bounded content, or
-// nullopt to use the single-round fan-out (disabled, or not worth it).
-std::optional<BoundedContentPlan> PlanBoundedContentFanout(
+// How a fan-out handles content.
+struct FanoutContentDecision {
+  // Set to run a bounded content fan-out; unset for the single-round one
+  // (disabled, not eligible, or not worth it).
+  std::optional<BoundedContentPlan> plan;
+  // Set when the fan-out, whichever it is, records its replies' content sizes
+  // for later planning (fanout_statistics.h).
+  std::shared_ptr<const ContentSizeSampler> sampler;
+};
+
+// How to fan `parameters` out to `targets`.
+FanoutContentDecision PlanBoundedContentFanout(
     const SearchParameters &parameters,
     const std::vector<vmsdk::cluster_map::NodeInfo> &targets);
 
 // Runs a bounded content fan-out. Takes ownership of `parameters` and
-// completes it exactly once, on any outcome.
+// completes it exactly once, on any outcome. `sampler`, if set, records the
+// shards' replies.
 absl::Status PerformBoundedContentFanoutAsync(
     const std::vector<vmsdk::cluster_map::NodeInfo> &targets,
     coordinator::ClientPool *client_pool,
     std::unique_ptr<SearchParameters> parameters, BoundedContentPlan plan,
+    std::shared_ptr<const ContentSizeSampler> sampler,
     vmsdk::ThreadPool *thread_pool);
 
 }  // namespace valkey_search::query::fanout

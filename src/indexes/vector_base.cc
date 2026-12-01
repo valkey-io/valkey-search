@@ -761,7 +761,7 @@ RangeResult VectorBase::SearchRangeExhaustive(
   std::vector<Neighbor> &neighbors = result.neighbors;
   neighbors.reserve(std::min(kRangeReserve, max_results));
   for (const auto &[key, metadata] : tracked_metadata_by_key_) {
-    if (cancellation_token->IsCancelled()) {
+    if (cancellation_token.IsCancelled()) {
       break;
     }
     if (filter && !(*filter)(metadata.internal_id)) {

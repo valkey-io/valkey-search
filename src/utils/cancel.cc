@@ -8,7 +8,6 @@
 #include "src/utils/cancel.h"
 
 #include <limits>
-#include <memory>
 #include <utility>
 
 #include "vmsdk/src/debug.h"
@@ -41,23 +40,37 @@ bool StopAndCount(std::stop_source &stop, vmsdk::info_field::Integer &counter) {
 
 }  // namespace
 
-TokenImpl::TokenImpl(long long deadline_ms,
-                     grpc::CallbackServerContext *context,
-                     size_t poll_frequency,
-                     std::function<bool()> check_for_testing)
+Token::Token()
+    : poll_frequency_(std::numeric_limits<size_t>::max()),
+      stop_(std::nostopstate),
+      deadline_ms_(std::numeric_limits<long long>::max()),
+      context_(nullptr) {}
+
+Token::Token(long long deadline_ms, grpc::CallbackServerContext *context,
+             size_t poll_frequency, std::function<bool()> check_for_testing)
     : poll_frequency_(poll_frequency),
       deadline_ms_(deadline_ms),
       context_(context),
       check_for_testing_(std::move(check_for_testing)) {}
 
-TokenImpl::TokenImpl(const TokenImpl &other)
+Token::Token(const Token &other)
     : poll_frequency_(other.poll_frequency_),
       stop_(other.stop_),
       deadline_ms_(other.deadline_ms_),
       context_(other.context_),
       check_for_testing_(other.check_for_testing_) {}
 
-bool TokenImpl::CheckSources() {
+Token &Token::operator=(const Token &other) {
+  polls_ = 0;
+  poll_frequency_ = other.poll_frequency_;
+  stop_ = other.stop_;
+  deadline_ms_ = other.deadline_ms_;
+  context_ = other.context_;
+  check_for_testing_ = other.check_for_testing_;
+  return *this;
+}
+
+bool Token::CheckSources() {
   if (check_for_testing_) {
     if (check_for_testing_()) {
       stop_.request_stop();
@@ -85,14 +98,13 @@ bool TokenImpl::CheckSources() {
 
 Token Make(long long timeout_ms, grpc::CallbackServerContext *context) {
   long long deadline_ms = timeout_ms + ValkeyModule_Milliseconds();
-  return std::make_shared<TokenImpl>(deadline_ms, context,
-                                     TimeoutPollFrequency.GetValue());
+  return Token(deadline_ms, context, TimeoutPollFrequency.GetValue(),
+               /*check_for_testing=*/nullptr);
 }
 
 Token MakeForTesting(std::function<bool()> check) {
-  return std::make_shared<TokenImpl>(std::numeric_limits<long long>::max(),
-                                     nullptr, /*poll_frequency=*/0,
-                                     std::move(check));
+  return Token(std::numeric_limits<long long>::max(), nullptr,
+               /*poll_frequency=*/0, std::move(check));
 }
 
 }  // namespace cancel

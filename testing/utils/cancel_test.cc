@@ -53,13 +53,12 @@ void PollOnceConcurrently(cancel::Token &token, int threads) {
   std::atomic<int> ready{0};
   std::vector<std::thread> pollers;
   for (int i = 0; i < threads; ++i) {
-    pollers.emplace_back(
-        [&, copy = std::make_shared<cancel::TokenImpl>(*token)] {
-          ready.fetch_add(1);
-          while (ready.load() < threads) {
-          }
-          copy->IsCancelled();
-        });
+    pollers.emplace_back([&, copy = token]() mutable {
+      ready.fetch_add(1);
+      while (ready.load() < threads) {
+      }
+      copy.IsCancelled();
+    });
   }
   for (auto &poller : pollers) {
     poller.join();
@@ -101,22 +100,21 @@ TEST_F(CancelTest, ConcurrentPollersSeeCancel) {
   std::atomic<int> polling{0};
   std::vector<std::thread> pollers;
   for (int i = 0; i < kPollers; ++i) {
-    pollers.emplace_back(
-        [&, copy = std::make_shared<cancel::TokenImpl>(*token)] {
-          copy->IsCancelled();
-          polling.fetch_add(1);
-          while (!copy->IsCancelled()) {
-          }
-        });
+    pollers.emplace_back([&, copy = token]() mutable {
+      copy.IsCancelled();
+      polling.fetch_add(1);
+      while (!copy.IsCancelled()) {
+      }
+    });
   }
   // Cancel only once both threads are polling, so a poll races the cancel.
   while (polling.load() < kPollers) {
   }
-  token->Cancel();
+  token.Cancel();
   for (auto &poller : pollers) {
     poller.join();
   }
-  EXPECT_TRUE(token->IsCancelled());
+  EXPECT_TRUE(token.IsCancelled());
 }
 
 // Two threads that see one forced timeout count it once.
@@ -128,7 +126,7 @@ TEST_F(CancelTest, ConcurrentForcedTimeoutCountedOnce) {
   for (int i = 0; i < kTokens; ++i) {
     auto token = cancel::Make(kOneHourMs, nullptr);
     PollOnceConcurrently(token, 2);
-    EXPECT_TRUE(token->IsCancelled());
+    EXPECT_TRUE(token.IsCancelled());
   }
   EXPECT_EQ(ForceCancels() - before, kTokens);
 }
@@ -140,7 +138,7 @@ TEST_F(CancelTest, ForcedTimeoutLandsWithinPollFrequency) {
   for (int i = 0; i < 3; ++i) {
     auto token = cancel::Make(kOneHourMs, nullptr);
     int polls = 1;
-    while (!token->IsCancelled()) {
+    while (!token.IsCancelled()) {
       ++polls;
       ASSERT_LE(polls, 11);
     }
@@ -152,20 +150,20 @@ TEST_F(CancelTest, CopiesShareCancelAndCountOwnPolls) {
   VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "10"));
   auto token = cancel::Make(kOneHourMs, nullptr);
   for (int i = 0; i < 10; ++i) {
-    EXPECT_FALSE(token->IsCancelled());
+    EXPECT_FALSE(token.IsCancelled());
   }
   // Copied after 10 polls: the copy still starts its own count at 0.
-  auto copy = std::make_shared<cancel::TokenImpl>(*token);
+  cancel::Token copy = token;
   VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("ForceTimeout", "yes"));
   // The clone's first poll does not check: its counter is its own.
-  EXPECT_FALSE(copy->IsCancelled());
+  EXPECT_FALSE(copy.IsCancelled());
   // The token's 11th poll checks, and the clone sees the cancel.
-  EXPECT_TRUE(token->IsCancelled());
-  EXPECT_TRUE(copy->IsCancelled());
+  EXPECT_TRUE(token.IsCancelled());
+  EXPECT_TRUE(copy.IsCancelled());
 
   auto other = cancel::Make(kOneHourMs, nullptr);
-  std::make_shared<cancel::TokenImpl>(*other)->Cancel();
-  EXPECT_TRUE(other->IsCancelled());
+  cancel::Token(other).Cancel();
+  EXPECT_TRUE(other.IsCancelled());
 }
 
 }  // namespace

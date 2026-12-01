@@ -271,17 +271,17 @@ class MultiSearchFanoutTest : public ValkeySearchTest {};
 
 class MultiSearchLocalTest : public ValkeySearchTest {};
 
-// Each arm polls its own copy of the query token (#1427). Both arms poll at
-// Search() entry on separate reader threads; TSAN reports a race on the poll
-// counter if they share one token.
-TEST_F(MultiSearchLocalTest, ArmsPollTheirOwnCopiesOfTheQueryToken) {
+// Both arms dispatch on the reader pool with a copy of an already-cancelled
+// query token, return at their first poll before they touch an index, and
+// complete the query.
+TEST_F(MultiSearchLocalTest, ArmsStopOnACancelledQueryToken) {
   vmsdk::ThreadPool reader_pool("multi-search-local-test", 2);
   reader_pool.StartWorkers();
   auto params = MakeParams(2);
   params->cancellation_token = cancel::Make(60 * 60 * 1000, nullptr);
   // Already cancelled, so each arm returns at its first poll, before it
   // touches an index.
-  params->cancellation_token->Cancel();
+  params->cancellation_token.Cancel();
   absl::Notification done;
   params->on_all_arms_complete =
       [&done](std::unique_ptr<MultiSearchParameters>) { done.Notify(); };

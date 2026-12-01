@@ -22,24 +22,26 @@ namespace cancel {
 
 //
 // Long running query operations need to be cancellable.
-// Every query object is given a shared_ptr to a Token object
-// The query should periodically check if the operation has been cancelled,
-// and if so, it should stop processing as soon as possible.
+// Every query object holds a Token. The query should periodically check if
+// the operation has been cancelled, and if so, it should stop processing as
+// soon as possible.
 //
 // IsCancelled() is cheap on most calls: it checks the deadline, the gRPC
 // context and the debug controls only once every TimeoutPollFrequency + 1
-// calls. A copy of a token shares its cancellation but counts its own polls.
-// One thread polls a token at a time, so give each concurrent poller its own
-// copy.
+// calls. A copy of a token shares its cancellation but counts its own polls,
+// so each holder, and each thread that polls, keeps its own copy.
 //
-class TokenImpl {
+class Token {
  public:
-  TokenImpl(long long deadline_ms, grpc::CallbackServerContext *context,
-            size_t poll_frequency,
-            std::function<bool()> check_for_testing = nullptr);
-  // A copy shares the stop state and starts its own poll counter.
-  TokenImpl(const TokenImpl &other);
-  TokenImpl &operator=(const TokenImpl &) = delete;
+  // A token with no deadline and no stop state: it never reports cancelled,
+  // and Cancel() has no effect. Make() returns a token that can be cancelled.
+  Token();
+  // A copy, made or assigned, shares the stop state and starts its own poll
+  // counter. A move keeps the counter: the token stays with the same holder.
+  Token(const Token &other);
+  Token &operator=(const Token &other);
+  Token(Token &&) = default;
+  Token &operator=(Token &&) = default;
 
   bool IsCancelled() {
     if (++polls_ <= poll_frequency_) {
@@ -52,6 +54,11 @@ class TokenImpl {
   void Cancel() { stop_.request_stop(); }
 
  private:
+  friend Token Make(long long timeout_ms, grpc::CallbackServerContext *context);
+  friend Token MakeForTesting(std::function<bool()> check);
+  Token(long long deadline_ms, grpc::CallbackServerContext *context,
+        size_t poll_frequency, std::function<bool()> check_for_testing);
+
   // Out of line so that IsCancelled() needs no stack frame.
   ABSL_ATTRIBUTE_NOINLINE bool CheckSources();
 
@@ -63,8 +70,6 @@ class TokenImpl {
   grpc::CallbackServerContext *context_;
   std::function<bool()> check_for_testing_;
 };
-
-using Token = std::shared_ptr<TokenImpl>;
 
 //
 // Make a Cancellation Token based on a timeout and optionally a rGPC server

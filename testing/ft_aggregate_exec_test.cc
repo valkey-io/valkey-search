@@ -2713,8 +2713,7 @@ TEST_F(NeighborRecordTest, LoadAllDoesNotOverwriteTheScoreColumn) {
 
 namespace {
 
-// Larger than kCancellationPollInterval (1024) so a stage has to poll partway
-// through, and not a multiple of it so the loop does not end on a poll.
+// Large enough that a stage polls many times before it ends.
 constexpr size_t kBigRecordCount = 3000;
 
 RecordSet MakeDataFor(const AggregateParameters *params, size_t m) {
@@ -2765,18 +2764,17 @@ TEST_F(AggregateCancelTest, GroupByStopsMidStage) {
 }
 
 TEST_F(AggregateCancelTest, SortByHeapPathStopsMidStage) {
-  // The default MAX is 10, so this takes the bounded-heap path.
+  // The default MAX is 10, so this takes the bounded-heap path. Cancel at poll
+  // 101: the heap has filled and rejected 90 records, and holds 10.
   auto param = MakeStages("SORTBY 2 @n1 ASC");
-  auto token = std::make_shared<PollCountingToken>(0);
+  auto token = std::make_shared<PollCountingToken>(100);
   param->cancellation_token = token->token();
   auto records = MakeDataFor(param.get(), kBigRecordCount);
   ExpectCancelled(param->stages_[0]->Execute(records));
-  EXPECT_EQ(token->polls(), 1);
+  EXPECT_EQ(token->polls(), 101);
   // Cancelling must not leak the raw pointers the heap holds: the drain hands
-  // every one of them back under a unique_ptr. The count is below the input
-  // because the heap path deletes the records it has already rejected.
-  EXPECT_GT(records.size(), 0u);
-  EXPECT_LT(records.size(), kBigRecordCount);
+  // every one of them back under a unique_ptr. The rejected records are gone.
+  EXPECT_EQ(records.size(), kBigRecordCount - 100 + 10);
 }
 
 TEST_F(AggregateCancelTest, SortByStableSortPathChecksItsBounds) {
@@ -2814,12 +2812,11 @@ TEST_F(AggregateCancelTest, UncancelledPipelineIsUnchanged) {
   EXPECT_GT(token->polls(), 0u);
 }
 
-// The stages must stay usable without a token at all: FT.AGGREGATE builds its
+// The stages must stay usable with a default token: FT.AGGREGATE builds its
 // parameters with no timeout in some paths, and the unit tests above this one
 // pass no parameters at all.
-TEST_F(AggregateCancelTest, NoTokenIsNotCancellable) {
+TEST_F(AggregateCancelTest, DefaultTokenIsNotCancellable) {
   auto param = MakeStages("FILTER @n1>=0");
-  EXPECT_EQ(param->cancellation_token, nullptr);
   auto records = MakeDataFor(param.get(), kBigRecordCount);
   VMSDK_EXPECT_OK(param->stages_[0]->Execute(records));
   EXPECT_EQ(records.size(), kBigRecordCount);

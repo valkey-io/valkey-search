@@ -77,11 +77,8 @@ void MultiSearchTracker::OnArmComplete(
       first_error_ = result.status;
       // Cancel in-flight arms (best-effort; subsequent arms may already be
       // in their content-fetch stage and won't observe this immediately).
-      // The token is null only in unit tests that bypass dispatch; production
-      // callers always populate it via cancel::Make.
-      if (!parameters_->enable_partial_results &&
-          parameters_->cancellation_token) {
-        parameters_->cancellation_token->Cancel();
+      if (!parameters_->enable_partial_results) {
+        parameters_->cancellation_token.Cancel();
       }
     }
     parameters_->per_arm_results[arm_index] = std::move(result);
@@ -146,12 +143,8 @@ absl::Status PerformMultiSearchLocalAsync(
   CHECK(parameters);
   CHECK(!parameters->arms.empty()) << "MultiSearchParameters with no arms";
 
-  // Capture the now-populated envelope cancellation_token before moving
-  // parameters into the tracker. ExecuteCommand sets the envelope token AFTER
-  // ParseAfterIndex returns, so the arms parsed during ParseFtHybridCommand
-  // observed a null token; this is the first opportunity to fix that up
-  // before any arm executes.
-  cancel::Token shared_token = parameters->cancellation_token;
+  // Each arm polls its own copy of the query's token.
+  const cancel::Token query_token = parameters->cancellation_token;
   // Move arms out of parameters before constructing the tracker. After this
   // point, parameters->arms is left at the same size (tracker reads
   // parameters_->arms.size() to size per_arm_results) but the unique_ptrs
@@ -189,10 +182,7 @@ absl::Status PerformMultiSearchLocalAsync(
   for (size_t i = 0; i < arm_count; ++i) {
     arms[i]->tracker = tracker;
     arms[i]->arm_index = i;
-    // A copy per arm: the arms poll concurrently on their own counters.
-    arms[i]->cancellation_token =
-        shared_token ? std::make_shared<cancel::TokenImpl>(*shared_token)
-                     : nullptr;
+    arms[i]->cancellation_token = query_token;
     // Run the index search only; the database content fetch + mutation check
     // is deferred until after fusion so the multi-arm result is validated
     // atomically as a unit (see FuseThenResolveLocal). With no_content set,

@@ -2033,9 +2033,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
 
   auto search = [&](absl::string_view filter, cancel::Token token) {
     UnitTestSearchParameters params;
-    if (token != nullptr) {
-      params.cancellation_token = std::move(token);
-    }
+    params.cancellation_token = std::move(token);
     params.index_schema = schema;
     params.dialect = kDialect;
     TextParsingOptions parsing_options{};
@@ -2305,9 +2303,7 @@ size_t CountVectorRangeMatches(
     const std::vector<float> &query, cancel::Token token = cancel::Token{},
     std::vector<std::string> *matched_keys = nullptr) {
   UnitTestSearchParameters params;
-  if (token != nullptr) {
-    params.cancellation_token = std::move(token);
-  }
+  params.cancellation_token = std::move(token);
   params.index_schema = schema;
   params.dialect = kDialect;
   TextParsingOptions parsing_options{};

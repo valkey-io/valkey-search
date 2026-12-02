@@ -20,9 +20,16 @@ FILES=$(find src vmsdk/src -name '*.cc' -o -name '*.h' |
 
 # shellcheck disable=SC2086
 BAD=$(perl -0777 -ne '
+    # Blank out comments, keeping string and character literals and line
+    # breaks.
+    s{("(?:[^"\\]|\\.)*"|\x27(?:[^\x27\\]|\\.)*\x27)|//[^\n]*|/\*(.*?)\*/}{
+        defined $1 ? $1 : defined $2 ? $2 =~ tr/\n//cdr : ""}gse;
+    my $parens = qr/(\((?:[^()"]++|"(?:[^"\\]|\\.)*"|(?-1))*\))/;
+    my $literal = qr/"(?:[^"\\]|\\.)*"/;
     while (/\bValkeyModule_ReplyWithSimpleString\b/g) {
         my $at = pos($_);
-        next if substr($_, $at) =~ /^\s*\([^,;]*,\s*"(?:[^"\\]|\\.)*"\s*\)/;
+        next if substr($_, $at) =~
+            /^\s*\((?:[^(),;"]++|$literal|$parens)*,\s*$literal\s*\)/;
         my $line = 1 + (substr($_, 0, $at) =~ tr/\n//);
         print "$ARGV:$line\n";
     }' ${FILES})

@@ -940,7 +940,7 @@ ObjName ObjName::Decode(absl::string_view encoded) {
 }
 
 std::string ObjName::Encode() const {
-  if (db_num_ == 0 && !vmsdk::ParseDbTag(name_)) {
+  if (db_num_ == 0 && !vmsdk::ParseDbTag(name_).has_value()) {
     // 8/1.0 encoding.
     return name_;
   }

@@ -848,6 +848,8 @@ TEST_F(ValkeySearchTest, WithCursorReply) {
   CursorTable::InitInstance(std::make_unique<CursorTable>(1, 0));
   auto parameters = std::make_unique<SearchCommand>(0);
   parameters->timeout_ms = 10000;
+  parameters->index_schema =
+      CreateVectorHNSWSchema("cursor_index", &fake_ctx_).value();
   parameters->attribute_alias = "vec";
   parameters->score_as = vmsdk::MakeUniqueValkeyString("score_as");
   parameters->k = 20;
@@ -899,6 +901,8 @@ TEST_F(ValkeySearchTest, WithCursorReleasesRowsAsTheyAreRead) {
   CursorTable::InitInstance(std::make_unique<CursorTable>(1, 0));
   auto parameters = std::make_unique<SearchCommand>(0);
   parameters->timeout_ms = 10000;
+  parameters->index_schema =
+      CreateVectorHNSWSchema("cursor_index", &fake_ctx_).value();
   parameters->limit = {.first_index = 1, .number = 3};
   parameters->no_content = true;
   parameters->cursor_options = CursorOptions{.count = 1};

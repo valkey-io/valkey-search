@@ -71,7 +71,7 @@ const absl::flat_hash_set<absl::string_view> kListCmdPermissions{
 const absl::flat_hash_set<absl::string_view> kCursorCmdPermissions{
     kSearchCategory, kReadCategory, kSlowCategory};
 const absl::flat_hash_set<absl::string_view> kDebugCmdPermissions{
-    kSearchCategory, kSlowCategory, kAdminCategory, kDangerousCategory};
+    kSlowCategory, kAdminCategory, kDangerousCategory};
 const absl::flat_hash_set<absl::string_view> kAliasAddCmdPermissions{
     kSearchCategory, kWriteCategory, kFastCategory};
 const absl::flat_hash_set<absl::string_view> kAliasDelCmdPermissions{

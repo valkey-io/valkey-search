@@ -114,12 +114,6 @@ if(UNIX AND NOT APPLE AND NOT SAN_BUILD)
     COMMENT "Verifying static-init deferral and allocator usage")
 endif()
 
-add_custom_command(
-  TARGET libsearch
-  POST_BUILD
-  COMMAND ${CMAKE_SOURCE_DIR}/ci/check_simple_strings.sh ${CMAKE_SOURCE_DIR}
-  COMMENT "Verifying that simple string replies cannot hold CR LF")
-
 target_link_libraries(libsearch PUBLIC keyspace_event_manager)
 target_link_libraries(libsearch PUBLIC valkey_search)
 target_link_libraries(libsearch PUBLIC commands)

@@ -15,6 +15,7 @@
 #include "src/indexes/text/term.h"
 #include "src/valkey_search_options.h"
 #include "vmsdk/src/type_conversions.h"
+#include "vmsdk/src/utils.h"
 
 namespace valkey_search::indexes {
 
@@ -109,12 +110,11 @@ int Text::RespondWithInfo(ValkeyModuleCtx *ctx) const {
   ValkeyModule_ReplyWithSimpleString(ctx, "type");
   ValkeyModule_ReplyWithSimpleString(ctx, "TEXT");
   ValkeyModule_ReplyWithSimpleString(ctx, "WITH_SUFFIX_TRIE");
-  ValkeyModule_ReplyWithSimpleString(ctx, with_suffix_trie_ ? "1" : "0");
+  vmsdk::ReplyWithSimpleString(ctx, with_suffix_trie_ ? "1" : "0");
   ValkeyModule_ReplyWithSimpleString(ctx, "NO_STEM");
-  ValkeyModule_ReplyWithSimpleString(ctx, no_stem_ ? "1" : "0");
+  vmsdk::ReplyWithSimpleString(ctx, no_stem_ ? "1" : "0");
   ValkeyModule_ReplyWithSimpleString(ctx, "WEIGHT");
-  ValkeyModule_ReplyWithSimpleString(ctx,
-                                     absl::StrFormat("%g", weight_).data());
+  vmsdk::ReplyWithSimpleString(ctx, absl::StrFormat("%g", weight_));
   return 8;
 }
 

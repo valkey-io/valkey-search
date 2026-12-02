@@ -29,6 +29,7 @@
 #include "absl/status/status.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -441,6 +442,16 @@ absl::StatusOr<ValkeyVersion> ValkeyVersion::FromString(
   return ValkeyVersion(static_cast<uint16_t>(components[0]),
                        static_cast<uint8_t>(components[1]),
                        static_cast<uint8_t>(components[2]));
+}
+
+void ReplyWithSimpleString(ValkeyModuleCtx *ctx, const std::string &s) {
+  if (s.find_first_of("\r\n") == std::string::npos) {
+    ValkeyModule_ReplyWithSimpleString(ctx, s.c_str());
+    return;
+  }
+  const std::string escaped =
+      absl::StrReplaceAll(s, {{"\r", "\\r"}, {"\n", "\\n"}});
+  ValkeyModule_ReplyWithSimpleString(ctx, escaped.c_str());
 }
 
 std::string StringToHex(std::string_view s) {

@@ -10,6 +10,7 @@
 #include "src/coordinator/metadata_manager.h"
 #include "src/schema_manager.h"
 #include "vmsdk/src/debug.h"
+#include "vmsdk/src/utils.h"
 
 namespace valkey_search::query::cluster_info_fanout {
 
@@ -136,7 +137,7 @@ int ClusterInfoFanoutOperation::GenerateReply(ValkeyModuleCtx* ctx,
   ValkeyModule_ReplyWithSimpleString(ctx, "mode");
   ValkeyModule_ReplyWithSimpleString(ctx, "cluster");
   ValkeyModule_ReplyWithSimpleString(ctx, "index_name");
-  ValkeyModule_ReplyWithSimpleString(ctx, index_name_.c_str());
+  vmsdk::ReplyWithSimpleString(ctx, index_name_);
   ValkeyModule_ReplyWithSimpleString(ctx, "backfill_in_progress");
   ValkeyModule_ReplyWithCString(ctx, backfill_in_progress_ ? "1" : "0");
   ValkeyModule_ReplyWithSimpleString(ctx, "backfill_complete_percent_max");
@@ -146,15 +147,15 @@ int ClusterInfoFanoutOperation::GenerateReply(ValkeyModuleCtx* ctx,
   ValkeyModule_ReplyWithCString(
       ctx, std::to_string(backfill_complete_percent_min_).c_str());
   ValkeyModule_ReplyWithSimpleString(ctx, "state");
-  ValkeyModule_ReplyWithSimpleString(ctx, state_.c_str());
+  vmsdk::ReplyWithSimpleString(ctx, state_);
   ValkeyModule_ReplyWithSimpleString(ctx, "attributes");
   ValkeyModule_ReplyWithArray(ctx, attribute_data_.size());
   for (const auto& [alias, data] : attribute_data_) {
     ValkeyModule_ReplyWithArray(ctx, 6);
     ValkeyModule_ReplyWithSimpleString(ctx, "identifier");
-    ValkeyModule_ReplyWithSimpleString(ctx, data.identifier.c_str());
+    vmsdk::ReplyWithSimpleString(ctx, data.identifier);
     ValkeyModule_ReplyWithSimpleString(ctx, "attribute");
-    ValkeyModule_ReplyWithSimpleString(ctx, alias.c_str());
+    vmsdk::ReplyWithSimpleString(ctx, alias);
     ValkeyModule_ReplyWithSimpleString(ctx, "user_indexed_memory");
     ValkeyModule_ReplyWithLongLong(ctx, data.user_indexed_memory);
   }

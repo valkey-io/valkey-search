@@ -450,10 +450,9 @@ int VectorBase::RespondWithInfo(ValkeyModuleCtx *ctx) const {
   ValkeyModule_ReplyWithSimpleString(ctx, "dimensions");
   ValkeyModule_ReplyWithLongLong(ctx, dimensions_);
   ValkeyModule_ReplyWithSimpleString(ctx, "distance_metric");
-  ValkeyModule_ReplyWithSimpleString(
+  vmsdk::ReplyWithSimpleString(
       ctx,
-      std::string(LookupKeyByValue(*kDistanceMetricByStr, distance_metric_))
-          .c_str());
+      std::string(LookupKeyByValue(*kDistanceMetricByStr, distance_metric_)));
   ValkeyModule_ReplyWithSimpleString(ctx, "size");
   {
     absl::MutexLock lock(&key_to_metadata_mutex_);

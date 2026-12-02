@@ -122,6 +122,9 @@ bool IsReplica(ValkeyModuleCtx *ctx);
 size_t DisplayAsSIBytes(size_t value, char *buffer, size_t buffer_size);
 
 std::string PrintableBytes(absl::string_view sv);
+// Replies `s` as a RESP simple string, with CR and LF written as `\r` and
+// `\n`, as Redis does: a raw CR LF would end the string early.
+void ReplyWithSimpleString(ValkeyModuleCtx *ctx, const std::string &s);
 std::string StringToHex(std::string_view s);
 
 // IEEE 802.3 CRC-32, bit-compatible with zlib's crc32(): reflected polynomial

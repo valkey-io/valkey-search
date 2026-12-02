@@ -31,6 +31,7 @@
 #include "src/valkey_search_options.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/type_conversions.h"
+#include "vmsdk/src/utils.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search::indexes {
@@ -330,10 +331,9 @@ int Tag::RespondWithInfo(ValkeyModuleCtx *ctx) const {
   ValkeyModule_ReplyWithSimpleString(ctx, "type");
   ValkeyModule_ReplyWithSimpleString(ctx, "TAG");
   ValkeyModule_ReplyWithSimpleString(ctx, "SEPARATOR");
-  ValkeyModule_ReplyWithSimpleString(
-      ctx, std::string(&separator_, sizeof(char)).c_str());
+  vmsdk::ReplyWithSimpleString(ctx, std::string(1, separator_));
   ValkeyModule_ReplyWithSimpleString(ctx, "CASESENSITIVE");
-  ValkeyModule_ReplyWithSimpleString(ctx, case_sensitive_ ? "1" : "0");
+  vmsdk::ReplyWithSimpleString(ctx, case_sensitive_ ? "1" : "0");
   ValkeyModule_ReplyWithSimpleString(ctx, "size");
   absl::MutexLock lock(&index_mutex_);
   ValkeyModule_ReplyWithCString(

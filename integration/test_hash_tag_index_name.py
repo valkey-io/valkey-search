@@ -9,7 +9,8 @@ from utils import IndexingTestHelper
 from valkey_search_test_case import ValkeySearchClusterTestCase
 
 
-NAMES = ["{1}idx", "{2024-x}idx", "{0}idx"]
+# The last tag has more digits than any integer type holds.
+NAMES = ["{1}idx", "{2024-x}idx", "{0}idx", "{" + "9" * 30 + "}idx"]
 
 
 def tag_of(name: str) -> str:

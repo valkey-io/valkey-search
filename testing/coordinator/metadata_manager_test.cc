@@ -2383,4 +2383,18 @@ TEST_F(MetadataManagerTest, Db0NameWithDbTagGetsItsDbNumber) {
   EXPECT_EQ("{1}idx", ObjName(1, "idx").Encode());
 }
 
+TEST_F(MetadataManagerTest, DecodeReadsTagAboveIntMaxAsDb0Name) {
+  auto decoded = ObjName::Decode("{2147483647}idx");
+  EXPECT_EQ(2147483647, decoded.GetDbNum());
+  EXPECT_EQ("idx", decoded.GetName());
+  // No Valkey database number is above INT_MAX.
+  for (std::string id :
+       {std::string("{2147483648}idx"), std::string("{4294967297}idx"),
+        "{" + std::string(30, '9') + "}idx"}) {
+    decoded = ObjName::Decode(id);
+    EXPECT_EQ(0, decoded.GetDbNum());
+    EXPECT_EQ(id, decoded.GetName());
+  }
+}
+
 }  // namespace valkey_search::coordinator

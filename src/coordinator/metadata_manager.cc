@@ -21,6 +21,7 @@
 #include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "command_parser.h"
@@ -945,9 +946,11 @@ ObjName ObjName::Decode(absl::string_view encoded) {
         VMSDK_LOG_EVERY_N_SEC(NOTICE, nullptr, 10)
             << "Ignoring extended index name metadata";
       }
-      if (!db_num_str.empty()) {
+      // Valkey allows at most INT_MAX databases (the "databases" config).
+      int32_t db_num;
+      if (absl::SimpleAtoi(db_num_str, &db_num)) {
         // Found valid 9/1.1 encoding.
-        return {static_cast<uint32_t>(std::stoul(db_num_str)),
+        return {static_cast<uint32_t>(db_num),
                 encoded.substr(hash_tag->size() + 2)};
       }
     }

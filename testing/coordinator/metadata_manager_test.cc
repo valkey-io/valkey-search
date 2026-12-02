@@ -2388,7 +2388,9 @@ TEST_F(MetadataManagerTest, DecodeReadsOnlyDigitsUpToIntMaxAsDbNumber) {
        {std::string("{2147483648}idx"), std::string("{4294967297}idx"),
         "{" + std::string(30, '9') + "}idx", std::string("{1abc}def"),
         std::string("{12-x}idx"), std::string("{ 1}idx"),
-        std::string("{+1}idx"), std::string("{-1}idx")}) {
+        std::string("{+1}idx"), std::string("{-1}idx"), std::string("{}idx"),
+        std::string("{1idx"), std::string("abc{123}def"),
+        std::string("a{1}idx"), std::string("idx{1}")}) {
     decoded = ObjName::Decode(id);
     EXPECT_EQ(0, decoded.GetDbNum());
     EXPECT_EQ(id, decoded.GetName());

@@ -9,9 +9,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
+#include "absl/random/mock_distributions.h"
+#include "absl/random/mocking_bit_gen.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/index_schema.h"
@@ -21,6 +25,9 @@
 
 namespace valkey_search::query::fanout {
 namespace {
+
+using ::testing::_;
+using ::testing::Return;
 
 // Search parameters and index schemas use the module mock.
 class FanoutStatisticsTest : public ValkeySearchTest {
@@ -111,13 +118,51 @@ TEST_F(FanoutStatisticsTest, SamplerIgnoresAReplyWithoutContent) {
   EXPECT_FALSE(stats->content_sizes().AverageBytes(7).has_value());
 }
 
-TEST_F(FanoutStatisticsTest, OneInEveryIntervalQueriesIsSampled) {
+TEST_F(FanoutStatisticsTest, AProjectionWithoutAnAverageIsAlwaysSampled) {
   auto stats = std::make_shared<IndexFanoutStats>();
-  int sampled = 0;
-  for (uint64_t i = 0; i < 2 * ContentSizeSampler::kSampleInterval; ++i) {
-    sampled += ContentSizeSampler::MaybeCreate(stats, 0) != nullptr;
+  absl::MockingBitGen gen;
+  ON_CALL(absl::MockBernoulli(), Call(gen, _)).WillByDefault(Return(false));
+  // Not left to the draw: a shape never sampled could never be bounded.
+  EXPECT_NE(ContentSizeSampler::MaybeCreate(stats, 1, gen), nullptr);
+  stats->content_sizes().Record(1, 100);
+  EXPECT_EQ(ContentSizeSampler::MaybeCreate(stats, 1, gen), nullptr);
+}
+
+TEST_F(FanoutStatisticsTest, NothingIsSampledPastTheProjectionCap) {
+  auto stats = std::make_shared<IndexFanoutStats>();
+  for (uint64_t projection = 0; projection < ContentSizeStats::kMaxProjections;
+       ++projection) {
+    stats->content_sizes().Record(projection, 10);
   }
-  EXPECT_EQ(sampled, 2);
+  absl::MockingBitGen gen;
+  EXPECT_CALL(absl::MockBernoulli(), Call(gen, _)).Times(0);
+  // Its records would be dropped, so recording would be pure cost.
+  EXPECT_EQ(ContentSizeSampler::MaybeCreate(
+                stats, ContentSizeStats::kMaxProjections, gen),
+            nullptr);
+}
+
+TEST_F(FanoutStatisticsTest, AFixedQueryOrderCannotStarveAShape) {
+  // Two shapes strictly alternating: with a shared every-Nth counter, one of
+  // them would never be sampled again.
+  auto stats = std::make_shared<IndexFanoutStats>();
+  stats->content_sizes().Record(1, 100);
+  stats->content_sizes().Record(2, 100);
+  std::mt19937_64 gen(42);
+  constexpr int kQueriesPerShape = 1600;
+  int sampled[3] = {0, 0, 0};
+  for (int i = 0; i < kQueriesPerShape; ++i) {
+    for (uint64_t projection : {1, 2}) {
+      sampled[projection] +=
+          ContentSizeSampler::MaybeCreate(stats, projection, gen) != nullptr;
+    }
+  }
+  constexpr int kExpected =
+      kQueriesPerShape / ContentSizeSampler::kSampleInterval;
+  for (uint64_t projection : {1, 2}) {
+    EXPECT_GT(sampled[projection], kExpected / 2) << projection;
+    EXPECT_LT(sampled[projection], kExpected * 2) << projection;
+  }
 }
 
 TEST_F(FanoutStatisticsTest, EachIndexHasItsOwnStatistics) {

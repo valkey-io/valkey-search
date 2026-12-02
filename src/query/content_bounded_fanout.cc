@@ -20,6 +20,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -752,8 +753,10 @@ FanoutContentDecision PlanBoundedContentFanout(
       stats->content_sizes(),
       static_cast<uint64_t>(options::GetFanoutContentMinBytes().GetValue()));
   auto plan = FanoutContentPlanner(estimator, gate).Plan(parameters, targets);
-  return {std::move(plan), ContentSizeSampler::MaybeCreate(
-                               std::move(stats), ProjectionKey(parameters))};
+  thread_local absl::BitGen gen;
+  return {std::move(plan),
+          ContentSizeSampler::MaybeCreate(std::move(stats),
+                                          ProjectionKey(parameters), gen)};
 }
 
 absl::Status PerformBoundedContentFanoutAsync(

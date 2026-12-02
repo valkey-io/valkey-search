@@ -13,6 +13,8 @@
 #include <utility>
 
 #include "absl/hash/hash.h"
+#include "absl/random/bit_gen_ref.h"
+#include "absl/random/distributions.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "src/coordinator/coordinator.pb.h"
@@ -38,6 +40,20 @@ uint64_t ProjectionKey(const SearchParameters &parameters) {
   return key;
 }
 
+ContentSizeStats::Tracking ContentSizeStats::TrackingOf(
+    uint64_t projection) const {
+  absl::ReaderMutexLock lock(&mutex_);
+  return TrackingOfLocked(projection);
+}
+
+ContentSizeStats::Tracking ContentSizeStats::TrackingOfLocked(
+    uint64_t projection) const {
+  if (averages_.contains(projection)) {
+    return Tracking::kTracked;
+  }
+  return averages_.size() < kMaxProjections ? Tracking::kNew : Tracking::kFull;
+}
+
 std::optional<uint64_t> ContentSizeStats::AverageBytes(
     uint64_t projection) const {
   absl::ReaderMutexLock lock(&mutex_);
@@ -51,14 +67,18 @@ std::optional<uint64_t> ContentSizeStats::AverageBytes(
 void ContentSizeStats::Record(uint64_t projection, uint64_t bytes_per_result) {
   const double sample = static_cast<double>(bytes_per_result);
   absl::MutexLock lock(&mutex_);
-  auto it = averages_.find(projection);
-  if (it == averages_.end()) {
-    if (averages_.size() < kMaxProjections) {
-      averages_.emplace(projection, sample);
+  switch (TrackingOfLocked(projection)) {
+    case Tracking::kTracked: {
+      double &average = averages_.at(projection);
+      average += (sample - average) * kNewSampleWeight;
+      break;
     }
-    return;
+    case Tracking::kNew:
+      averages_.emplace(projection, sample);
+      break;
+    case Tracking::kFull:
+      break;
   }
-  it->second += (sample - it->second) * kNewSampleWeight;
 }
 
 FanoutStatistics &FanoutStatistics::Instance() {
@@ -91,10 +111,18 @@ std::shared_ptr<IndexFanoutStats> FanoutStatistics::For(
 }
 
 std::shared_ptr<const ContentSizeSampler> ContentSizeSampler::MaybeCreate(
-    std::shared_ptr<IndexFanoutStats> stats, uint64_t projection) {
-  thread_local uint64_t queries = 0;
-  if (queries++ % kSampleInterval != 0) {
-    return nullptr;
+    std::shared_ptr<IndexFanoutStats> stats, uint64_t projection,
+    absl::BitGenRef gen) {
+  switch (stats->content_sizes().TrackingOf(projection)) {
+    case ContentSizeStats::Tracking::kFull:
+      return nullptr;
+    case ContentSizeStats::Tracking::kTracked:
+      if (!absl::Bernoulli(gen, 1.0 / kSampleInterval)) {
+        return nullptr;
+      }
+      break;
+    case ContentSizeStats::Tracking::kNew:
+      break;
   }
   return std::make_shared<const ContentSizeSampler>(std::move(stats),
                                                     projection);

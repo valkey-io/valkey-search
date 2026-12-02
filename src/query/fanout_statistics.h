@@ -27,6 +27,7 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/random/bit_gen_ref.h"
 #include "absl/synchronization/mutex.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/index_schema.h"
@@ -45,11 +46,22 @@ class ContentSizeStats {
   // Projections past this many are not tracked, so never bounded.
   static constexpr size_t kMaxProjections = 32;
 
+  // Whether a record for a projection would be kept.
+  enum class Tracking {
+    kTracked,  // It has an average.
+    kNew,      // It has none yet, and there is room to start one.
+    kFull,     // It has none, and the projection cap is reached.
+  };
+  Tracking TrackingOf(uint64_t projection) const;
+
   // nullopt until a reply carrying content has been recorded.
   std::optional<uint64_t> AverageBytes(uint64_t projection) const;
   void Record(uint64_t projection, uint64_t bytes_per_result);
 
  private:
+  Tracking TrackingOfLocked(uint64_t projection) const
+      ABSL_SHARED_LOCKS_REQUIRED(mutex_);
+
   mutable absl::Mutex mutex_;
   absl::flat_hash_map<uint64_t, double> averages_ ABSL_GUARDED_BY(mutex_);
 };
@@ -89,12 +101,19 @@ class FanoutStatistics {
 // statistics.
 class ContentSizeSampler {
  public:
-  // A fan-out records its replies for 1 in this many queries.
+  // Once its projection has an average, a query is recorded with probability
+  // 1 / kSampleInterval.
   static constexpr uint64_t kSampleInterval = 16;
 
-  // A sampler for 1 in kSampleInterval queries, nullptr for the rest.
+  // A sampler if this query is to be recorded, nullptr otherwise:
+  //   - always while its projection has no average, so every query shape can
+  //     qualify for bounding;
+  //   - at random, 1 in kSampleInterval, once it has one: a draw, not a shared
+  //     counter, so a fixed order of query shapes cannot keep skipping one;
+  //   - never once the projection cap is reached, as nothing would be kept.
   static std::shared_ptr<const ContentSizeSampler> MaybeCreate(
-      std::shared_ptr<IndexFanoutStats> stats, uint64_t projection);
+      std::shared_ptr<IndexFanoutStats> stats, uint64_t projection,
+      absl::BitGenRef gen);
 
   ContentSizeSampler(std::shared_ptr<IndexFanoutStats> stats,
                      uint64_t projection)

@@ -356,6 +356,23 @@ TEST_F(SchemaManagerTest, TestLoadIndexNoReplication) {
       SchemaManager::Instance().GetIndexSchema(db_num_, index_name_));
 }
 
+TEST_F(SchemaManagerTest, Db0NameWithDbTagRaisesHeaderMinVersion) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+
+  auto proto = test_index_schema_proto_;
+  proto.set_name("{1}idx");
+  VMSDK_EXPECT_OK(
+      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto).status());
+
+  EXPECT_EQ(coordinator::MetadataManager::Instance()
+                .GetGlobalMetadata()
+                ->version_header()
+                .top_level_min_version(),
+            kRelease11.ToInt());
+}
+
 TEST_F(SchemaManagerTest, TestLoadIndexExistingData) {
   ValkeyModuleEvent eid;
   ON_CALL(*kMockValkeyModule, GetContextFromIO(testing::_))
@@ -586,8 +603,9 @@ TEST(SchemaManagerValidateMetadataTest, ChecksIdAgainstContents) {
   // Pre-9.0 entries have no db_num and a bare-name id.
   VMSDK_EXPECT_OK(
       SchemaManager::ValidateMetadata("idx", pack("idx", std::nullopt)));
-  // A db-0 name that looks like a db prefix is stored unencoded.
-  VMSDK_EXPECT_OK(SchemaManager::ValidateMetadata("{5}idx", pack("{5}idx", 0)));
+  // A db-0 name that looks like a db prefix is stored under "{0}".
+  VMSDK_EXPECT_OK(
+      SchemaManager::ValidateMetadata("{0}{5}idx", pack("{5}idx", 0)));
 
   EXPECT_EQ(code("{3}idx", pack("other", 3)),
             absl::StatusCode::kInvalidArgument);

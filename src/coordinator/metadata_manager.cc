@@ -931,40 +931,21 @@ explicitly ignored allowing for potential future expandability.
 */
 
 ObjName ObjName::Decode(absl::string_view encoded) {
-  auto hash_tag = vmsdk::ParseHashTag(encoded);
-  if (hash_tag) {
-    std::string_view front_tag = *hash_tag;
-    CHECK(encoded.size() >= 3);  // hash_tag means >= 3 chars
-    if (front_tag.data() == (encoded.data() + 1)) {
-      std::string db_num_str;
-      while (!front_tag.empty() && std::isdigit(front_tag.front())) {
-        db_num_str += front_tag.front();
-        front_tag.remove_prefix(1);
-      }
-      if (!front_tag.empty()) {
-        VMSDK_LOG_EVERY_N_SEC(NOTICE, nullptr, 10)
-            << "Ignoring extended index name metadata";
-      }
-      if (!db_num_str.empty()) {
-        // Found valid 9/1.1 encoding.
-        return {static_cast<uint32_t>(std::stoul(db_num_str)),
-                encoded.substr(hash_tag->size() + 2)};
-      }
-    }
-    VMSDK_LOG_EVERY_N(WARNING, nullptr, 10)
-        << "Found invalid encoded index name: "
-        << vmsdk::config::RedactIfNeeded(encoded);
+  if (auto db_num = vmsdk::ParseDbTag(encoded)) {
+    // 9/1.1 encoding.
+    return {*db_num, encoded.substr(encoded.find('}') + 1)};
   }
-  // Assume 8/1.0 encoding.
+  // 8/1.0 encoding.
   return {0, encoded};
 }
 
 std::string ObjName::Encode() const {
-  if (db_num_ == 0) {
+  if (db_num_ == 0 && !vmsdk::ParseDbTag(name_).has_value()) {
     // 8/1.0 encoding.
     return name_;
   }
-  // 9/1.1 encoding.
+  // 9/1.1 encoding. A DB 0 name that starts with a DB tag also gets its DB
+  // number, "{0}", so Decode does not read that tag as the DB number.
   return absl::StrCat("{", db_num_, "}", name_);
 }
 

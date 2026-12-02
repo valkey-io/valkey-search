@@ -13,7 +13,6 @@
 #endif
 
 #include <array>
-#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cstdint>
@@ -24,10 +23,12 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
@@ -197,10 +198,15 @@ std::optional<absl::string_view> ParseHashTag(absl::string_view s) {
   return s.substr(start + 1, tag_size);
 }
 
-bool StartsWithDbTag(absl::string_view name) {
+std::optional<uint32_t> ParseDbTag(absl::string_view name) {
   auto hash_tag = ParseHashTag(name);
-  return hash_tag && hash_tag->data() == name.data() + 1 &&
-         std::isdigit(static_cast<unsigned char>(hash_tag->front()));
+  int32_t db_num;
+  if (!hash_tag || hash_tag->data() != name.data() + 1 ||
+      !absl::c_all_of(*hash_tag, absl::ascii_isdigit) ||
+      !absl::SimpleAtoi(*hash_tag, &db_num)) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(db_num);
 }
 
 //

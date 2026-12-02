@@ -2259,12 +2259,6 @@ TEST_F(MetadataManagerTest, IndexName) {
       }
     }
   }
-  //
-  // Prove that the new code ignores potential extension to within the hash tag
-  //
-  auto obj_name = ObjName::Decode("{1abc}def");
-  EXPECT_EQ("def", obj_name.GetName());
-  EXPECT_EQ(1, obj_name.GetDbNum());
 }
 
 class MetadataManagerValidateTest : public MetadataManagerTest {
@@ -2369,7 +2363,7 @@ TEST_F(MetadataManagerValidateTest, TombstoneIsNotValidated) {
 
 TEST_F(MetadataManagerTest, Db0NameWithDbTagGetsItsDbNumber) {
   // A DB 0 name that starts with a tag of digits gets the prefix "{0}".
-  for (std::string name : {"{1}idx", "{0}idx", "{12-x}idx"}) {
+  for (std::string name : {"{1}idx", "{0}idx", "{01}idx"}) {
     std::string encoded = ObjName(0, name).Encode();
     EXPECT_EQ("{0}" + name, encoded);
     auto decoded = ObjName::Decode(encoded);
@@ -2380,20 +2374,25 @@ TEST_F(MetadataManagerTest, Db0NameWithDbTagGetsItsDbNumber) {
   EXPECT_EQ("idx", ObjName(0, "idx").Encode());
   EXPECT_EQ("{a}idx", ObjName(0, "{a}idx").Encode());
   EXPECT_EQ("idx{1}", ObjName(0, "idx{1}").Encode());
+  EXPECT_EQ("{12-x}idx", ObjName(0, "{12-x}idx").Encode());
   EXPECT_EQ("{1}idx", ObjName(1, "idx").Encode());
 }
 
-TEST_F(MetadataManagerTest, DecodeReadsTagAboveIntMaxAsDb0Name) {
+TEST_F(MetadataManagerTest, DecodeReadsOnlyDigitsUpToIntMaxAsDbNumber) {
   auto decoded = ObjName::Decode("{2147483647}idx");
   EXPECT_EQ(2147483647, decoded.GetDbNum());
   EXPECT_EQ("idx", decoded.GetName());
-  // No Valkey database number is above INT_MAX.
+  // Any other tag is part of a DB 0 name. No Valkey database number is above
+  // INT_MAX.
   for (std::string id :
        {std::string("{2147483648}idx"), std::string("{4294967297}idx"),
-        "{" + std::string(30, '9') + "}idx"}) {
+        "{" + std::string(30, '9') + "}idx", std::string("{1abc}def"),
+        std::string("{12-x}idx"), std::string("{ 1}idx"),
+        std::string("{+1}idx"), std::string("{-1}idx")}) {
     decoded = ObjName::Decode(id);
     EXPECT_EQ(0, decoded.GetDbNum());
     EXPECT_EQ(id, decoded.GetName());
+    EXPECT_EQ(id, ObjName(0, id).Encode());
   }
 }
 

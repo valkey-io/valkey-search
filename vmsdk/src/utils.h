@@ -109,8 +109,18 @@ inline std::ostream &operator<<(std::ostream &os, ValkeyModuleString *s) {
 //
 std::optional<absl::string_view> ParseHashTag(absl::string_view);
 
+// The DB number in the tag that opens `name`, "{<digits>}", when the digits
+// fit in an int32_t, the most databases Valkey allows. Otherwise nullopt.
+// coordinator::ObjName::Encode and Decode use it for the "{<db>}<name>" id.
+std::optional<uint32_t> ParseDbTag(absl::string_view name);
+
 bool IsRealUserClient(ValkeyModuleCtx *ctx);
 bool MultiOrLua(ValkeyModuleCtx *ctx);
+
+// Returns true if the node is currently a replica (the context's SLAVE flag is
+// set). Roles can change at runtime, so callers running asynchronously should
+// recheck this on the main thread immediately before acting.
+bool IsReplica(ValkeyModuleCtx *ctx);
 
 size_t DisplayAsSIBytes(size_t value, char *buffer, size_t buffer_size);
 

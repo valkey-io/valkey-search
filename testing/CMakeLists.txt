@@ -165,6 +165,9 @@ finalize_test_flags(core_test)
 set(QUERY_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/search_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/find_vector_delimiter_test.cc
+    ${CMAKE_CURRENT_LIST_DIR}/query/content_bounded_fanout_test.cc
+    ${CMAKE_CURRENT_LIST_DIR}/query/fanout_content_limit_test.cc
+    ${CMAKE_CURRENT_LIST_DIR}/query/fanout_statistics_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/query/multi_search_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/query/rank_fusion_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/query/response_generator_test.cc

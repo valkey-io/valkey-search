@@ -1837,6 +1837,10 @@ TEST_F(VectorRegistryTest,
               OpenKey(testing::_, testing::_,
                       VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_WRITE))
       .WillOnce(Return(nullptr));
+  EXPECT_CALL(*kMockValkeyModule,
+              OpenKey(testing::_, testing::_,
+                      VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_READ))
+      .WillOnce(Return(nullptr));
 
   std::vector<InternedStringPtr> keys = {key};
   registry.RemoveIndexKeys(0, attr, keys);
@@ -1869,6 +1873,58 @@ TEST_F(VectorRegistryTest,
   EXPECT_EQ(registry.GetStats().entry_cnt, 0);
 
   VMSDK_EXPECT_OK(KeyspaceEventManager::Instance().RemoveSubscription(&sub));
+}
+
+// A key that cannot be opened for write but can be opened for read exists and
+// is busy: its unshare is deferred to a later batch, not dropped.
+TEST_F(VectorRegistryTest, ProcessPendingUnsharesDefersBusyKey) {
+  auto &registry = VectorRegistry::Instance();
+  auto key = StringInternStore::Intern("k_busy_key");
+  auto attr = StringInternStore::Intern("vec");
+  MockIndex index(2, attr->Str(), 0);
+  auto valkey_vec = MakeFloatVectorString();
+
+  registry.DedupOrConstruct(
+      key, valkey_vec.get(),
+      data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0, &index);
+  EXPECT_EQ(registry.GetStats().entry_cnt, 1);
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*kMockValkeyModule,
+                OpenKey(testing::_, testing::_,
+                        VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_WRITE))
+        .WillOnce(Return(nullptr));
+    EXPECT_CALL(*kMockValkeyModule,
+                OpenKey(testing::_, testing::_,
+                        VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_READ))
+        .WillOnce(TestValkeyModule_OpenKeyDefaultImpl);
+  }
+  EXPECT_CALL(*kMockValkeyModule, HashSet(testing::_, testing::_, testing::_,
+                                          testing::_, testing::_))
+      .Times(0);
+
+  std::vector<InternedStringPtr> keys = {key};
+  registry.RemoveIndexKeys(0, attr, keys);
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), 1);
+  EXPECT_EQ(registry.GetStats().entry_cnt, 1);
+
+  // The key is no longer busy: the next batch unshares it.
+  EXPECT_CALL(*kMockValkeyModule,
+              OpenKey(testing::_, testing::_,
+                      VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_WRITE))
+      .WillOnce(TestValkeyModule_OpenKeyDefaultImpl);
+  EXPECT_CALL(*kMockValkeyModule, KeyType(testing::_))
+      .WillRepeatedly(Return(VALKEYMODULE_KEYTYPE_HASH));
+  EXPECT_CALL(*kMockValkeyModule, HashHasStringRef(testing::_, testing::_))
+      .WillOnce(Return(1));
+  EXPECT_CALL(*kMockValkeyModule, HashSet(testing::_, VALKEYMODULE_HASH_NONE,
+                                          testing::_, testing::_, nullptr))
+      .WillOnce(Return(1));
+
+  EXPECT_EQ(registry.ProcessPendingUnshares(10), 1);
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), 0);
+  EXPECT_EQ(registry.GetStats().entry_cnt, 0);
 }
 
 TEST_F(VectorRegistryTest,

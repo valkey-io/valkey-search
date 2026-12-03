@@ -298,7 +298,7 @@ struct SearchParameters {
   indexes::scoring::ScorerType scorer{static_cast<indexes::scoring::ScorerType>(
       options::GetDefaultScorer().GetValue())};
   coordinator::IndexFingerprintVersion index_fingerprint_version;
-  uint64_t slot_fingerprint;
+  uint64_t slot_fingerprint{0};
   SearchResult search_result;
   // CPU time metric charged by ResolveContent; null for local searches.
   vmsdk::ShardedAtomic<uint64_t> *content_resolution_cpu_time_usec{nullptr};

@@ -750,4 +750,272 @@ TEST(SchemaManagerValidateMetadataTest, ChecksIdAgainstContents) {
   EXPECT_EQ(code("{3}idx", not_a_schema), absl::StatusCode::kInvalidArgument);
 }
 
+TEST_F(SchemaManagerTest,
+       TestOnMetadataCallbackPreservesExistingSchemaOnMalformedAny) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+
+  auto created = SchemaManager::Instance().CreateIndexSchema(
+      &fake_ctx_, test_index_schema_proto_);
+  VMSDK_EXPECT_OK(created);
+  const uint64_t orig_fingerprint = created->fingerprint();
+  const uint32_t orig_version = created->version();
+
+  ON_CALL(*kMockValkeyModule, GetContextFlags(&fake_ctx_))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_LOADING));
+
+  coordinator::GlobalMetadataEntry malformed_entry;
+  malformed_entry.set_version(orig_version + 1);
+  malformed_entry.set_fingerprint(orig_fingerprint + 1);
+  malformed_entry.mutable_content()->set_type_url(
+      "type.googleapis.com/valkey_search.InvalidType");
+  malformed_entry.mutable_content()->set_value("corrupted_payload");
+
+  coordinator::GlobalMetadataVersionHeader header;
+  header.set_top_level_version(orig_version + 1);
+
+  auto status = coordinator::MetadataManager::Instance().CreateEntryOnReplica(
+      &fake_ctx_, kSchemaManagerMetadataTypeName, index_name_, &malformed_entry,
+      &header);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+
+  // Existing schema must remain intact when unpacking the incoming Any fails.
+  auto existing =
+      SchemaManager::Instance().GetIndexSchema(db_num_, index_name_);
+  ASSERT_TRUE(existing.ok()) << existing.status();
+  EXPECT_EQ((*existing)->GetFingerprint(), orig_fingerprint);
+  EXPECT_EQ((*existing)->GetVersion(), orig_version);
+}
+
+TEST_F(SchemaManagerTest,
+       TestOnMetadataCallbackReplacesExistingSchemaOnValidUpdate) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+
+  auto created = SchemaManager::Instance().CreateIndexSchema(
+      &fake_ctx_, test_index_schema_proto_);
+  VMSDK_EXPECT_OK(created);
+  const uint64_t new_fingerprint = created->fingerprint() + 42;
+  const uint32_t new_version = created->version() + 1;
+
+  ON_CALL(*kMockValkeyModule, GetContextFlags(&fake_ctx_))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_LOADING));
+
+  auto updated_proto = test_index_schema_proto_;
+  updated_proto.clear_subscribed_key_prefixes();
+  updated_proto.add_subscribed_key_prefixes("prefix_2");
+
+  coordinator::GlobalMetadataEntry valid_entry;
+  valid_entry.set_version(new_version);
+  valid_entry.set_fingerprint(new_fingerprint);
+  valid_entry.mutable_content()->PackFrom(updated_proto);
+
+  coordinator::GlobalMetadataVersionHeader header;
+  header.set_top_level_version(new_version);
+
+  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().CreateEntryOnReplica(
+      &fake_ctx_, kSchemaManagerMetadataTypeName, index_name_, &valid_entry,
+      &header));
+
+  auto replaced =
+      SchemaManager::Instance().GetIndexSchema(db_num_, index_name_);
+  ASSERT_TRUE(replaced.ok()) << replaced.status();
+  EXPECT_EQ((*replaced)->GetFingerprint(), new_fingerprint);
+  EXPECT_EQ((*replaced)->GetVersion(), new_version);
+}
+
+TEST_F(SchemaManagerTest,
+       TestOnMetadataCallbackDropsExistingSchemaOnTombstone) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+
+  auto created = SchemaManager::Instance().CreateIndexSchema(
+      &fake_ctx_, test_index_schema_proto_);
+  VMSDK_EXPECT_OK(created);
+
+  ON_CALL(*kMockValkeyModule, GetContextFlags(&fake_ctx_))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_LOADING));
+
+  // Entry without content represents a DROP tombstone (nullptr metadata).
+  coordinator::GlobalMetadataEntry tombstone_entry;
+  tombstone_entry.set_version(created->version() + 1);
+
+  coordinator::GlobalMetadataVersionHeader header;
+  header.set_top_level_version(created->version() + 1);
+
+  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().CreateEntryOnReplica(
+      &fake_ctx_, kSchemaManagerMetadataTypeName, index_name_, &tombstone_entry,
+      &header));
+
+  EXPECT_EQ(SchemaManager::Instance()
+                .GetIndexSchema(db_num_, index_name_)
+                .status()
+                .code(),
+            absl::StatusCode::kNotFound);
+}
+
+TEST_F(SchemaManagerTest, TestOnMetadataCallbackRejectsPayloadNameMismatch) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+
+  auto created = SchemaManager::Instance().CreateIndexSchema(
+      &fake_ctx_, test_index_schema_proto_);
+  VMSDK_EXPECT_OK(created);
+  const uint64_t orig_fingerprint = created->fingerprint();
+  const uint32_t orig_version = created->version();
+
+  ON_CALL(*kMockValkeyModule, GetContextFlags(&fake_ctx_))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_LOADING));
+
+  auto mismatched_proto = test_index_schema_proto_;
+  mismatched_proto.set_name("other_key");
+
+  coordinator::GlobalMetadataEntry mismatched_entry;
+  mismatched_entry.set_version(orig_version + 1);
+  mismatched_entry.set_fingerprint(orig_fingerprint + 1);
+  mismatched_entry.mutable_content()->PackFrom(mismatched_proto);
+
+  const uint32_t orig_top_version = coordinator::MetadataManager::Instance()
+                                        .GetGlobalMetadata()
+                                        ->version_header()
+                                        .top_level_version();
+  coordinator::GlobalMetadataVersionHeader header;
+  header.set_top_level_version(orig_top_version + 1);
+
+  auto status = coordinator::MetadataManager::Instance().CreateEntryOnReplica(
+      &fake_ctx_, kSchemaManagerMetadataTypeName, index_name_,
+      &mismatched_entry, &header);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+
+  auto existing =
+      SchemaManager::Instance().GetIndexSchema(db_num_, index_name_);
+  ASSERT_TRUE(existing.ok()) << existing.status();
+  EXPECT_EQ((*existing)->GetFingerprint(), orig_fingerprint);
+  EXPECT_EQ((*existing)->GetVersion(), orig_version);
+  EXPECT_EQ(SchemaManager::Instance()
+                .GetIndexSchema(db_num_, "other_key")
+                .status()
+                .code(),
+            absl::StatusCode::kNotFound);
+  EXPECT_EQ(coordinator::MetadataManager::Instance()
+                .GetGlobalMetadata()
+                ->version_header()
+                .top_level_version(),
+            orig_top_version);
+}
+
+TEST_F(SchemaManagerTest, TestOnMetadataCallbackRejectsPayloadDbMismatch) {
+  ON_CALL(*kMockValkeyModule, SelectDb(testing::_, 1))
+      .WillByDefault(testing::Return(VALKEYMODULE_OK));
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+
+  auto created = SchemaManager::Instance().CreateIndexSchema(
+      &fake_ctx_, test_index_schema_proto_);
+  VMSDK_EXPECT_OK(created);
+  const uint64_t orig_fingerprint = created->fingerprint();
+  const uint32_t orig_version = created->version();
+
+  ON_CALL(*kMockValkeyModule, GetContextFlags(&fake_ctx_))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_LOADING));
+
+  auto mismatched_proto = test_index_schema_proto_;
+  mismatched_proto.set_db_num(1);
+
+  coordinator::GlobalMetadataEntry mismatched_entry;
+  mismatched_entry.set_version(orig_version + 1);
+  mismatched_entry.set_fingerprint(orig_fingerprint + 1);
+  mismatched_entry.mutable_content()->PackFrom(mismatched_proto);
+
+  const uint32_t orig_top_version = coordinator::MetadataManager::Instance()
+                                        .GetGlobalMetadata()
+                                        ->version_header()
+                                        .top_level_version();
+  coordinator::GlobalMetadataVersionHeader header;
+  header.set_top_level_version(orig_top_version + 1);
+
+  auto status = coordinator::MetadataManager::Instance().CreateEntryOnReplica(
+      &fake_ctx_, kSchemaManagerMetadataTypeName, index_name_,
+      &mismatched_entry, &header);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+
+  auto existing =
+      SchemaManager::Instance().GetIndexSchema(db_num_, index_name_);
+  ASSERT_TRUE(existing.ok()) << existing.status();
+  EXPECT_EQ((*existing)->GetFingerprint(), orig_fingerprint);
+  EXPECT_EQ((*existing)->GetVersion(), orig_version);
+  EXPECT_EQ(
+      SchemaManager::Instance().GetIndexSchema(1, index_name_).status().code(),
+      absl::StatusCode::kNotFound);
+  EXPECT_EQ(coordinator::MetadataManager::Instance()
+                .GetGlobalMetadata()
+                ->version_header()
+                .top_level_version(),
+            orig_top_version);
+}
+
+TEST_F(SchemaManagerTest, TestOnMetadataCallbackAllowsLegalHashTagIndexName) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+
+  ON_CALL(*kMockValkeyModule, GetContextFlags(&fake_ctx_))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_LOADING));
+
+  const std::string hashtag_name = "{tag}idx";
+  auto proto = test_index_schema_proto_;
+  proto.set_name(hashtag_name);
+  proto.set_db_num(0);
+
+  coordinator::GlobalMetadataEntry entry;
+  entry.set_version(1);
+  entry.set_fingerprint(12345);
+  entry.mutable_content()->PackFrom(proto);
+
+  coordinator::GlobalMetadataVersionHeader header;
+  header.set_top_level_version(1);
+
+  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().CreateEntryOnReplica(
+      &fake_ctx_, kSchemaManagerMetadataTypeName, hashtag_name, &entry,
+      &header));
+
+  auto loaded = SchemaManager::Instance().GetIndexSchema(0, hashtag_name);
+  ASSERT_TRUE(loaded.ok()) << loaded.status();
+  EXPECT_EQ((*loaded)->GetFingerprint(), 12345u);
+  EXPECT_EQ((*loaded)->GetVersion(), 1u);
+
+  // DB-0 numeric hash-tag name encoded per #1746 ("{0}{5}idx") must replay
+  // cleanly during LOADING and restore under DB 0, "{5}idx".
+  const std::string numeric_hashtag_name = "{5}idx";
+  const std::string encoded_numeric_id =
+      coordinator::ObjName(0, numeric_hashtag_name).Encode();
+  EXPECT_EQ(encoded_numeric_id, "{0}{5}idx");
+  auto num_proto = test_index_schema_proto_;
+  num_proto.set_name(numeric_hashtag_name);
+  num_proto.set_db_num(0);
+
+  coordinator::GlobalMetadataEntry num_entry;
+  num_entry.set_version(2);
+  num_entry.set_fingerprint(67890);
+  num_entry.mutable_content()->PackFrom(num_proto);
+
+  coordinator::GlobalMetadataVersionHeader num_header;
+  num_header.set_top_level_version(2);
+
+  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().CreateEntryOnReplica(
+      &fake_ctx_, kSchemaManagerMetadataTypeName, encoded_numeric_id,
+      &num_entry, &num_header));
+
+  auto loaded_numeric =
+      SchemaManager::Instance().GetIndexSchema(0, numeric_hashtag_name);
+  ASSERT_TRUE(loaded_numeric.ok()) << loaded_numeric.status();
+  EXPECT_EQ((*loaded_numeric)->GetFingerprint(), 67890u);
+  EXPECT_EQ((*loaded_numeric)->GetVersion(), 2u);
+}
+
 }  // namespace valkey_search

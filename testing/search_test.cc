@@ -1051,7 +1051,7 @@ struct IndexedContentTestCase {
   };
   struct TestNeighbor {
     std::string external_id;
-    float score;
+    float score{0.0f};
     std::optional<absl::flat_hash_map<std::string, std::string>>
         attribute_contents;
     indexes::Neighbor ToIndexesNeighbor() const {

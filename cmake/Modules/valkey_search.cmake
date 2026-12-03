@@ -67,6 +67,9 @@ function(valkey_search_target_update_san_flags TARGET)
     target_compile_options(${TARGET} PRIVATE -O1)
     target_compile_options(${TARGET} PRIVATE -fno-omit-frame-pointer)
     target_compile_options(${TARGET} PRIVATE "-fsanitize=${SAN_BUILD}")
+    # Fill uninitialized stack variables with a fixed pattern so reading one
+    # fails the same way on every run instead of depending on stack garbage.
+    target_compile_options(${TARGET} PRIVATE -ftrivial-auto-var-init=pattern)
 
     target_compile_options(${TARGET} PRIVATE -fno-lto)
     target_compile_definitions(${TARGET} PRIVATE "SAN_BUILD=${SAN_BUILD}")
@@ -133,6 +136,7 @@ function(valkey_search_target_update_compile_flags TARGET)
   elseif(VALKEY_SEARCH_DEBUG_BUILD)
     target_compile_options(${TARGET} PRIVATE -O0)
     target_compile_options(${TARGET} PRIVATE -fno-omit-frame-pointer)
+    target_compile_options(${TARGET} PRIVATE -ftrivial-auto-var-init=pattern)
     target_compile_definitions(${TARGET} PRIVATE NDEBUG)
     target_compile_options(${TARGET} PRIVATE -fno-lto)
   else()

@@ -491,7 +491,7 @@ class MetadataManagerReconciliationTest
     : public ValkeySearchTestWithParam<MetadataManagerReconciliationTestParam> {
  public:
   std::unique_ptr<MockClientPool> mock_client_pool_;
-  MetadataManager* test_metadata_manager_;
+  MetadataManager* test_metadata_manager_{nullptr};
 
  protected:
   void SetUp() override {
@@ -2019,7 +2019,7 @@ class MetadataManagerTimestampTest : public MetadataManagerTest {
         .WillByDefault(testing::Return(mock_current_time_));
   }
 
-  mstime_t mock_current_time_;
+  mstime_t mock_current_time_{0};
 };
 
 TEST_F(MetadataManagerTimestampTest, TestTimestampInitialization) {

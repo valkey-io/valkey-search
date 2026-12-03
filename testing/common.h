@@ -639,7 +639,7 @@ std::unordered_map<std::string, std::string> ToStringMap(const RecordsMap &map);
 
 struct NeighborTest {
   std::string external_id;
-  float score;
+  float score{0.0f};
   std::optional<std::unordered_map<std::string, std::string>>
       attribute_contents;
   bool operator==(const NeighborTest &other) const {

@@ -53,7 +53,7 @@ struct CorpusStats {
 // matched word's postings and the idf to score it with.
 struct ExpansionMatch {
   float idf = 0.0f;
-  indexes::text::PostingValue entry;
+  indexes::text::PostingValue entry{};
 };
 
 // Per-query state shared by filtering and scoring: the leaves resolved once

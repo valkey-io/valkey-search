@@ -210,7 +210,7 @@ struct JsonQuotedStringView {
 
 struct SocketAddress {
   std::string primary_endpoint;
-  uint16_t port;
+  uint16_t port{0};
 
   auto operator<=>(const SocketAddress &) const = default;
 };

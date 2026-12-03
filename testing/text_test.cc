@@ -177,7 +177,7 @@ class TextTest : public ::testing::Test {
   std::shared_ptr<text::TextIndexSchema> text_index_schema_;
   std::unique_ptr<data_model::TextIndex> text_index_proto_;
   std::unique_ptr<Text> text_index_;
-  bool stemming_enabled_;
+  bool stemming_enabled_{false};
 };
 
 // Parameterized test class for systematic index validation

@@ -196,12 +196,10 @@ int VectorHNSW<T>::RespondWithInfoImpl(ValkeyModuleCtx *ctx) const {
   ValkeyModule_ReplyWithSimpleString(ctx, "algorithm");
   ValkeyModule_ReplyWithArray(ctx, 8);
   ValkeyModule_ReplyWithSimpleString(ctx, "name");
-  ValkeyModule_ReplyWithSimpleString(
-      ctx,
-      std::string(LookupKeyByValue(
-                      *kVectorAlgoByStr,
-                      data_model::VectorIndex::AlgorithmCase::kHnswAlgorithm))
-          .c_str());
+  vmsdk::ReplyWithSimpleString(
+      ctx, std::string(LookupKeyByValue(
+               *kVectorAlgoByStr,
+               data_model::VectorIndex::AlgorithmCase::kHnswAlgorithm)));
   ValkeyModule_ReplyWithSimpleString(ctx, "m");
   absl::ReaderMutexLock lock(&resize_mutex_);
   ValkeyModule_ReplyWithLongLong(ctx, GetM());

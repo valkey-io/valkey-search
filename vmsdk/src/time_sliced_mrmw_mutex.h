@@ -14,6 +14,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
+#include "gtest/gtest_prod.h"
 #include "vmsdk/src/utils.h"
 
 namespace vmsdk {
@@ -108,6 +109,12 @@ class ABSL_LOCKABLE TimeSlicedMRMWMutex {
     return !switch_wait_mode_.has_value() &&
            stop_watch_.Duration() > GetTimeQuota(current_mode_);
   }
+  // A holder that ignores the time quota admits every locker of its mode, so
+  // the work it waits on (e.g. tasks on the writer pool) can make progress.
+  inline bool CanJoinActiveMode(Mode target_mode) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    return current_mode_ == target_mode && ignore_time_quota_count_ > 0;
+  }
   void SwitchWithWait(Mode target_mode) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   void WaitSwitch(Mode target_mode) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   static inline Mode GetInverseMode(Mode target_mode) {
@@ -133,6 +140,7 @@ class ABSL_LOCKABLE TimeSlicedMRMWMutex {
   int switches_ ABSL_GUARDED_BY(mutex_){0};
   uint32_t may_prolong_count_ ABSL_GUARDED_BY(mutex_){0};
   uint32_t ignore_time_quota_count_ ABSL_GUARDED_BY(mutex_){0};
+  FRIEND_TEST(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter);
 };
 
 class ABSL_SCOPED_LOCKABLE ReaderMutexLock {

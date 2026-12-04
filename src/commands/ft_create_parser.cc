@@ -82,9 +82,6 @@ constexpr int kMaxPrefixesCount{16};
 constexpr int kMaxTagFieldLen{10000};
 constexpr int kMaxNumericFieldLen{256};
 constexpr int kTimeoutMs{50000};
-constexpr int kMinTimeoutMs{1};
-constexpr int kMaxTimeoutMs{60000};
-constexpr size_t kMaxTextFieldsCount{64};
 
 constexpr absl::string_view kMaxPrefixesConfig{"max-prefixes"};
 constexpr absl::string_view kMaxTagFieldLenConfig{"max-tag-field-length"};
@@ -281,16 +278,8 @@ absl::Status ParsePrefixes(vmsdk::ArgsIterator &itr,
   //
   for (uint32_t i = 0; i < prefixes_cnt; ++i) {
     VMSDK_ASSIGN_OR_RETURN(auto itr_arg, itr.Get());
-    auto this_tag = vmsdk::ParseHashTag(vmsdk::ToStringView(itr_arg));
-    if (index_hash_tag.has_value()) {
-      if (!this_tag.has_value() || this_tag.value() != index_hash_tag.value()) {
-        return absl::InvalidArgumentError(
-            "All PREFIX arguments must contain the same hash tag as the index");
-      }
-    } else if (this_tag.has_value()) {
-      return absl::InvalidArgumentError(
-          "PREFIX argument(s) must not contain a hash tag");
-    }
+    VMSDK_RETURN_IF_ERROR(
+        VerifyPrefixHashTag(vmsdk::ToStringView(itr_arg), index_hash_tag));
     index_schema_proto.add_subscribed_key_prefixes(
         std::string(vmsdk::ToStringView(itr_arg)));
     itr.Next();
@@ -691,15 +680,32 @@ bool HasVectorIndex(const data_model::IndexSchema &index_schema_proto) {
 }
 
 }  // namespace
+
+absl::Status VerifyPrefixHashTag(
+    absl::string_view prefix, std::optional<absl::string_view> index_hash_tag) {
+  auto this_tag = vmsdk::ParseHashTag(prefix);
+  if (index_hash_tag.has_value()) {
+    if (!this_tag.has_value() || this_tag.value() != index_hash_tag.value()) {
+      return absl::InvalidArgumentError(
+          "All PREFIX arguments must contain the same hash tag as the index");
+    }
+  } else if (this_tag.has_value()) {
+    return absl::InvalidArgumentError(
+        "PREFIX argument(s) must not contain a hash tag");
+  }
+  return absl::OkStatus();
+}
+
+absl::Status VerifyPunctuation(absl::string_view punctuation) {
+  if (punctuation.empty()) {
+    return absl::InvalidArgumentError("PUNCTUATION string cannot be empty");
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<data_model::IndexSchema> ParseFTCreateArgs(
     ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
-  // Get configuration values
-  // The incorrectly named max_vector_attributes is kept for backward
-  // compatibility.
-  const auto max_attributes_value =
-      options::GetMaxVectorAttributes().WasSet()
-          ? options::GetMaxVectorAttributes().GetValue()
-          : options::GetMaxAttributes().GetValue();
+  const auto max_attributes_value = options::GetEffectiveMaxAttributes();
 
   data_model::IndexSchema index_schema_proto;
   // Set default language
@@ -798,9 +804,8 @@ absl::StatusOr<data_model::IndexSchema> ParseFTCreateArgs(
   }
 
   // Validate global text parameters
-  if (schema_text_defaults.punctuation.has_value() &&
-      schema_text_defaults.punctuation->empty()) {
-    return absl::InvalidArgumentError("PUNCTUATION string cannot be empty");
+  if (schema_text_defaults.punctuation.has_value()) {
+    VMSDK_RETURN_IF_ERROR(VerifyPunctuation(*schema_text_defaults.punctuation));
   }
 
   // updating the local schema_text_defaults with language for consistency
@@ -981,6 +986,13 @@ vmsdk::config::Number &GetMaxAttributes() {
 
 vmsdk::config::Number &GetMaxVectorAttributes() {
   return dynamic_cast<vmsdk::config::Number &>(*max_vector_attributes);
+}
+
+int64_t GetEffectiveMaxAttributes() {
+  // The incorrectly named max_vector_attributes is kept for backward
+  // compatibility.
+  return GetMaxVectorAttributes().WasSet() ? GetMaxVectorAttributes().GetValue()
+                                           : GetMaxAttributes().GetValue();
 }
 
 vmsdk::config::Number &GetMaxDimensions() {

@@ -25,6 +25,9 @@
 namespace valkey_search {
 
 static constexpr uint32_t kDefaultMinStemSize = 4;
+constexpr int kMinTimeoutMs{1};
+constexpr int kMaxTimeoutMs{60000};
+constexpr size_t kMaxTextFieldsCount{64};
 
 struct FTCreateTagParameters {
   absl::string_view separator{","};
@@ -85,6 +88,9 @@ vmsdk::config::Number& GetMaxNumericFieldLen();
 /// Return the maximum number of attributes allowed per index.
 vmsdk::config::Number& GetMaxAttributes();
 vmsdk::config::Number& GetMaxVectorAttributes();
+/// Return the attribute limit in force: max-vector-attributes if it was set,
+/// else max-attributes.
+int64_t GetEffectiveMaxAttributes();
 
 /// Return the maximum number of dimensions allowed for vector indices.
 vmsdk::config::Number& GetMaxDimensions();
@@ -121,6 +127,15 @@ struct FlatParameters : public FTCreateVectorParameters {
   absl::Status Verify() const;
   std::unique_ptr<data_model::VectorIndex> ToProto() const;
 };
+
+// Checks shared by FT.CREATE and the validation of index schemas received from
+// outside the module. Their messages never include the value checked.
+//
+// A PREFIX carries the hash tag of a hash-tagged index name, and no hash tag
+// otherwise.
+absl::Status VerifyPrefixHashTag(
+    absl::string_view prefix, std::optional<absl::string_view> index_hash_tag);
+absl::Status VerifyPunctuation(absl::string_view punctuation);
 
 absl::StatusOr<data_model::IndexSchema> ParseFTCreateArgs(
     ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);

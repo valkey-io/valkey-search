@@ -8,12 +8,16 @@
 #include "src/schema_manager.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "gmock/gmock.h"
 #include "google/protobuf/text_format.h"
@@ -430,6 +434,30 @@ TEST_F(SchemaManagerTest, TestLoadIndexNoReplication) {
       SchemaManager::Instance().GetIndexSchema(db_num_, index_name_));
 }
 
+TEST_F(SchemaManagerTest, LoadIndexRejectsInvalidSchema) {
+  FakeSafeRDB fake_rdb;
+  auto section = std::make_unique<data_model::RDBSection>();
+  section->set_type(data_model::RDB_SECTION_INDEX_SCHEMA);
+  section->mutable_index_schema_contents()->CopyFrom(test_index_schema_proto_);
+  section->mutable_index_schema_contents()
+      ->mutable_attributes(0)
+      ->mutable_index()
+      ->mutable_vector_index()
+      ->set_dimension_count(0);
+  section->set_supplemental_count(0);
+
+  auto status = SchemaManager::Instance().LoadIndex(
+      &fake_ctx_, std::move(section), SupplementalContentIter(&fake_rdb, 0));
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(),
+              testing::HasSubstr("VectorIndex.dimension_count"));
+  EXPECT_EQ(SchemaManager::Instance()
+                .GetIndexSchema(db_num_, index_name_)
+                .status()
+                .code(),
+            absl::StatusCode::kNotFound);
+}
+
 TEST_F(SchemaManagerTest,
        TestCreateIndexSchemaSetsFingerprintVersionForNonZeroDb) {
   constexpr uint32_t kDbNum = 5;
@@ -700,16 +728,308 @@ TEST_F(SchemaManagerTest, ReplicaRejectsEntryWhoseIdDoesNotMatchItsSchema) {
   EXPECT_FALSE(SchemaManager::Instance().GetIndexSchema(0, "test_key").ok());
 }
 
-TEST(SchemaManagerValidateMetadataTest, ChecksIdAgainstContents) {
+TEST_F(SchemaManagerTest, ReplicaRejectsEntryWhoseFilterDoesNotCompile) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+  ON_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_SLAVE));
+
+  // Filters are not validated with the rest of the schema; compiling one is
+  // part of building the index, and its failure must fail the entry the same
+  // way.
+  test_index_schema_proto_.set_filter("@test_attribute_1 ==");
+  coordinator::GlobalMetadataEntry entry;
+  entry.set_version(1);
+  entry.mutable_content()->PackFrom(test_index_schema_proto_);
+  coordinator::GlobalMetadataVersionHeader header;
+  header.set_top_level_version(1);
+
+  auto status = coordinator::MetadataManager::Instance().CreateEntryOnReplica(
+      &fake_ctx_, kSchemaManagerMetadataTypeName, "test_key", &entry, &header);
+
+  EXPECT_FALSE(status.ok());
+  EXPECT_FALSE(SchemaManager::Instance().GetIndexSchema(0, "test_key").ok());
+}
+
+namespace {
+
+// A schema as FT.CREATE writes it, using every index type. Names hold
+// "secret" so that tests can check no value reaches a failure message.
+data_model::IndexSchema ValidSchema() {
+  data_model::IndexSchema schema;
+  CHECK(google::protobuf::TextFormat::ParseFromString(R"(
+    name: "secret_idx"
+    db_num: 3
+    subscribed_key_prefixes: "secret_a:"
+    subscribed_key_prefixes: "secret_b:"
+    attribute_data_type: ATTRIBUTE_DATA_TYPE_HASH
+    language: LANGUAGE_ENGLISH
+    score: 1.0
+    punctuation: ",."
+    min_stem_size: 4
+    query_timeout_ms: 1000
+    attributes {
+      alias: "secret_hnsw" identifier: "secret_hnsw"
+      index { vector_index {
+        dimension_count: 4 distance_metric: DISTANCE_METRIC_L2
+        vector_data_type: VECTOR_DATA_TYPE_FLOAT32 initial_cap: 10
+        hnsw_algorithm { m: 16 ef_construction: 200 ef_runtime: 10 }
+      } }
+    }
+    attributes {
+      alias: "secret_flat" identifier: "secret_flat"
+      index { vector_index {
+        dimension_count: 4 distance_metric: DISTANCE_METRIC_COSINE
+        vector_data_type: VECTOR_DATA_TYPE_FLOAT16 initial_cap: 10
+        flat_algorithm { block_size: 1024 }
+      } }
+    }
+    attributes {
+      alias: "secret_tag" identifier: "secret_tag"
+      index { tag_index { separator: "," } }
+    }
+    attributes {
+      alias: "secret_num" identifier: "secret_num"
+      index { numeric_index {} }
+    }
+    attributes {
+      alias: "secret_text" identifier: "secret_text"
+      index { text_index { weight: 1.0 } }
+    }
+  )",
+                                                      &schema));
+  return schema;
+}
+
+google::protobuf::Any Pack(const data_model::IndexSchema &schema) {
+  google::protobuf::Any any;
+  any.PackFrom(schema);
+  return any;
+}
+
+absl::Status Validate(const data_model::IndexSchema &schema) {
+  return SchemaManager::ValidateMetadata(
+      coordinator::ObjName(schema.db_num(), schema.name()).Encode(),
+      Pack(schema));
+}
+
+// The attributes of ValidSchema(), by position.
+enum { kHnsw, kFlat, kTag, kNumeric, kText };
+
+data_model::VectorIndex &Hnsw(data_model::IndexSchema &schema) {
+  return *schema.mutable_attributes(kHnsw)
+              ->mutable_index()
+              ->mutable_vector_index();
+}
+
+data_model::VectorIndex &Flat(data_model::IndexSchema &schema) {
+  return *schema.mutable_attributes(kFlat)
+              ->mutable_index()
+              ->mutable_vector_index();
+}
+
+void RemoveTextAttribute(data_model::IndexSchema &schema) {
+  schema.mutable_attributes()->RemoveLast();
+}
+
+}  // namespace
+
+TEST_F(SchemaManagerTest, ValidateMetadataAcceptsValidSchemas) {
+  VMSDK_EXPECT_OK(Validate(ValidSchema()));
+
+  // Indexes without TEXT from before 1.2 leave the text settings unset.
+  auto legacy = ValidSchema();
+  RemoveTextAttribute(legacy);
+  legacy.clear_language();
+  legacy.clear_punctuation();
+  legacy.clear_min_stem_size();
+  VMSDK_EXPECT_OK(Validate(legacy));
+
+  auto hash_tagged = ValidSchema();
+  hash_tagged.set_name("{tag}idx");
+  hash_tagged.set_subscribed_key_prefixes(0, "{tag}a:");
+  hash_tagged.set_subscribed_key_prefixes(1, "b:{tag}");
+  VMSDK_EXPECT_OK(Validate(hash_tagged));
+
+  // Empty means every key.
+  auto no_prefixes = ValidSchema();
+  no_prefixes.clear_subscribed_key_prefixes();
+  VMSDK_EXPECT_OK(Validate(no_prefixes));
+
+  // initial_cap is saved as the capacity the index has grown to.
+  auto grown = ValidSchema();
+  Hnsw(grown).set_initial_cap(20000000);
+  VMSDK_EXPECT_OK(Validate(grown));
+
+  // Indexes from before 1.3 may have any BLOCK_SIZE.
+  for (uint32_t block_size : {0u, 20000000u}) {
+    auto old_flat = ValidSchema();
+    Flat(old_flat).mutable_flat_algorithm()->set_block_size(block_size);
+    VMSDK_EXPECT_OK(Validate(old_flat));
+  }
+}
+
+struct InvalidSchemaCase {
+  std::string test_name;
+  std::string expected_field;
+  std::function<void(data_model::IndexSchema &)> mutate;
+};
+
+class SchemaManagerValidateInvalidTest
+    : public ValkeySearchTestWithParam<InvalidSchemaCase> {};
+
+TEST_P(SchemaManagerValidateInvalidTest, Rejects) {
+  auto schema = ValidSchema();
+  GetParam().mutate(schema);
+  auto status = Validate(schema);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), testing::HasSubstr(GetParam().expected_field));
+  EXPECT_THAT(status.message(), testing::Not(testing::HasSubstr("secret")));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SchemaManagerValidateInvalidTests, SchemaManagerValidateInvalidTest,
+    testing::ValuesIn(std::vector<InvalidSchemaCase>{
+        {"too_many_prefixes", "IndexSchema.subscribed_key_prefixes",
+         [](auto &s) {
+           for (int i = 0; i < 20; ++i) {
+             s.add_subscribed_key_prefixes("secret");
+           }
+         }},
+        {"prefix_with_hash_tag", "IndexSchema.subscribed_key_prefixes",
+         [](auto &s) { s.set_subscribed_key_prefixes(1, "{secret}b:"); }},
+        {"prefix_without_index_hash_tag", "IndexSchema.subscribed_key_prefixes",
+         [](auto &s) {
+           s.set_name("{tag}secret");
+           s.set_subscribed_key_prefixes(0, "{tag}a:");
+         }},
+        {"prefix_with_other_hash_tag", "IndexSchema.subscribed_key_prefixes",
+         [](auto &s) {
+           s.set_name("{tag}secret");
+           s.set_subscribed_key_prefixes(0, "{tag}a:");
+           s.set_subscribed_key_prefixes(1, "{other}a:");
+         }},
+        {"attribute_data_type_unspecified", "IndexSchema.attribute_data_type",
+         [](auto &s) { s.clear_attribute_data_type(); }},
+        {"attribute_data_type_unknown", "IndexSchema.attribute_data_type",
+         [](auto &s) {
+           s.set_attribute_data_type(
+               static_cast<data_model::AttributeDataType>(99));
+         }},
+        {"language_unspecified_with_text", "IndexSchema.language",
+         [](auto &s) { s.clear_language(); }},
+        {"language_unknown_without_text", "IndexSchema.language",
+         [](auto &s) {
+           RemoveTextAttribute(s);
+           s.set_language(static_cast<data_model::Language>(99));
+         }},
+        {"score_out_of_range", "IndexSchema.score",
+         [](auto &s) { s.set_score(1.5); }},
+        {"no_attributes", "IndexSchema.attributes",
+         [](auto &s) { s.clear_attributes(); }},
+        {"too_many_attributes", "IndexSchema.attributes",
+         [](auto &s) {
+           for (int i = 0; i < 1000; ++i) {
+             auto *a = s.add_attributes();
+             a->set_alias(absl::StrCat("secret", i));
+             a->mutable_index()->mutable_numeric_index();
+           }
+         }},
+        {"duplicate_alias", "IndexSchema.attributes",
+         [](auto &s) {
+           s.mutable_attributes(1)->set_alias(s.attributes(0).alias());
+         }},
+        {"too_many_text_attributes", "IndexSchema.attributes",
+         [](auto &s) {
+           for (int i = 0; i < 64; ++i) {
+             auto *a = s.add_attributes();
+             a->set_alias(absl::StrCat("secret", i));
+             a->mutable_index()->mutable_text_index()->set_weight(1.0);
+           }
+         }},
+        {"empty_punctuation_with_text", "IndexSchema.punctuation",
+         [](auto &s) { s.clear_punctuation(); }},
+        {"min_stem_size_zero_with_text", "IndexSchema.min_stem_size",
+         [](auto &s) { s.clear_min_stem_size(); }},
+        {"query_timeout_out_of_range", "IndexSchema.query_timeout_ms",
+         [](auto &s) { s.set_query_timeout_ms(0); }},
+        {"index_type_not_set", "Index.index_type",
+         [](auto &s) { s.mutable_attributes(0)->clear_index(); }},
+        {"tag_identifier_too_long", "Attribute.identifier",
+         [](auto &s) {
+           s.mutable_attributes(kTag)->set_identifier(std::string(1000, 's'));
+         }},
+        {"numeric_identifier_too_long", "Attribute.identifier",
+         [](auto &s) {
+           s.mutable_attributes(kNumeric)->set_identifier(
+               std::string(1000, 's'));
+         }},
+        {"tag_separator_empty", "TagIndex.separator",
+         [](auto &s) {
+           s.mutable_attributes(kTag)
+               ->mutable_index()
+               ->mutable_tag_index()
+               ->clear_separator();
+         }},
+        {"tag_separator_too_long", "TagIndex.separator",
+         [](auto &s) {
+           s.mutable_attributes(kTag)
+               ->mutable_index()
+               ->mutable_tag_index()
+               ->set_separator(",;");
+         }},
+        {"text_weight", "TextIndex.weight",
+         [](auto &s) {
+           s.mutable_attributes(kText)
+               ->mutable_index()
+               ->mutable_text_index()
+               ->set_weight(2.0);
+         }},
+        {"dimension_count_zero", "VectorIndex.dimension_count",
+         [](auto &s) { Hnsw(s).set_dimension_count(0); }},
+        {"dimension_count_too_big", "VectorIndex.dimension_count",
+         [](auto &s) { Flat(s).set_dimension_count(1000000); }},
+        {"distance_metric_unspecified", "VectorIndex.distance_metric",
+         [](auto &s) { Hnsw(s).clear_distance_metric(); }},
+        {"distance_metric_unknown", "VectorIndex.distance_metric",
+         [](auto &s) {
+           Hnsw(s).set_distance_metric(
+               static_cast<data_model::DistanceMetric>(99));
+         }},
+        {"vector_data_type_unspecified", "VectorIndex.vector_data_type",
+         [](auto &s) { Flat(s).clear_vector_data_type(); }},
+        {"initial_cap_zero", "VectorIndex.initial_cap",
+         [](auto &s) { Hnsw(s).set_initial_cap(0); }},
+        {"algorithm_not_set", "VectorIndex.algorithm",
+         [](auto &s) { Hnsw(s).clear_algorithm(); }},
+        {"hnsw_m_too_small", "HNSWAlgorithm.m",
+         [](auto &s) { Hnsw(s).mutable_hnsw_algorithm()->set_m(1); }},
+        {"hnsw_ef_construction_zero", "HNSWAlgorithm.ef_construction",
+         [](auto &s) {
+           Hnsw(s).mutable_hnsw_algorithm()->set_ef_construction(0);
+         }},
+        {"hnsw_ef_runtime_too_big", "HNSWAlgorithm.ef_runtime",
+         [](auto &s) {
+           Hnsw(s).mutable_hnsw_algorithm()->set_ef_runtime(100000000);
+         }},
+    }),
+    [](const testing::TestParamInfo<InvalidSchemaCase> &info) {
+      return info.param.test_name;
+    });
+
+TEST_F(SchemaManagerTest, ValidateMetadataChecksIdAgainstContents) {
   auto pack = [](absl::string_view name, std::optional<uint32_t> db_num) {
-    data_model::IndexSchema schema;
+    auto schema = ValidSchema();
     schema.set_name(std::string(name));
+    // So that hash-tagged names pass the prefix check.
+    schema.clear_subscribed_key_prefixes();
     if (db_num) {
       schema.set_db_num(*db_num);
+    } else {
+      schema.clear_db_num();
     }
-    google::protobuf::Any any;
-    any.PackFrom(schema);
-    return any;
+    return Pack(schema);
   };
   auto code = [](absl::string_view id, const google::protobuf::Any &any) {
     return SchemaManager::ValidateMetadata(id, any).code();
@@ -730,6 +1050,28 @@ TEST(SchemaManagerValidateMetadataTest, ChecksIdAgainstContents) {
   google::protobuf::Any not_a_schema;
   not_a_schema.PackFrom(coordinator::GlobalMetadataVersionHeader());
   EXPECT_EQ(code("{3}idx", not_a_schema), absl::StatusCode::kInvalidArgument);
+}
+
+// A fixture, so that setting the config has a module to talk to.
+TEST_F(SchemaManagerTest, SkipConfigBypassesValidation) {
+  SetDebugMode(true);  // To set a dev config.
+  auto &skip = options::GetSkipIndexSchemaValidation();
+  auto invalid = ValidSchema();
+  invalid.clear_attributes();
+  google::protobuf::Any not_a_schema;
+  not_a_schema.PackFrom(coordinator::GlobalMetadataVersionHeader());
+
+  VMSDK_EXPECT_OK(skip.SetValue(true));
+  VMSDK_EXPECT_OK(Validate(invalid));
+  VMSDK_EXPECT_OK(SchemaManager::ValidateIndexSchema(invalid));
+  // The bypass covers the contents, not the unpacking or the entry id.
+  EXPECT_EQ(SchemaManager::ValidateMetadata("other", not_a_schema).code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(SchemaManager::ValidateMetadata("other", Pack(invalid)).code(),
+            absl::StatusCode::kInvalidArgument);
+  VMSDK_EXPECT_OK(skip.SetValue(false));
+  SetDebugMode(false);
+  EXPECT_EQ(Validate(invalid).code(), absl::StatusCode::kInvalidArgument);
 }
 
 }  // namespace valkey_search

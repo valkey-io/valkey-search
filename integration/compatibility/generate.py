@@ -125,7 +125,10 @@ class BaseCompatibilityTest:
         cls.containers = [cls.container_name]
         if cls.CLUSTER:
             try:
-                cls._create_cluster(server_args + " --cluster-enabled yes")
+                # The bus port is not published, so only the docker bridge
+                # reaches it; Redis 8.12+ refuses to start without this.
+                cls._create_cluster(server_args + " --cluster-enabled yes"
+                                    " --cluster-bus-port-protected-mode no")
             except Exception as e:
                 os.system(f"docker stop {' '.join(cls.containers)}")
                 print(f"Failed to create the Redis cluster: {e}")

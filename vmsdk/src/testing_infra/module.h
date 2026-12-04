@@ -884,6 +884,12 @@ inline int TestValkeyModule_ReplyWithArray(ValkeyModuleCtx *ctx,
   return kMockValkeyModule->ReplyWithArray(ctx, len);
 }
 
+// The captured reply models RESP2, where a set is an array.
+inline int TestValkeyModule_ReplyWithSet(ValkeyModuleCtx *ctx,
+                                         long len) {  // NOLINT
+  return TestValkeyModule_ReplyWithArray(ctx, len);
+}
+
 inline void TestValkeyModule_ReplySetArrayLength(ValkeyModuleCtx *ctx,
                                                  long len) {  // NOLINT
   if (ctx) {
@@ -1457,6 +1463,19 @@ inline ValkeyModuleCallReply *TestValkeyModule_Call(ValkeyModuleCtx *ctx,
                                        arg3, arg3_len);
     return ret;
   }
+  if (format == "!Kcbbccc") {
+    const char *arg1 = va_arg(args, const char *);
+    const char *arg2 = va_arg(args, const char *);
+    size_t arg2_len = va_arg(args, size_t);
+    const char *arg3 = va_arg(args, const char *);
+    size_t arg3_len = va_arg(args, size_t);
+    [[maybe_unused]] const char *arg4 = va_arg(args, const char *);
+    [[maybe_unused]] const char *arg5 = va_arg(args, const char *);
+    [[maybe_unused]] const char *arg6 = va_arg(args, const char *);
+    auto ret = kMockValkeyModule->Call(ctx, cmdname, fmt, arg1, arg2, arg2_len,
+                                       arg3, arg3_len);
+    return ret;
+  }
   CHECK(false && "Unsupported format specifier");
   return nullptr;
 }
@@ -1670,6 +1689,7 @@ inline void TestValkeyModule_Init() {
   ValkeyModule_DeleteKey = &TestValkeyModule_DeleteKey;
   ValkeyModule_RegisterInfoFunc = &TestValkeyModule_RegisterInfoFunc;
   ValkeyModule_ReplyWithArray = &TestValkeyModule_ReplyWithArray;
+  ValkeyModule_ReplyWithSet = &TestValkeyModule_ReplyWithSet;
   ValkeyModule_ReplySetArrayLength = &TestValkeyModule_ReplySetArrayLength;
   ValkeyModule_ReplyWithLongLong = &TestValkeyModule_ReplyWithLongLong;
   ValkeyModule_ReplyWithSimpleString = &TestValkeyModule_ReplyWithSimpleString;

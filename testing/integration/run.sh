@@ -154,7 +154,8 @@ function configure() {
         git clone --branch ${VALKEY_JSON_VERSION} --single-branch https://github.com/valkey-io/valkey-json.git ${VALKEY_JSON_DIR}
         cd ${VALKEY_JSON_DIR}
         set +e
-        SERVER_VERSION=$VALKEY_VERSION ./build.sh
+        # valkey-json accepts only a valkey branch name (major.minor) here.
+        SERVER_VERSION=${VALKEY_VERSION%.*} ./build.sh
         set -e
         cd ${ROOT_DIR}
     fi

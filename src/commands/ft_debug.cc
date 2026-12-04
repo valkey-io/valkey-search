@@ -396,6 +396,9 @@ absl::Status FTDebugCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   } else if (keyword == "TEXTINFO") {
     return IndexSchema::TextInfoCmd(ctx, itr);
   } else if (keyword == "SHOW_METADATA") {
+    if (!valkey_search::coordinator::MetadataManager::IsInitialized()) {
+      return absl::FailedPreconditionError("Coordinator is not enabled");
+    }
     return valkey_search::coordinator::MetadataManager::Instance().ShowMetadata(
         ctx, itr);
   } else if (keyword == "BROADCAST_METADATA") {
@@ -419,8 +422,8 @@ absl::Status FTDebugCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   } else if (keyword == "LIST_CONFIGS") {
     return ListConfigsCmd(ctx, itr);
   } else {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Unknown subcommand: ", *itr.GetStringView(), " try HELP subcommand"));
+    return absl::InvalidArgumentError(
+        absl::StrCat("Unknown subcommand: ", keyword, " try HELP subcommand"));
   }
 }
 

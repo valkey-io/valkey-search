@@ -559,15 +559,6 @@ class VectorBase : public IndexBase {
     }
     return distance;
   }
-  // Range test for `record`, the raw vector bytes just read back from the
-  // database. Like RecomputeDistance it touches no index structure, so it is
-  // safe on the main thread outside the search phase, where
-  // IsWithinVectorRange is not.
-  bool IsRecordWithinVectorRange(absl::string_view record,
-                                 absl::string_view query, float radius) const {
-    auto distance = RecomputeRangeDistance(record, query);
-    return distance.ok() && *distance <= radius;
-  }
   bool IsVectorIndex() const override { return true; }
   virtual uint64_t GetMaxLoadedLabel() const { return 0; }
   virtual size_t GetLabelCount() const { return 0; }
@@ -621,9 +612,15 @@ class VectorBase : public IndexBase {
   // under a reader lock.
   absl::StatusOr<float> RecomputeDistance(absl::string_view record,
                                           absl::string_view query) const;
-  // Recomputes and clamps a VECTOR_RANGE distance using current record bytes.
-  absl::StatusOr<float> RecomputeRangeDistance(absl::string_view record,
-                                               absl::string_view query) const;
+  // The same for this index's attribute in `records`, parsing JSON text the
+  // way ingestion does. Fails if the vector is missing or unusable.
+  absl::StatusOr<float> RecomputeDistance(const AttributeDataType &data_type,
+                                          const RecordsMap &records,
+                                          absl::string_view query) const;
+  // Recomputes and clamps a VECTOR_RANGE distance using the current record.
+  absl::StatusOr<float> RecomputeRangeDistance(
+      const AttributeDataType &data_type, const RecordsMap &records,
+      absl::string_view query) const;
   const InternedStringPtr &GetInternedAttributeIdentifier() const {
     return interned_attribute_identifier_;
   }

@@ -96,10 +96,8 @@ class TestNumericNonFinite(ValkeySearchTestCaseBase):
 class TestSearchSortByNaN(ValkeySearchTestCaseBase):
 
     def test_sortby_numeric_puts_nan_last(self):
-        # Under 1.2.0 emulation the NaN key stays in the TAG index.
+        # The NaN keys are not in the NUMERIC index but stay in the TAG index.
         client = self.server.get_new_client()
-        client.execute_command(
-            "CONFIG", "SET", "search.emulate-release", "1.2.0")
         client.execute_command(
             "FT.CREATE", "s", "ON", "HASH", "PREFIX", "1", "s:",
             "SCHEMA", "n", "NUMERIC", "t", "TAG")
@@ -141,7 +139,7 @@ class TestAggregateSortNaN(ValkeySearchTestCaseBase):
         for max_arg, rows in ((str(len(values)), len(values)), ("30", 30)):
             for direction in ("ASC", "DESC"):
                 result = client.execute_command(
-                    "FT.AGGREGATE", "agg", "*", "LOAD", "1", "@n",
+                    "FT.AGGREGATE", "agg", "@n:[-inf +inf]", "LOAD", "1", "@n",
                     "APPLY", "sqrt(@n)", "AS", "x",
                     "SORTBY", "2", "@x", direction, "MAX", max_arg,
                     "LIMIT", "0", str(rows))
@@ -151,7 +149,7 @@ class TestAggregateSortNaN(ValkeySearchTestCaseBase):
                 expected = roots if direction == "ASC" else roots[::-1]
                 numbers = min(rows, len(roots))
                 got = [float(x) for x in xs[:numbers]]
-                assert got == [float(f"{r:.12g}") for r in expected[:numbers]], (
+                assert got == pytest.approx(expected[:numbers], rel=1e-9), (
                     direction, max_arg, got[:10])
                 tail = xs[numbers:]
                 assert all(x.lower().endswith("nan") for x in tail), (

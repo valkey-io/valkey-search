@@ -498,7 +498,7 @@ class MetadataManagerReconciliationTest
   // before_apply just before the queued main-thread callback, and expects
   // the callback to apply nothing.
   void ExpectQueuedReconciliationSkipped(
-      absl::FunctionRef<void(int &context_flags)> before_apply);
+      absl::FunctionRef<void(int& context_flags)> before_apply);
 
  protected:
   void SetUp() override {
@@ -1646,7 +1646,7 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 void MetadataManagerReconciliationTest::ExpectQueuedReconciliationSkipped(
-    absl::FunctionRef<void(int &context_flags)> before_apply) {
+    absl::FunctionRef<void(int& context_flags)> before_apply) {
   GlobalMetadata existing_metadata;
   GlobalMetadata proposed_metadata;
   ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
@@ -1751,12 +1751,12 @@ void MetadataManagerReconciliationTest::ExpectQueuedReconciliationSkipped(
 TEST_F(MetadataManagerReconciliationTest,
        SkipsQueuedReconciliationAfterDemotion) {
   ExpectQueuedReconciliationSkipped(
-      [](int &context_flags) { context_flags = VALKEYMODULE_CTX_FLAGS_SLAVE; });
+      [](int& context_flags) { context_flags = VALKEYMODULE_CTX_FLAGS_SLAVE; });
 }
 
 TEST_F(MetadataManagerReconciliationTest,
        SkipsQueuedReconciliationWhileWritesPaused) {
-  ExpectQueuedReconciliationSkipped([](int &) {
+  ExpectQueuedReconciliationSkipped([](int&) {
     EXPECT_CALL(*kMockValkeyModule, AvoidReplicaTraffic())
         .WillOnce(testing::Return(1));
   });

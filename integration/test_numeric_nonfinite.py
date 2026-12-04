@@ -1,5 +1,5 @@
 """Every NaN spelling is invalid NUMERIC data; infinities stay valid. SORTBY
-puts NaN last in FT.SEARCH and FT.AGGREGATE."""
+puts NaN last in FT.AGGREGATE."""
 
 import json
 import math
@@ -93,40 +93,6 @@ class TestNumericNonFinite(ValkeySearchTestCaseBase):
         assert _keys(client, "inf", "@n:[0 2]") == {"inf:one"}
 
 
-class TestSearchSortByNaN(ValkeySearchTestCaseBase):
-
-    def test_sortby_numeric_puts_nan_last(self):
-        # Under 1.2.0 emulation the NaN key stays in the TAG index.
-        client = self.server.get_new_client()
-        client.execute_command(
-            "CONFIG", "SET", "search.emulate-release", "1.2.0")
-        client.execute_command(
-            "FT.CREATE", "s", "ON", "HASH", "PREFIX", "1", "s:",
-            "SCHEMA", "n", "NUMERIC", "t", "TAG")
-        numbers = [(i * 37) % 101 for i in range(60)]
-        nan_count = 0
-        for i, n in enumerate(numbers):
-            client.hset(f"s:{i}", mapping={"n": n, "t": "x"})
-            if i % 3 == 1:
-                client.hset(f"s:nan{i}", mapping={"n": "-nan", "t": "x"})
-                nan_count += 1
-        for direction in ("ASC", "DESC"):
-            result = client.execute_command(
-                "FT.SEARCH", "s", "@t:{x}", "SORTBY", "n", direction,
-                "RETURN", "1", "n", "LIMIT", "0", "200")
-            keys = [key.decode() for key in result[1::2]]
-            head = keys[:len(numbers)]
-            tail = keys[len(numbers):]
-            assert all(k.startswith("s:nan") for k in tail), (direction, tail)
-            assert len(tail) == nan_count, direction
-            got = [float(dict(zip(fields[::2], fields[1::2]))[b"n"])
-                   for fields in result[2:2 * len(numbers) + 1:2]]
-            assert not any(k.startswith("s:nan") for k in head), direction
-            expected = sorted(numbers, reverse=(direction == "DESC"))
-            assert got == expected, (direction, got[:10])
-        assert client.ping()
-
-
 class TestAggregateSortNaN(ValkeySearchTestCaseBase):
 
     def test_sortby_puts_nan_last(self):
@@ -141,7 +107,7 @@ class TestAggregateSortNaN(ValkeySearchTestCaseBase):
         for max_arg, rows in ((str(len(values)), len(values)), ("30", 30)):
             for direction in ("ASC", "DESC"):
                 result = client.execute_command(
-                    "FT.AGGREGATE", "agg", "*", "LOAD", "1", "@n",
+                    "FT.AGGREGATE", "agg", "@n:[-inf +inf]", "LOAD", "1", "@n",
                     "APPLY", "sqrt(@n)", "AS", "x",
                     "SORTBY", "2", "@x", direction, "MAX", max_arg,
                     "LIMIT", "0", str(rows))

@@ -90,7 +90,7 @@ struct SearchParameters {
   FilterParseResults filter_parse_results;
   std::vector<ReturnAttribute> return_attributes;
   coordinator::IndexFingerprintVersion index_fingerprint_version;
-  uint64_t slot_fingerprint;
+  uint64_t slot_fingerprint{0};
   struct ParseTimeVariables {
     // Members of this struct are only valid during the parsing of
     // VectorSearchParameters on the mainthread. They get cleared

@@ -1326,6 +1326,40 @@ TEST_F(IndexSchemaRDBTest, SingleSlotNumberComputedOnCreate) {
   EXPECT_FALSE(multi_slot_schema->GetSingleSlotNumber().has_value());
 }
 
+// Filters are not validated with the rest of the schema; compiling one is part
+// of loading the index, and its failure must fail the load.
+TEST_F(IndexSchemaRDBTest, LoadFailsWhenFilterDoesNotCompile) {
+  std::vector<absl::string_view> key_prefixes = {"doc:"};
+  FakeSafeRDB with_good_filter, with_bad_filter;
+  for (auto *rdb : {&with_good_filter, &with_bad_filter}) {
+    auto index_schema = MockIndexSchema::Create(
+                            &fake_ctx_, "filter_idx", key_prefixes,
+                            std::make_unique<HashAttributeDataType>(), nullptr)
+                            .value();
+    VMSDK_EXPECT_OK(index_schema->RDBSave(rdb));
+  }
+
+  ValkeyModuleCtx parent_ctx;
+  ValkeyModuleCtx scan_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(&parent_ctx))
+      .WillRepeatedly(Return(&scan_ctx));
+  auto load = [&](FakeSafeRDB &rdb, absl::string_view filter) {
+    RDBSectionIter iter(&rdb, 1);
+    auto section = iter.Next();
+    VMSDK_EXPECT_OK_STATUSOR(section);
+    auto proto = std::make_unique<data_model::IndexSchema>(
+        (*section)->index_schema_contents());
+    proto->set_filter(std::string(filter));
+    return IndexSchema::LoadFromRDB(&parent_ctx, nullptr, std::move(proto),
+                                    iter.IterateSupplementalContent())
+        .status();
+  };
+
+  VMSDK_EXPECT_OK(load(with_good_filter, "@a == 1"));
+  EXPECT_EQ(load(with_bad_filter, "@a ==").code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
 TEST_F(IndexSchemaRDBTest, SaveAndLoadSingleSlotNumber) {
   std::vector<absl::string_view> key_prefixes = {"doc:{slot2}:"};
   std::string index_schema_name_str("index_schema_name{slot2}");

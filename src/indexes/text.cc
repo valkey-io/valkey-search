@@ -13,10 +13,18 @@
 #include "absl/synchronization/mutex.h"
 #include "src/index_schema.pb.h"
 #include "src/indexes/text/term.h"
+#include "src/utils/proto_validation.h"
 #include "src/valkey_search_options.h"
 #include "vmsdk/src/type_conversions.h"
 
 namespace valkey_search::indexes {
+
+absl::Status Text::ValidateProto(const data_model::Attribute &attribute) {
+  const auto &text = attribute.index().text_index();
+  // FT.CREATE accepts only the default WEIGHT.
+  PROTOBUF_VALIDATE_FIELD(ValidateRange, text, weight, 1.0, 1.0);
+  return absl::OkStatus();
+}
 
 Text::Text(const data_model::TextIndex &text_index_proto,
            std::shared_ptr<text::TextIndexSchema> text_index_schema)

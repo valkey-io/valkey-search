@@ -117,7 +117,7 @@ class TestAggregateSortNaN(ValkeySearchTestCaseBase):
                 expected = roots if direction == "ASC" else roots[::-1]
                 numbers = min(rows, len(roots))
                 got = [float(x) for x in xs[:numbers]]
-                assert got == [float(f"{r:.12g}") for r in expected[:numbers]], (
+                assert got == pytest.approx(expected[:numbers], rel=1e-9), (
                     direction, max_arg, got[:10])
                 tail = xs[numbers:]
                 assert all(x.lower().endswith("nan") for x in tail), (

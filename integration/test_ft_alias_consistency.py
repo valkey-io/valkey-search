@@ -17,7 +17,7 @@ from test_ft_alias_cluster import (
     INDEX_NAME,
     INDEX_NAME_2,
     _wait_for_alias_on_all_nodes,
-    _wait_for_aliaslist_on_all_nodes,
+    _wait_for_all_aliases_on_all_nodes,
 )
 from test_ft_dropindex_consistency import RETRY_MIN_THRESHOLD, run_pausepoint_reset
 from utils import IndexingTestHelper
@@ -135,7 +135,7 @@ class TestFTAliasCollision(AliasClusterTestCase):
         ) == b"OK"
 
     def _resolves_on_all_nodes(self, alias, index_name):
-        _wait_for_aliaslist_on_all_nodes(
+        _wait_for_all_aliases_on_all_nodes(
             self._all_primaries(), [alias.encode(), index_name.encode()])
         for node in self._all_primaries():
             info = list(node.execute_command("FT.INFO", alias))
@@ -188,7 +188,7 @@ class TestFTAliasCollision(AliasClusterTestCase):
 
         _assert_timed_out(reply0)
         _assert_timed_out(reply1)
-        _wait_for_aliaslist_on_all_nodes(self._all_primaries(), [])
+        _wait_for_all_aliases_on_all_nodes(self._all_primaries(), [])
 
     def test_aliasupdate_vs_dropindex_collision(self):
         self._create_indexes(CREATE_TAG_INDEX, CREATE_TAG_INDEX_2)
@@ -232,9 +232,9 @@ class TestFTAliasCollision(AliasClusterTestCase):
         node0, node1 = self._concurrent_updates()
 
         assert node0.execute_command("FT.ALIASDEL", "p1") == b"OK"
-        _wait_for_aliaslist_on_all_nodes(self._all_primaries(), [])
+        _wait_for_all_aliases_on_all_nodes(self._all_primaries(), [])
         assert node1.execute_command("FT.DROPINDEX", INDEX_NAME_3) == b"OK"
-        _wait_for_aliaslist_on_all_nodes(self._all_primaries(), [])
+        _wait_for_all_aliases_on_all_nodes(self._all_primaries(), [])
         _wait_for_alias_on_all_nodes(
             self._all_primaries(), "p1", expect_present=False)
 
@@ -244,7 +244,7 @@ class TestFTAliasCollision(AliasClusterTestCase):
         _, node1 = self._concurrent_updates()
 
         assert node1.execute_command("FT.DROPINDEX", INDEX_NAME_3) == b"OK"
-        _wait_for_aliaslist_on_all_nodes(self._all_primaries(), [])
+        _wait_for_all_aliases_on_all_nodes(self._all_primaries(), [])
         _wait_for_alias_on_all_nodes(
             self._all_primaries(), "p1", expect_present=False)
 
@@ -290,6 +290,6 @@ class TestFTAliasNameCollisionConsistency(AliasClusterTestCase):
             _assert_timed_out(cmd_result)
         else:
             assert cmd_result == b"OK", cmd_result
-        _wait_for_aliaslist_on_all_nodes(
+        _wait_for_all_aliases_on_all_nodes(
             self._all_primaries(),
             [INDEX_NAME.encode(), INDEX_NAME_2.encode()])

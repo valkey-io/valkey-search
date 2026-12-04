@@ -18,6 +18,7 @@
 #include "src/acl.h"
 #include "src/commands/commands.h"
 #include "src/coordinator/coordinator.pb.h"
+#include "src/index_schema.h"
 #include "src/query/cluster_info_fanout_operation.h"
 #include "src/query/fanout_operation_base.h"
 #include "src/schema_manager.h"
@@ -322,13 +323,23 @@ absl::Status FTAliasUpdateCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
 
 absl::Status FTAliasListCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
                             int argc) {
+  const int db_num = ValkeyModule_GetSelectedDb(ctx);
+  auto index_name = vmsdk::ToStringView(argv[1]);
+  VMSDK_ASSIGN_OR_RETURN(
+      auto index_schema,
+      SchemaManager::Instance().GetIndexSchema(db_num, index_name));
+  // GetIndexSchema also resolves aliases; require the real index.
+  if (index_schema->GetName() != index_name) {
+    return GenerateIndexNotFoundError(db_num, index_name);
+  }
+  VMSDK_RETURN_IF_ERROR(AclPrefixCheck(ctx, acl::KeyAccess::kRead,
+                                       index_schema->GetKeyPrefixes()));
+
   auto aliases =
-      SchemaManager::Instance().GetAllAliases(ValkeyModule_GetSelectedDb(ctx));
-  ValkeyModule_ReplyWithArray(ctx, aliases.size() * 2);
-  for (const auto &[alias, index_name] : aliases) {
+      SchemaManager::Instance().GetAliasesForIndex(db_num, index_name);
+  ValkeyModule_ReplyWithSet(ctx, aliases.size());
+  for (const auto &alias : aliases) {
     ValkeyModule_ReplyWithStringBuffer(ctx, alias.data(), alias.size());
-    ValkeyModule_ReplyWithStringBuffer(ctx, index_name.data(),
-                                       index_name.size());
   }
   return absl::OkStatus();
 }

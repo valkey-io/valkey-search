@@ -884,6 +884,12 @@ inline int TestValkeyModule_ReplyWithArray(ValkeyModuleCtx *ctx,
   return kMockValkeyModule->ReplyWithArray(ctx, len);
 }
 
+// The captured reply models RESP2, where a set is an array.
+inline int TestValkeyModule_ReplyWithSet(ValkeyModuleCtx *ctx,
+                                         long len) {  // NOLINT
+  return TestValkeyModule_ReplyWithArray(ctx, len);
+}
+
 inline void TestValkeyModule_ReplySetArrayLength(ValkeyModuleCtx *ctx,
                                                  long len) {  // NOLINT
   if (ctx) {
@@ -1683,6 +1689,7 @@ inline void TestValkeyModule_Init() {
   ValkeyModule_DeleteKey = &TestValkeyModule_DeleteKey;
   ValkeyModule_RegisterInfoFunc = &TestValkeyModule_RegisterInfoFunc;
   ValkeyModule_ReplyWithArray = &TestValkeyModule_ReplyWithArray;
+  ValkeyModule_ReplyWithSet = &TestValkeyModule_ReplyWithSet;
   ValkeyModule_ReplySetArrayLength = &TestValkeyModule_ReplySetArrayLength;
   ValkeyModule_ReplyWithLongLong = &TestValkeyModule_ReplyWithLongLong;
   ValkeyModule_ReplyWithSimpleString = &TestValkeyModule_ReplyWithSimpleString;

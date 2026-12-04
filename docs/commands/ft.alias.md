@@ -97,24 +97,28 @@ OK
 
 # FT.ALIASLIST
 
-Lists all aliases and their target indexes in the current database. Returns an empty array if no aliases exist.
+Lists the aliases that resolve to the specified index. Returns an empty set if the index has no aliases.
 
 ```
-FT.ALIASLIST
+FT.ALIASLIST <index-name>
 ```
+
+- `<index-name>` (required): The name of an existing index. An alias name is not resolved and is reported as a missing index.
 
 ## Result
 
-An array of alternating alias name and index name pairs, sorted lexicographically by alias name.
+A set of alias names (an array under RESP2), sorted lexicographically.
+
+## Errors
+
+- `Index with name '<name>' not found in database <N>` — the index does not exist, or the argument is an alias.
 
 ## Example
 
 ```
-FT.ALIASLIST
+FT.ALIASLIST my_product_index
 1) "product_search"
-2) "my_product_index"
-3) "user_search"
-4) "my_user_index"
+2) "products"
 ```
 
 # Behaviour Notes

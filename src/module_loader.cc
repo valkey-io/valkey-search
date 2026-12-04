@@ -90,7 +90,7 @@ vmsdk::module::Options options = {
                           vmsdk::module::kFastFlag},
                 .cmd_func =
                     &vmsdk::CreateCommand<valkey_search::FTAliasListCmd>,
-                .arity = 1,
+                .arity = 2,
             },
             {
                 .cmd_name = valkey_search::kInfoCommand,

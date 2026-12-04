@@ -204,7 +204,7 @@ class TestMultiLuaCME(ValkeySearchClusterTestCase):
             assert client.execute_command(*args) == QUEUED
             results = client.execute_command("EXEC")
             assert isinstance(results[0], ResponseError) and ALIAS_WRITE_NOT_SUPPORTED_ERR in str(results[0])
-        assert client.execute_command("FT.ALIASLIST") == []
+        assert client.execute_command("FT.ALIASLIST", INDEX) == []
 
         # FT.DROPINDEX in MULTI/EXEC
         assert client.execute_command("MULTI") == OK
@@ -295,7 +295,7 @@ class TestMultiLuaCME(ValkeySearchClusterTestCase):
             with pytest.raises(ResponseError) as exc_info:
                 client.execute_command("EVAL", _lua_call(*args), "0")
             assert ALIAS_WRITE_NOT_SUPPORTED_ERR in str(exc_info.value)
-        assert client.execute_command("FT.ALIASLIST") == []
+        assert client.execute_command("FT.ALIASLIST", INDEX) == []
 
         # FT.DROPINDEX in Lua (skips fanout, succeeds)
         assert client.execute_command("EVAL", _lua_call("FT.DROPINDEX", INDEX), "0") == OK

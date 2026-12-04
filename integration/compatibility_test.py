@@ -674,8 +674,8 @@ def compare_results(expected, results):
                     return False
                 return True
             return exp == act
-        # FT._LIST returns index names in unspecified order.
-        if cmd[0].upper() == "FT._LIST":
+        # FT._LIST and FT.ALIASLIST return their names in unspecified order.
+        if cmd[0].upper() in ("FT._LIST", "FT.ALIASLIST"):
             exp = expected["result"]
             act = results["result"]
             if isinstance(exp, list) and isinstance(act, list):
@@ -683,7 +683,7 @@ def compare_results(expected, results):
             else:
                 match = exp == act
             if not match:
-                print(f"FT._LIST mismatch: expected={exp!r} got={act!r}")
+                print(f"{cmd[0]} mismatch: expected={exp!r} got={act!r}")
             return match
         match = expected["result"] == results["result"]
         if not match:

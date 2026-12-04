@@ -706,122 +706,65 @@ TEST_F(FTInfoAliasConsistencyTest, StaleAliasTargetIsInconsistentState) {
             coordinator::FanoutErrorType::INCONSISTENT_STATE_ERROR);
 }
 
-class FTAliasListTest : public ValkeySearchTest {};
+class FTAliasListTest : public ValkeySearchTest {
+ protected:
+  void SetUp() override {
+    ValkeySearchTest::SetUp();
+    EXPECT_CALL(*kMockValkeyModule, GetSelectedDb(&fake_ctx_))
+        .WillRepeatedly(testing::Return(0));
+    CreateIndex(kTestIndexSchemaPbtxt);
+    CreateIndex(kSecondIndexSchemaPbtxt);
+  }
 
-TEST_F(FTAliasListTest, EmptyWhenNoAliases) {
-  vmsdk::ThreadPool mutations_thread_pool("writer-thread-pool-", 5);
-  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
-      &fake_ctx_, []() {}, &mutations_thread_pool, false));
+  void CreateIndex(absl::string_view pbtxt) {
+    data_model::IndexSchema proto;
+    ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+        std::string(pbtxt), &proto));
+    VMSDK_EXPECT_OK(
+        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto));
+  }
 
-  EXPECT_CALL(*kMockValkeyModule, GetSelectedDb(&fake_ctx_))
-      .WillRepeatedly(testing::Return(0));
-  EXPECT_CALL(*kMockValkeyModule, ReplyWithArray(&fake_ctx_, 0));
+  absl::Status AliasList(const std::string& index) {
+    ValkeyModuleString* argv[2] = {
+        TestValkeyModule_CreateStringPrintf(&fake_ctx_, "FT.ALIASLIST"),
+        TestValkeyModule_CreateStringPrintf(&fake_ctx_, "%s", index.c_str())};
+    auto status = FTAliasListCmd(&fake_ctx_, argv, 2);
+    for (auto* arg : argv) {
+      TestValkeyModule_FreeString(&fake_ctx_, arg);
+    }
+    return status;
+  }
+};
 
-  ValkeyModuleString* argv[1];
-  argv[0] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "FT.ALIASLIST");
-
-  VMSDK_EXPECT_OK(FTAliasListCmd(&fake_ctx_, argv, 1));
-
-  TestValkeyModule_FreeString(&fake_ctx_, argv[0]);
-}
-
-TEST_F(FTAliasListTest, SingleAlias) {
-  vmsdk::ThreadPool mutations_thread_pool("writer-thread-pool-", 5);
-  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
-      &fake_ctx_, []() {}, &mutations_thread_pool, false));
-
-  data_model::IndexSchema index_schema_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kTestIndexSchemaPbtxt), &index_schema_proto));
-  VMSDK_EXPECT_OK(SchemaManager::Instance().CreateIndexSchema(
-      &fake_ctx_, index_schema_proto));
-  VMSDK_EXPECT_OK(
-      SchemaManager::Instance().AddAlias(0, "my_alias", "test_idx"));
-
-  EXPECT_CALL(*kMockValkeyModule, GetSelectedDb(&fake_ctx_))
-      .WillRepeatedly(testing::Return(0));
-
-  ValkeyModuleString* argv[1];
-  argv[0] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "FT.ALIASLIST");
-
-  VMSDK_EXPECT_OK(FTAliasListCmd(&fake_ctx_, argv, 1));
-
-  // Expected reply: array of 2 elements (alias, index_name).
-  EXPECT_EQ(fake_ctx_.reply_capture.GetReply(),
-            "*2\r\n$8\r\nmy_alias\r\n$8\r\ntest_idx\r\n");
-
-  TestValkeyModule_FreeString(&fake_ctx_, argv[0]);
+TEST_F(FTAliasListTest, EmptyWhenIndexHasNoAliases) {
+  VMSDK_EXPECT_OK(AliasList("test_idx"));
+  EXPECT_EQ(fake_ctx_.reply_capture.GetReply(), "*0\r\n");
 }
 
 TEST_F(FTAliasListTest, MultipleAliasesSortedByName) {
-  vmsdk::ThreadPool mutations_thread_pool("writer-thread-pool-", 5);
-  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
-      &fake_ctx_, []() {}, &mutations_thread_pool, false));
-
-  data_model::IndexSchema index_schema_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kTestIndexSchemaPbtxt), &index_schema_proto));
-  VMSDK_EXPECT_OK(SchemaManager::Instance().CreateIndexSchema(
-      &fake_ctx_, index_schema_proto));
   VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(0, "z_alias", "test_idx"));
   VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(0, "a_alias", "test_idx"));
   VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(0, "m_alias", "test_idx"));
-
-  EXPECT_CALL(*kMockValkeyModule, GetSelectedDb(&fake_ctx_))
-      .WillRepeatedly(testing::Return(0));
-
-  ValkeyModuleString* argv[1];
-  argv[0] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "FT.ALIASLIST");
-
-  VMSDK_EXPECT_OK(FTAliasListCmd(&fake_ctx_, argv, 1));
-
-  // Sorted: a_alias, m_alias, z_alias — each with its index_name.
+  VMSDK_EXPECT_OK(AliasList("test_idx"));
   EXPECT_EQ(fake_ctx_.reply_capture.GetReply(),
-            "*6\r\n$7\r\na_alias\r\n$8\r\ntest_idx\r\n"
-            "$7\r\nm_alias\r\n$8\r\ntest_idx\r\n"
-            "$7\r\nz_alias\r\n$8\r\ntest_idx\r\n");
-
-  TestValkeyModule_FreeString(&fake_ctx_, argv[0]);
+            "*3\r\n$7\r\na_alias\r\n$7\r\nm_alias\r\n$7\r\nz_alias\r\n");
 }
 
-TEST_F(FTAliasListTest, OnlyShowsCurrentDbAliases) {
-  vmsdk::ThreadPool mutations_thread_pool("writer-thread-pool-", 5);
-  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
-      &fake_ctx_, []() {}, &mutations_thread_pool, false));
+TEST_F(FTAliasListTest, OnlyListsAliasesOfTheRequestedIndex) {
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(0, "idx1_a", "test_idx"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(0, "idx2_a", "test_idx2"));
+  VMSDK_EXPECT_OK(AliasList("test_idx2"));
+  EXPECT_EQ(fake_ctx_.reply_capture.GetReply(), "*1\r\n$6\r\nidx2_a\r\n");
+}
 
-  data_model::IndexSchema index_schema_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kTestIndexSchemaPbtxt), &index_schema_proto));
-  VMSDK_EXPECT_OK(SchemaManager::Instance().CreateIndexSchema(
-      &fake_ctx_, index_schema_proto));
+TEST_F(FTAliasListTest, MissingIndexIsNotFound) {
+  EXPECT_EQ(AliasList("no_such_idx").code(), absl::StatusCode::kNotFound);
+}
 
-  // Add aliases in db 0.
+TEST_F(FTAliasListTest, AliasIsNotResolvedToItsIndex) {
   VMSDK_EXPECT_OK(
-      SchemaManager::Instance().AddAlias(0, "db0_alias", "test_idx"));
-
-  // Create an index in db 1 and add alias there.
-  data_model::IndexSchema db1_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kSecondIndexSchemaPbtxt), &db1_proto));
-  db1_proto.set_db_num(1);
-  VMSDK_EXPECT_OK(
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, db1_proto));
-  VMSDK_EXPECT_OK(
-      SchemaManager::Instance().AddAlias(1, "db1_alias", "test_idx2"));
-
-  // Query from db 0: should only see db0_alias.
-  EXPECT_CALL(*kMockValkeyModule, GetSelectedDb(&fake_ctx_))
-      .WillRepeatedly(testing::Return(0));
-
-  ValkeyModuleString* argv[1];
-  argv[0] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "FT.ALIASLIST");
-
-  VMSDK_EXPECT_OK(FTAliasListCmd(&fake_ctx_, argv, 1));
-
-  EXPECT_EQ(fake_ctx_.reply_capture.GetReply(),
-            "*2\r\n$9\r\ndb0_alias\r\n$8\r\ntest_idx\r\n");
-
-  TestValkeyModule_FreeString(&fake_ctx_, argv[0]);
+      SchemaManager::Instance().AddAlias(0, "my_alias", "test_idx"));
+  EXPECT_EQ(AliasList("my_alias").code(), absl::StatusCode::kNotFound);
 }
 
 }  // namespace

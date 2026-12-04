@@ -49,11 +49,28 @@ def _wait_for_alias_on_all_nodes(nodes, alias_name, expect_present=True):
     waiters.wait_for_true(check)
 
 
-def _wait_for_aliaslist_on_all_nodes(nodes, expected):
-    """Poll until FT.ALIASLIST equals `expected` on every node."""
+def _flat_all_aliases(node):
+    """Every alias on `node` as a flat [alias, index, ...] list sorted by alias."""
+    pairs = []
+    for index in node.execute_command("FT._LIST"):
+        pairs += [(alias, index)
+                  for alias in node.execute_command("FT.ALIASLIST", index)]
+    return [name for pair in sorted(pairs) for name in pair]
+
+
+def _wait_for_all_aliases_on_all_nodes(nodes, expected):
+    """Poll until the aliases of all indexes equal `expected` on every node.
+
+    `expected` is a flat [alias, index, ...] list sorted by alias.
+    """
     def check():
-        return all(node.execute_command("FT.ALIASLIST") == expected
-                   for node in nodes)
+        try:
+            return all(_flat_all_aliases(node) == expected for node in nodes)
+        except ResponseError as e:
+            # An index was dropped between FT._LIST and FT.ALIASLIST.
+            if "not found" not in str(e):
+                raise
+            return False
     waiters.wait_for_true(check)
 
 
@@ -217,7 +234,7 @@ class TestFTAliasClusterPropagation(ValkeySearchClusterTestCase):
         assert node0.execute_command(
             "FT.ALIASUPDATE", ALIAS_NAME, INDEX_NAME_2) == b"OK"
 
-        _wait_for_aliaslist_on_all_nodes(
+        _wait_for_all_aliases_on_all_nodes(
             self._all_primaries(),
             [ALIAS_NAME.encode(), INDEX_NAME_2.encode(),
              b"pad0", INDEX_NAME.encode(),
@@ -242,7 +259,7 @@ class TestFTAliasClusterPropagation(ValkeySearchClusterTestCase):
             assert node.execute_command(
                 "FT.ALIASUPDATE", ALIAS_NAME, target) == b"OK"
 
-        _wait_for_aliaslist_on_all_nodes(
+        _wait_for_all_aliases_on_all_nodes(
             self._all_primaries(),
             [ALIAS_NAME.encode(), INDEX_NAME.encode(),
              b"pad0", INDEX_NAME_2.encode(),
@@ -676,7 +693,7 @@ class TestFTAliasListMultiIndexCluster(ValkeySearchClusterTestCase):
         )
 
     def test_aliaslist_multiple_indexes_cluster(self):
-        """FT.ALIASLIST shows aliases across multiple indexes, sorted by alias."""
+        """FT.ALIASLIST shows each index's own aliases on all nodes."""
         node0 = self.new_client_for_primary(0)
         assert node0.execute_command(*CREATE_TAG_INDEX) == b"OK"
         assert node0.execute_command(*CREATE_TAG_INDEX_2) == b"OK"
@@ -690,13 +707,9 @@ class TestFTAliasListMultiIndexCluster(ValkeySearchClusterTestCase):
             "FT.ALIASADD", "alpha", INDEX_NAME_2
         ) == b"OK"
 
-        expected = [
-            b"alpha", INDEX_NAME_2.encode(),
-            b"beta", INDEX_NAME.encode(),
-        ]
         for node in self._all_primaries():
-            result = node.execute_command("FT.ALIASLIST")
-            assert result == expected
+            assert node.execute_command("FT.ALIASLIST", INDEX_NAME) == [b"beta"]
+            assert node.execute_command("FT.ALIASLIST", INDEX_NAME_2) == [b"alpha"]
 
     def test_aliaslist_dropindex_only_removes_its_aliases_cluster(self):
         """Dropping one index only removes its aliases from ALIASLIST on all nodes."""
@@ -719,10 +732,10 @@ class TestFTAliasListMultiIndexCluster(ValkeySearchClusterTestCase):
             self._all_primaries(), "alias_idx1", expect_present=False
         )
 
-        expected = [b"alias_idx2", INDEX_NAME_2.encode()]
         for node in self._all_primaries():
-            result = node.execute_command("FT.ALIASLIST")
-            assert result == expected
+            assert node.execute_command("FT.ALIASLIST", INDEX_NAME_2) == [b"alias_idx2"]
+            with pytest.raises(ResponseError, match="not found"):
+                node.execute_command("FT.ALIASLIST", INDEX_NAME)
 
 
 class TestFTAliasFlushAllCluster(ValkeySearchClusterTestCase):
@@ -797,13 +810,9 @@ class TestFTAliasFlushAllCluster(ValkeySearchClusterTestCase):
             self._all_primaries(), "alias_b", expect_present=True
         )
 
-        expected = [
-            b"alias_a", INDEX_NAME.encode(),
-            b"alias_b", INDEX_NAME_2.encode(),
-        ]
         for node in self._all_primaries():
-            result = node.execute_command("FT.ALIASLIST")
-            assert result == expected
+            assert node.execute_command("FT.ALIASLIST", INDEX_NAME) == [b"alias_a"]
+            assert node.execute_command("FT.ALIASLIST", INDEX_NAME_2) == [b"alias_b"]
 
     def test_alias_operations_work_after_flushall(self):
         """After FLUSHALL, alias operations (add/del/update) still work."""
@@ -926,13 +935,9 @@ class TestFTAliasRDBPersistenceCluster(ValkeySearchClusterTestCaseDebugMode):
         self._wait_for_index_on_all_nodes(INDEX_NAME)
         self._wait_for_index_on_all_nodes(INDEX_NAME_2)
 
-        expected = [
-            b"alpha", INDEX_NAME.encode(),
-            b"beta", INDEX_NAME_2.encode(),
-        ]
         for node in self._all_primaries():
-            result = node.execute_command("FT.ALIASLIST")
-            assert result == expected
+            assert node.execute_command("FT.ALIASLIST", INDEX_NAME) == [b"alpha"]
+            assert node.execute_command("FT.ALIASLIST", INDEX_NAME_2) == [b"beta"]
 
     def test_deleted_alias_not_restored_after_restart(self):
         """An alias deleted before SAVE does not reappear after cluster restart."""
@@ -1032,12 +1037,12 @@ class TestFTAliasRDBPersistenceCluster(ValkeySearchClusterTestCaseDebugMode):
         expected = [ALIAS_NAME.encode(), INDEX_NAME_2.encode(),
                     b"pad0", INDEX_NAME.encode(),
                     b"pad1", INDEX_NAME.encode()]
-        _wait_for_aliaslist_on_all_nodes(self._all_primaries(), expected)
+        _wait_for_all_aliases_on_all_nodes(self._all_primaries(), expected)
 
         self._save_and_restart_all()
         self._wait_for_index_on_all_nodes(INDEX_NAME)
         self._wait_for_index_on_all_nodes(INDEX_NAME_2)
-        _wait_for_aliaslist_on_all_nodes(self._all_primaries(), expected)
+        _wait_for_all_aliases_on_all_nodes(self._all_primaries(), expected)
 
     def test_node_restarted_from_stale_rdb_catches_up(self):
         """A node restarted from an RDB saved before the alias moved converges
@@ -1065,7 +1070,7 @@ class TestFTAliasRDBPersistenceCluster(ValkeySearchClusterTestCaseDebugMode):
         finally:
             os.environ.pop("SKIPLOGCLEAN", None)
 
-        _wait_for_aliaslist_on_all_nodes(
+        _wait_for_all_aliases_on_all_nodes(
             self._all_primaries(), [ALIAS_NAME.encode(), INDEX_NAME_2.encode()])
 
 
@@ -1161,7 +1166,7 @@ class TestFTAliasHashtagValidationCluster(ValkeySearchClusterTestCase):
 
         assert node0.execute_command(
             "FT.ALIASADD", "alias{slot1}", "idx{slot1}") == b"OK"
-        _wait_for_aliaslist_on_all_nodes(
+        _wait_for_all_aliases_on_all_nodes(
             nodes, [b"alias{slot1}", b"idx{slot1}"])
 
 
@@ -1180,7 +1185,7 @@ class TestFTAliasReplicaCluster(ValkeySearchClusterTestCase):
 
         assert primary.execute_command(
             "FT.ALIASADD", ALIAS_NAME, INDEX_NAME) == b"OK"
-        _wait_for_aliaslist_on_all_nodes(
+        _wait_for_all_aliases_on_all_nodes(
             [replica], [ALIAS_NAME.encode(), INDEX_NAME.encode()])
 
         for args in (("FT.ALIASADD", "other", INDEX_NAME),
@@ -1192,11 +1197,11 @@ class TestFTAliasReplicaCluster(ValkeySearchClusterTestCase):
 
         assert primary.execute_command(
             "FT.ALIASUPDATE", ALIAS_NAME, INDEX_NAME_2) == b"OK"
-        _wait_for_aliaslist_on_all_nodes(
+        _wait_for_all_aliases_on_all_nodes(
             [replica], [ALIAS_NAME.encode(), INDEX_NAME_2.encode()])
 
         assert primary.execute_command("FT.ALIASDEL", ALIAS_NAME) == b"OK"
-        _wait_for_aliaslist_on_all_nodes([replica], [])
+        _wait_for_all_aliases_on_all_nodes([replica], [])
 
 
 class TestFTInfoAliasScopeCluster(ValkeySearchClusterTestCase):

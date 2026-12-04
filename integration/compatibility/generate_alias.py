@@ -190,4 +190,43 @@ class TestAliasCompatibility(BaseCompatibilityTest):
         # Does FT._LIST show what's left?
         self.execute_command(["FT._LIST"])
 
+    # --- FT.ALIASLIST ---
 
+    def test_aliaslist_no_aliases(self, key_type):
+        """FT.ALIASLIST on an index that has no aliases."""
+        self.execute_command(["FT.ALIASLIST", f"{key_type}_idx2"])
+
+    def test_aliaslist_several_aliases(self, key_type):
+        """FT.ALIASLIST on an index with several aliases."""
+        self.execute_command(["FT.ALIASLIST", f"{key_type}_idx1"])
+        self.execute_command(["FT.ALIASADD", "alias_extra", f"{key_type}_idx1"])
+        self.execute_command(["FT.ALIASLIST", f"{key_type}_idx1"])
+
+    def test_aliaslist_after_aliasupdate(self, key_type):
+        """FT.ALIASLIST on both indexes after an alias moves between them."""
+        self.execute_command(["FT.ALIASUPDATE", "alias_search", f"{key_type}_idx2"])
+        self.execute_command(["FT.ALIASLIST", f"{key_type}_idx1"])
+        self.execute_command(["FT.ALIASLIST", f"{key_type}_idx2"])
+
+    def test_aliaslist_after_aliasdel(self, key_type):
+        """FT.ALIASLIST after an alias is deleted."""
+        self.execute_command(["FT.ALIASDEL", "alias_agg"])
+        self.execute_command(["FT.ALIASLIST", f"{key_type}_idx1"])
+
+    def test_aliaslist_after_dropindex(self, key_type):
+        """FT.ALIASLIST on a dropped index returns an error."""
+        self.execute_command(["FT.DROPINDEX", f"{key_type}_idx1"])
+        self.execute_command(["FT.ALIASLIST", f"{key_type}_idx1"])
+
+    def test_aliaslist_missing_index(self, key_type):
+        """FT.ALIASLIST on an index that does not exist returns an error."""
+        self.execute_command(["FT.ALIASLIST", "no_such_index"])
+
+    def test_aliaslist_alias_as_index(self, key_type):
+        """An alias is not resolved to its index by FT.ALIASLIST."""
+        self.execute_command(["FT.ALIASLIST", "alias_search"])
+
+    def test_aliaslist_wrong_arity(self, key_type):
+        """FT.ALIASLIST takes exactly one argument."""
+        self.execute_command(["FT.ALIASLIST"])
+        self.execute_command(["FT.ALIASLIST", f"{key_type}_idx1", "extra"])

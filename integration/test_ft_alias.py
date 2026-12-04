@@ -1,5 +1,7 @@
 """Integration tests for FT.ALIASADD, FT.ALIASDEL, and FT.ALIASUPDATE."""
 
+import socket
+
 import pytest
 from valkey import ResponseError
 from valkey.client import Valkey
@@ -622,21 +624,47 @@ class TestFTAliasList(ValkeySearchTestCaseBase):
     """Tests for FT.ALIASLIST edge cases not covered by compatibility tests."""
 
     def test_aliaslist_basic(self):
-        """FT.ALIASLIST returns the alias and its target index."""
+        """FT.ALIASLIST returns the aliases of the index."""
         client = self.client
         assert client.execute_command(*CREATE_TAG_INDEX) == b"OK"
         assert client.execute_command("FT.ALIASADD", ALIAS_NAME, INDEX_NAME) == b"OK"
-        result = client.execute_command("FT.ALIASLIST")
-        assert result == [ALIAS_NAME.encode(), INDEX_NAME.encode()]
+        assert client.execute_command("FT.ALIASLIST", INDEX_NAME) == [ALIAS_NAME.encode()]
 
-    def test_aliaslist_empty_no_indexes(self):
-        """FT.ALIASLIST returns an empty list when no indexes exist."""
+    def test_aliaslist_no_aliases(self):
+        """FT.ALIASLIST returns an empty list for an index without aliases."""
         client = self.client
-        result = client.execute_command("FT.ALIASLIST")
-        assert result == []
+        assert client.execute_command(*CREATE_TAG_INDEX) == b"OK"
+        assert client.execute_command("FT.ALIASLIST", INDEX_NAME) == []
+
+    def test_aliaslist_resp3_set(self):
+        """FT.ALIASLIST replies with a set under RESP3."""
+        client = self.client
+        assert client.execute_command(*CREATE_TAG_INDEX) == b"OK"
+        assert client.execute_command("FT.ALIASADD", "alias_a", INDEX_NAME) == b"OK"
+        assert client.execute_command("FT.ALIASADD", "alias_b", INDEX_NAME) == b"OK"
+        # valkey-py parses a RESP3 set into a list, so check the wire bytes.
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=10) as sock:
+            sock.sendall(b"HELLO 3\r\nFT.ALIASLIST " + INDEX_NAME.encode() + b"\r\n")
+            buf = b""
+            # "~2" header plus two bulk strings is five CRLF-terminated lines.
+            while b"~2\r\n" not in buf or buf[buf.index(b"~2\r\n"):].count(b"\r\n") < 5:
+                chunk = sock.recv(4096)
+                assert chunk
+                buf += chunk
+        reply = buf[buf.index(b"~2\r\n"):].split(b"\r\n")
+        assert reply[0] == b"~2"
+        assert {reply[2], reply[4]} == {b"alias_a", b"alias_b"}
+
+    def test_aliaslist_wrong_arity(self):
+        """FT.ALIASLIST takes exactly one argument."""
+        client = self.client
+        assert client.execute_command(*CREATE_TAG_INDEX) == b"OK"
+        for args in [[], [INDEX_NAME, "extra"]]:
+            with pytest.raises(ResponseError, match="wrong number of arguments"):
+                client.execute_command("FT.ALIASLIST", *args)
 
     def test_aliaslist_per_db_isolation(self):
-        """FT.ALIASLIST only shows aliases for the current database."""
+        """FT.ALIASLIST only finds indexes in the current database."""
         client = self.client
         assert client.execute_command(*CREATE_TAG_INDEX) == b"OK"
         assert client.execute_command("FT.ALIASADD", "db0_alias", INDEX_NAME) == b"OK"
@@ -645,38 +673,37 @@ class TestFTAliasList(ValkeySearchTestCaseBase):
         try:
             assert client.execute_command(*CREATE_TAG_INDEX_2) == b"OK"
             assert client.execute_command("FT.ALIASADD", "db1_alias", INDEX_NAME_2) == b"OK"
-            result = client.execute_command("FT.ALIASLIST")
-            assert result == [b"db1_alias", INDEX_NAME_2.encode()]
+            assert client.execute_command("FT.ALIASLIST", INDEX_NAME_2) == [b"db1_alias"]
+            with pytest.raises(ResponseError, match="not found"):
+                client.execute_command("FT.ALIASLIST", INDEX_NAME)
         finally:
             client.execute_command("SELECT", "0")
 
-        result = client.execute_command("FT.ALIASLIST")
-        assert result == [b"db0_alias", INDEX_NAME.encode()]
+        assert client.execute_command("FT.ALIASLIST", INDEX_NAME) == [b"db0_alias"]
 
-    def test_aliaslist_empty_after_flushdb(self):
-        """FT.ALIASLIST is empty after FLUSHDB removes the index."""
+    def test_aliaslist_after_flushdb(self):
+        """FLUSHDB removes the index, so FT.ALIASLIST no longer finds it."""
         client = self.client
         assert client.execute_command(*CREATE_TAG_INDEX) == b"OK"
         assert client.execute_command("FT.ALIASADD", ALIAS_NAME, INDEX_NAME) == b"OK"
         client.execute_command("FLUSHDB")
-        result = client.execute_command("FT.ALIASLIST")
-        assert result == []
+        with pytest.raises(ResponseError, match="not found"):
+            client.execute_command("FT.ALIASLIST", INDEX_NAME)
 
     def test_aliaslist_after_swapdb(self):
-        """FT.ALIASLIST reflects alias movement after SWAPDB."""
+        """FT.ALIASLIST follows the index across SWAPDB."""
         client = self.client
         assert client.execute_command(*CREATE_TAG_INDEX) == b"OK"
         assert client.execute_command("FT.ALIASADD", "swap_alias", INDEX_NAME) == b"OK"
 
         client.execute_command("SWAPDB", "0", "1")
 
-        result = client.execute_command("FT.ALIASLIST")
-        assert result == []
+        with pytest.raises(ResponseError, match="not found"):
+            client.execute_command("FT.ALIASLIST", INDEX_NAME)
 
         client.execute_command("SELECT", "1")
         try:
-            result = client.execute_command("FT.ALIASLIST")
-            assert result == [b"swap_alias", INDEX_NAME.encode()]
+            assert client.execute_command("FT.ALIASLIST", INDEX_NAME) == [b"swap_alias"]
         finally:
             client.execute_command("SELECT", "0")
 
@@ -693,11 +720,8 @@ class TestFTAliasListRDBPersistence(ValkeySearchTestCaseDebugMode):
 
         _restart_and_wait(self, INDEX_NAME)
 
-        result = client.execute_command("FT.ALIASLIST")
-        assert result == [
-            b"persist_a", INDEX_NAME.encode(),
-            b"persist_b", INDEX_NAME.encode(),
-        ]
+        result = client.execute_command("FT.ALIASLIST", INDEX_NAME)
+        assert sorted(result) == [b"persist_a", b"persist_b"]
 
     def test_aliaslist_deleted_alias_not_restored(self):
         """A deleted alias does not reappear in FT.ALIASLIST after restart."""
@@ -708,8 +732,7 @@ class TestFTAliasListRDBPersistence(ValkeySearchTestCaseDebugMode):
 
         _restart_and_wait(self, INDEX_NAME)
 
-        result = client.execute_command("FT.ALIASLIST")
-        assert result == []
+        assert client.execute_command("FT.ALIASLIST", INDEX_NAME) == []
 
 
 class TestFTAliasAclPrefixCheck(ValkeySearchTestCaseBase):
@@ -750,6 +773,24 @@ class TestFTAliasAclPrefixCheck(ValkeySearchTestCaseBase):
         restricted = self._restricted_client("prefix_a:")
         with pytest.raises(ResponseError, match="(?i)permission"):
             restricted.execute_command("FT.ALIASDEL", ALIAS_NAME)
+
+    def test_aliaslist_requires_read_access_to_index_prefixes(self):
+        admin = self.client
+        assert admin.execute_command(
+            "FT.CREATE", INDEX_NAME, "ON", "HASH",
+            "PREFIX", "1", "prefix_b:",
+            "SCHEMA", "category", "TAG",
+        ) == b"OK"
+        assert admin.execute_command("FT.ALIASADD", ALIAS_NAME, INDEX_NAME) == b"OK"
+
+        restricted = self._restricted_client("prefix_a:")
+        with pytest.raises(ResponseError, match="(?i)permission"):
+            restricted.execute_command("FT.ALIASLIST", INDEX_NAME)
+
+        restricted = self._restricted_client("prefix_b:")
+        assert restricted.execute_command("FT.ALIASLIST", INDEX_NAME) == [
+            ALIAS_NAME.encode()
+        ]
 
     def test_aliasadd_allowed_for_matching_prefix(self):
         admin = self.client

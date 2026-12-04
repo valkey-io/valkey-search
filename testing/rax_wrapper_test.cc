@@ -16,8 +16,11 @@
 #endif
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <map>
+#include <memory>
 #include <random>
 #include <set>
 #include <string>
@@ -600,6 +603,106 @@ TEST_F(RaxTest, RaxAllocSizeReporting) {
   AddWords({{"hello", 1}, {"world", 2}});
   EXPECT_GT(rax_.GetAllocSize(), empty_size)
       << "Adding entries should increase the reported allocation size";
+}
+
+// Recursively checks that every pointer slot in the tree (child pointers and
+// the optional value pointer) sits at a pointer-aligned address.
+void ExpectPointersAligned(raxNode *n) {
+  auto *children =
+      reinterpret_cast<raxNode **>(n->data + n->size + raxPadding(n->size));
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(children) % sizeof(void *), 0u)
+      << "child pointers misaligned: size=" << n->size
+      << " iscompr=" << n->iscompr;
+  if (n->iskey && !n->isnull) {
+    void **value = reinterpret_cast<void **>(
+        reinterpret_cast<char *>(children) +
+        (n->iscompr ? 1 : n->size) * sizeof(raxNode *));
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(value) % sizeof(void *), 0u)
+        << "value pointer misaligned: size=" << n->size
+        << " iscompr=" << n->iscompr;
+  }
+  size_t child_count = n->iscompr ? 1 : n->size;
+  for (size_t i = 0; i < child_count; ++i) {
+    raxNode *child;
+    // memcpy, not a load, so a misaligned slot fails the check above instead
+    // of faulting here.
+    memcpy(&child, &children[i], sizeof(child));
+    ExpectPointersAligned(child);
+  }
+}
+
+using RaxPtr = std::unique_ptr<rax, decltype(&raxFree)>;
+
+RaxPtr NewRawRax(const std::vector<std::pair<std::string, intptr_t>> &keys) {
+  RaxPtr tree(raxNew(), &raxFree);
+  for (const auto &[key, value] : keys) {
+    raxInsert(tree.get(), (unsigned char *)key.data(), key.size(),
+              reinterpret_cast<void *>(value), nullptr);
+  }
+  return tree;
+}
+
+void ExpectRawKeys(rax *tree,
+                   const std::vector<std::pair<std::string, intptr_t>> &keys) {
+  ExpectPointersAligned(tree->head);
+  for (const auto &[key, value] : keys) {
+    void *found = nullptr;
+    ASSERT_TRUE(raxFind(tree, (unsigned char *)key.data(), key.size(), &found))
+        << "missing key '" << key << "'";
+    EXPECT_EQ(reinterpret_cast<intptr_t>(found), value)
+        << "wrong value for key '" << key << "'";
+  }
+}
+
+// Node sizes must cover every size % sizeof(void*) so each padding amount is
+// exercised, for both compressed and branching nodes.
+TEST_F(RaxTest, NodePointersAlignedForAllNodeSizes) {
+  for (size_t len = 1; len <= 9; ++len) {
+    std::string run(len, 'a');
+    // {run, run + "z"} puts the run in a node that is not a key. {"k",
+    // "k" + run} puts it in the key node "k", so a value pointer follows the
+    // child pointer. Rax only compresses runs of two or more characters, so
+    // at len 1 both are single-child branching nodes.
+    for (const auto &keys :
+         std::vector<std::vector<std::pair<std::string, intptr_t>>>{
+             {{run, 1}, {run + "z", 2}}, {{"k", 1}, {"k" + run, 2}}}) {
+      RaxPtr tree = NewRawRax(keys);
+      ASSERT_NO_FATAL_FAILURE(ExpectRawKeys(tree.get(), keys));
+    }
+  }
+  for (size_t children = 2; children <= 9; ++children) {
+    std::vector<std::pair<std::string, intptr_t>> keys;
+    for (size_t i = 0; i < children; ++i) {
+      keys.emplace_back(std::string(1, static_cast<char>('a' + i)), i + 1);
+    }
+    RaxPtr tree = NewRawRax(keys);
+    ASSERT_NO_FATAL_FAILURE(ExpectRawKeys(tree.get(), keys));
+  }
+}
+
+// raxRemoveChild shifts the remaining child and value pointers left by the
+// removed byte plus the padding change. Removing the first or the last child
+// from a key node (so a value pointer follows the children), starting just
+// above a multiple of sizeof(void*), covers every shift amount.
+TEST_F(RaxTest, RemoveChildKeepsPointersAlignedAndResolvable) {
+  for (size_t initial : {9, 17}) {
+    for (bool remove_first : {true, false}) {
+      std::vector<std::pair<std::string, intptr_t>> keys = {{"p", 1000}};
+      for (size_t i = 0; i < initial; ++i) {
+        keys.emplace_back(std::string("p") + static_cast<char>('a' + i), i + 1);
+      }
+      RaxPtr tree = NewRawRax(keys);
+      ASSERT_NO_FATAL_FAILURE(ExpectRawKeys(tree.get(), keys));
+
+      while (keys.size() > 2) {
+        auto victim = remove_first ? keys.begin() + 1 : keys.end() - 1;
+        ASSERT_TRUE(raxRemove(tree.get(), (unsigned char *)victim->first.data(),
+                              victim->first.size(), nullptr));
+        keys.erase(victim);
+        ASSERT_NO_FATAL_FAILURE(ExpectRawKeys(tree.get(), keys));
+      }
+    }
+  }
 }
 
 }  // namespace

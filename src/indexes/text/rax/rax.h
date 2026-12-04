@@ -197,6 +197,28 @@ typedef struct raxNode {
     unsigned char data[];
 } raxNode;
 
+/* raxPadding() measures from offsetof(raxNode, data) while node allocation
+ * uses sizeof(raxNode), so the two must agree. */
+#ifdef __cplusplus
+static_assert(offsetof(raxNode, data) % sizeof(void *) == 0,
+              "raxNode header must be pointer-aligned");
+static_assert(offsetof(raxNode, data) == sizeof(raxNode),
+              "raxNode must have no trailing padding before data");
+#else
+_Static_assert(offsetof(raxNode, data) % sizeof(void *) == 0,
+               "raxNode header must be pointer-aligned");
+_Static_assert(offsetof(raxNode, data) == sizeof(raxNode),
+               "raxNode must have no trailing padding before data");
+#endif
+
+/* Return the padding needed in the characters section of a node having size
+ * 'nodesize'. The padding is needed to store the child pointers to aligned
+ * addresses. */
+#define raxPadding(nodesize)                                     \
+  ((sizeof(void *) -                                             \
+    (((nodesize) + offsetof(raxNode, data)) % sizeof(void *))) & \
+   (sizeof(void *) - 1))
+
 typedef struct rax {
     raxNode *head;     /* Pointer to root node of tree */
     uint64_t numele;   /* Number of keys in the tree */

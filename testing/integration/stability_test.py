@@ -254,6 +254,19 @@ class StabilityTests(parameterized.TestCase):
         if results is None:
             self.fail("Failed to run stability test")
 
+        # A wedged node never dies, so the termination check below cannot see
+        # it. Checked before the memtier and background-task assertions, which
+        # only see the errors it causes.
+        unresponsive = self.valkey_cluster_under_test.get_unresponsive_servers()
+        if unresponsive:
+            self.fail(
+                "Valkey servers stopped responding to PING but are still "
+                f"running, ports: {unresponsive}. This is a hang, "
+                "not a crash, so there is no bug report: check the last "
+                "main-thread line in each per-node *_stdout.txt (the "
+                "[THREAD_MNG] heartbeat is a different thread)."
+            )
+
         terminated = self.valkey_cluster_under_test.get_terminated_servers()
         if (terminated):
             self.fail(f"Valkey servers died during test, ports: {terminated}")

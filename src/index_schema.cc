@@ -38,6 +38,7 @@
 #include "src/index_schema.pb.h"
 #include "src/indexes/index_base.h"
 #include "src/indexes/numeric.h"
+#include "src/indexes/sparse.h"
 #include "src/indexes/tag.h"
 #include "src/indexes/text.h"
 #include "src/indexes/text/language_registry.h"
@@ -209,6 +210,8 @@ absl::StatusOr<std::shared_ptr<indexes::IndexBase>> CreateVectorIndexForType(
 
 }  // namespace
 
+// Constructs the schema field's index, restoring persisted dense data when
+// present. Sparse postings are rebuilt from HASH values by schema backfill.
 absl::StatusOr<std::shared_ptr<indexes::IndexBase>> IndexFactory(
     ValkeyModuleCtx *ctx, IndexSchema *index_schema,
     const data_model::Attribute &attribute,
@@ -216,6 +219,8 @@ absl::StatusOr<std::shared_ptr<indexes::IndexBase>> IndexFactory(
     indexes::TrackedKeys *key_labels = nullptr) {
   const auto &index = attribute.index();
   switch (index.index_type_case()) {
+    case data_model::Index::IndexTypeCase::kSparseIndex:
+      return std::make_shared<indexes::Sparse>();
     case data_model::Index::IndexTypeCase::kTagIndex: {
       return std::make_shared<indexes::Tag>(index.tag_index());
     }
@@ -873,6 +878,7 @@ bool IndexSchema::ProcessAttributeMutation(ValkeyModuleCtx *ctx,
         case indexes::IndexerType::kVector:
         case indexes::IndexerType::kHNSW:
         case indexes::IndexerType::kFlat:
+        case indexes::IndexerType::kSparse:
           Metrics::GetStats().ingest_field_vector++;
           break;
         case indexes::IndexerType::kNumeric:
@@ -1266,9 +1272,8 @@ int IndexSchema::GetVectorAttributeCount() const {
   return std::count_if(attributes_.begin(), attributes_.end(),
                        [](const auto &attr) {
                          auto type = attr.second.GetIndex()->GetIndexerType();
-                         return type == indexes::IndexerType::kVector ||
-                                type == indexes::IndexerType::kHNSW ||
-                                type == indexes::IndexerType::kFlat;
+                         return indexes::IsVectorIndex(type) ||
+                                type == indexes::IndexerType::kSparse;
                        });
 }
 
@@ -2156,6 +2161,8 @@ bool IndexSchema::PerformKeyContentionCheck(
   return false;
 }
 
+// Waits for changed neighbors to leave the mutation queue, applying them inline
+// when workers are suspended. Returns false if the deadline expires first.
 bool IndexSchema::WaitForContendedKeys(
     const std::vector<indexes::Neighbor> &neighbors, absl::Time deadline) {
   const auto &dbkeyinfo_map = db_key_info_.Get();
@@ -2481,6 +2488,11 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
   bool has_text_index = false;
   bool has_low_precision_vector = false;
   for (const auto &attr : unpacked->attributes()) {
+    // Older readers do not recognize the sparse index oneof and would see
+    // an attribute with no index type.
+    if (attr.index().has_sparse_index()) {
+      return kRelease13;
+    }
     if (attr.index().has_text_index()) {
       has_text_index = true;
     }

@@ -204,6 +204,36 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
         assert result[0] == 3, result
         assert result[1::2] == [b"d:2", b"d:3", b"d:4"], result
 
+    @pytest.mark.parametrize("write, expected", [
+        (("HSET", "d:1", "vec", struct.pack("<If", 7, 0.5)), 0.5),
+        (("HSET", "d:1", "vec", struct.pack("<If", 8, 3.0)), None),
+        (("HSET", "d:1", "vec", b"invalid"), None),
+        (("HDEL", "d:1", "vec"), None),
+    ])
+    def test_sparse_revalidation(self, write, expected):
+        """Updated sparse scores, overlap and field removal apply before reply."""
+        client = self.server.get_new_client()
+        self.Q = struct.pack("<If", 7, 1.0)
+        client.execute_command(
+            "FT.CREATE", self.INDEX, "ON", "HASH", "PREFIX", "1", "d:",
+            "SCHEMA", "price", "NUMERIC", "vec", "SPARSE")
+        for key, weight in (("d:1", 2.0), ("d:2", 1.0)):
+            client.hset(key, mapping={
+                "price": 1, "vec": struct.pack("<If", 7, weight)})
+        IndexingTestHelper.wait_for_indexing_complete_on_node(client, self.INDEX)
+        assert [k for k, _ in self.knn(client)] == [b"d:1", b"d:2"]
+
+        thread, err = self._park_mutation(client, *write)
+        try:
+            rows = self.knn(client)
+        finally:
+            self._release(client, thread, err)
+        assert rows == self.knn(client)
+        want = [(b"d:2", -1.0)]
+        if expected is not None:
+            want.append((b"d:1", -expected))
+        assert [(k, float(d)) for k, d in rows] == want
+
     def setup_json_index(self, client: Valkey, data_type="FLOAT32") -> bytes:
         """Indexes j:1..j:4 at [i, 0, 0, 0] and returns the origin query."""
         client.execute_command(

@@ -108,8 +108,14 @@ std::vector<indexes::Neighbor> BuildFusedNeighbors(
       auto metric = i < params.per_arm_distance_metric.size()
                         ? params.per_arm_distance_metric[i]
                         : data_model::DISTANCE_METRIC_UNSPECIFIED;
-      ConvertVectorArmScoresToSimilarity(params.per_arm_results[i].neighbors,
-                                         metric);
+      if (i < params.per_arm_sparse.size() && params.per_arm_sparse[i]) {
+        for (auto &neighbor : params.per_arm_results[i].neighbors) {
+          neighbor.score = -neighbor.distance;
+        }
+      } else {
+        ConvertVectorArmScoresToSimilarity(params.per_arm_results[i].neighbors,
+                                           metric);
+      }
     }
     rank_fusion::ArmInput in;
     in.neighbors = &params.per_arm_results[i].neighbors;
@@ -408,9 +414,11 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
         i < params.per_arm_score_is_distance.size() &&
         params.per_arm_score_is_distance[i];
     indexes::VectorBase *vector_index = nullptr;
+    bool sparse = false;
     if (arm_score_is_distance) {
       auto index = params.index_schema->GetIndex(arm->attribute_alias);
       if (index.ok()) {
+        sparse = (*index)->GetIndexerType() == indexes::IndexerType::kSparse;
         vector_index = dynamic_cast<indexes::VectorBase *>(index->get());
       }
     }
@@ -424,7 +432,7 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
     // from this same attribute_alias, so reaching here means the schema
     // changed underneath the query.
     const bool can_recompute_distance = arm_score_is_distance &&
-                                        vector_index != nullptr &&
+                                        (sparse || vector_index != nullptr) &&
                                         vector_identifier[i].has_value();
     std::unique_ptr<query::QueryContext> query_ctx;
     std::vector<char> drop(neighbors.size(), 0);
@@ -466,8 +474,9 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
         continue;
       }
       if (can_recompute_distance) {
-        auto distance = vector_index->RecomputeDistance(attribute_data_type,
-                                                        records, arm->query);
+        auto distance =
+            query::RecomputeKnnDistance(attribute_data_type, records, *arm,
+                                        *vector_identifier[i], vector_index);
         if (!distance.ok()) {
           // Missing or unusable current vector: no current distance.
           drop[j] = 1;

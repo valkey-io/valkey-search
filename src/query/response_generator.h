@@ -66,6 +66,13 @@ FilterVerification VerifyFilter(
     const indexes::Neighbor &n,
     std::unique_ptr<query::QueryContext> &query_ctx);
 
+// Re-scores a mutated KNN hit from its current fields. A null dense index
+// selects the sparse HASH field, whose query has already been decoded.
+absl::StatusOr<float> RecomputeKnnDistance(
+    const AttributeDataType &data_type, const RecordsMap &records,
+    const SearchParameters &parameters, absl::string_view identifier,
+    const indexes::VectorBase *dense_index);
+
 // Adds all local content for neighbors to the list of neighbors.
 // Skipping neighbors if one of the following:
 // Neighbor already contained in the attribute content map.

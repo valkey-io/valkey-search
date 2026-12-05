@@ -22,7 +22,6 @@
 #include "src/coordinator/client_pool.h"
 #include "src/expr/expr.h"
 #include "src/expr/value.h"
-#include "src/indexes/sparse.h"
 #include "src/metrics.h"
 #include "src/query/content_resolution.h"
 #include "src/query/fanout.h"
@@ -475,25 +474,11 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
         continue;
       }
       if (can_recompute_distance) {
-        auto record = records.find(*vector_identifier[i]);
-        if (record == records.end()) {
-          drop[j] = 1;
-          ++dropped;
-          continue;
-        }
-        auto bytes = vmsdk::ToStringView(record->second.value.get());
-        auto distance =
-            sparse
-                ? indexes::Sparse::RecomputeDistance(bytes, arm->sparse_query)
-                : vector_index->RecomputeDistance(bytes, arm->query);
+        auto distance = query::RecomputeKnnDistance(
+            attribute_data_type, records, *arm, *vector_identifier[i],
+            vector_index);
         if (!distance.ok()) {
-          // The field is there but cannot be turned into a distance -- the
-          // mutation wrote a vector of the wrong length, so it no longer
-          // matches the index dimensions. Drop it, exactly as the branch
-          // directly above drops a document whose vector field went missing:
-          // both mean "no current distance for this document", and keeping the
-          // neighbor would rank it on a distance to the vector the search saw
-          // rather than the one the database now holds.
+          // Missing or unusable current vector: no current distance.
           drop[j] = 1;
           ++dropped;
           continue;

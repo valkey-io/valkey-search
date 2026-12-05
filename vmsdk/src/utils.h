@@ -111,6 +111,11 @@ inline std::ostream &operator<<(std::ostream &os, ValkeyModuleString *s) {
 //
 std::optional<absl::string_view> ParseHashTag(absl::string_view);
 
+// The DB number in the tag that opens `name`, "{<digits>}", when the digits
+// fit in an int32_t, the most databases Valkey allows. Otherwise nullopt.
+// coordinator::ObjName::Encode and Decode use it for the "{<db>}<name>" id.
+std::optional<uint32_t> ParseDbTag(absl::string_view name);
+
 bool IsRealUserClient(ValkeyModuleCtx *ctx);
 bool MultiOrLua(ValkeyModuleCtx *ctx);
 

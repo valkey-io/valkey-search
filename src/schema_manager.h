@@ -102,6 +102,9 @@ class SchemaManager {
 
   void OnServerCronCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
                             uint64_t subevent, void *data);
+  // pthread_atfork prepare hook: applies every index's multi/exec queue so the
+  // snapshot does not copy an index that is missing a small group (#1651).
+  static void AtFork() ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
   void OnShutdownCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
                           uint64_t subevent, void *data)
       ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
@@ -120,6 +123,8 @@ class SchemaManager {
   absl::Status SaveIndexes(ValkeyModuleCtx *ctx, SafeRDB *rdb, int when);
   static absl::StatusOr<uint64_t> ComputeFingerprint(
       const google::protobuf::Any &metadata);
+  static absl::Status ValidateMetadata(absl::string_view encoded_id,
+                                       const google::protobuf::Any &metadata);
   absl::StatusOr<vmsdk::ValkeyVersion> GetMinVersion() const;
 
   absl::Status ShowIndexSchemas(ValkeyModuleCtx *ctx,

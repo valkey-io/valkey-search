@@ -132,10 +132,10 @@ class BaseCompatibilityTest:
                 sys.exit(1)
         else:
             if os.system(f"docker run --rm -d --name {cls.container_name} "
-                         f"-p 0:6379 redis:latest{server_args}") != 0:
+                         f"-p 127.0.0.1:0:6379 redis:latest{server_args}") != 0:
                 print("Failed to start Redis server, please check your Docker setup.")
                 sys.exit(1)
-            port = cls._published_port()
+            port = cls._published_port(cls.container_name)
             if port is None:
                 os.system(f"docker stop {cls.container_name}")
                 print(f"Could not read the published port of {cls.container_name}.")
@@ -158,23 +158,31 @@ class BaseCompatibilityTest:
                 print("Waiting for R system to be ready...")
                 time.sleep(.25)
         if cls.CLUSTER:
-            cls.client.client = valkey.ValkeyCluster(host=cls.address[0], port=6379)
+            cls.client.client = valkey.ValkeyCluster(
+                host=cls.address[0], port=cls.address[1],
+                address_remap=lambda addr: cls.node_addresses.get(addr, addr))
         print("Done initializing")
 
     @classmethod
     def _create_cluster(cls, server_args):
         """Start 3 primaries with ValkeySearchClusterTestCase's slot split.
 
-        The host reaches the nodes on their docker bridge IPs, which only a
-        Linux host can route to -- Docker Desktop cannot.
+        The nodes meet on their docker bridge IPs, which only a Linux host can
+        route to -- Docker Desktop cannot. So the host reaches each node on its
+        published port, and node_addresses maps the bridge address CLUSTER
+        SLOTS reports to that port.
         """
         cls.containers += [f"{cls.container_name}-{i}" for i in (1, 2)]
         for node in cls.containers:
-            if os.system(f"docker run --rm -d --name {node} redis:latest{server_args}") != 0:
+            if os.system(f"docker run --rm -d --name {node} -p 127.0.0.1:0:6379 redis:latest{server_args}") != 0:
                 raise RuntimeError(f"could not start {node}")
         ips = [os.popen("docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "
                         + node).read().strip() for node in cls.containers]
-        nodes = [valkey.Valkey(host=ip, port=6379) for ip in ips]
+        ports = [cls._published_port(node) for node in cls.containers]
+        if None in ports:
+            raise RuntimeError("could not read the published port of a node")
+        cls.node_addresses = {(ip, 6379): ("localhost", port) for ip, port in zip(ips, ports)}
+        nodes = [valkey.Valkey(host="localhost", port=port) for port in ports]
         for node in nodes:
             cls._wait_for(node.ping, "a node to answer PING")
         # Same ranges as _split_range_pairs(0, 16384, 3). redis-cli --cluster
@@ -187,7 +195,7 @@ class BaseCompatibilityTest:
             node.execute_command("CLUSTER MEET", ips[0], 6379)
         cls._wait_for(lambda: all(node.execute_command("CLUSTER INFO")["cluster_state"] == "ok"
                                   for node in nodes), "the cluster to be up")
-        cls.address = (ips[0], 6379)
+        cls.address = ("localhost", ports[0])
         print(f"Started cluster {' '.join(cls.containers)}")
 
     @staticmethod
@@ -203,7 +211,7 @@ class BaseCompatibilityTest:
         raise RuntimeError(f"timed out waiting for {what}")
 
     @classmethod
-    def _published_port(cls):
+    def _published_port(cls, container):
         """The host port docker chose for the container's 6379.
 
         `docker port` prints one line per binding -- the IPv4 and IPv6 forms
@@ -212,7 +220,7 @@ class BaseCompatibilityTest:
         retries rather than losing a run to that race.
         """
         for _ in range(40):
-            out = os.popen(f"docker port {cls.container_name} 6379").read().strip()
+            out = os.popen(f"docker port {container} 6379").read().strip()
             if out:
                 return int(out.splitlines()[0].rsplit(":", 1)[1])
             time.sleep(.25)
@@ -1371,7 +1379,7 @@ class TestAggregateCompatibility(BaseCompatibilityTest):
             # range keep the coverage without that noise; 100 still covers
             # "everything".
             radii = [0.001, 0.5, 1.999, 100.0]
-        epsilons = [None, 0.0, 0.1]
+        epsilons = [None, 0.0, 0.01, 0.1]
         for x in vector_points:
             for y in vector_points:
                 for z in vector_points:
@@ -1430,11 +1438,13 @@ class TestAggregateCompatibility(BaseCompatibilityTest):
         """VECTOR_RANGE combined with numeric filter via AND."""
         self.setup_data("sortable numbers", key_type)
         for r in [5.0, 50.0]:
-            self.checkrange(
-                dialect,
-                f"ft.search {key_type}_idx1 * @n1:[0 +inf] NOCONTENT",
-                radius=r,
-            )
+            for eps in [None, 0.0, 0.01, 0.1]:
+                self.checkrange(
+                    dialect,
+                    f"ft.search {key_type}_idx1 * @n1:[0 +inf] NOCONTENT",
+                    radius=r,
+                    query_attrs=f"{{$epsilon: {eps}}}" if eps is not None else None,
+                )
 
     def test_vector_range_and_tag(self, key_type, dialect, vector_data_type):
         """VECTOR_RANGE combined with tag filter via AND."""
@@ -1448,11 +1458,13 @@ class TestAggregateCompatibility(BaseCompatibilityTest):
     def test_vector_range_or_numeric(self, key_type, dialect, vector_data_type):
         """VECTOR_RANGE combined with numeric filter via OR."""
         self.setup_data("sortable numbers", key_type)
-        self.checkrange(
-            dialect,
-            f"ft.search {key_type}_idx1 * | @n1:[0 +inf] NOCONTENT",
-            radius=1,
-        )
+        for eps in [None, 0.0, 0.01, 0.1]:
+            self.checkrange(
+                dialect,
+                f"ft.search {key_type}_idx1 * | @n1:[0 +inf] NOCONTENT",
+                radius=1,
+                query_attrs=f"{{$epsilon: {eps}}}" if eps is not None else None,
+            )
 
     def test_vector_range_negate(self, key_type, dialect, vector_data_type):
         """Negated VECTOR_RANGE returns complement."""
@@ -1889,3 +1901,96 @@ class TestAggregateCompatibility(BaseCompatibilityTest):
         )
 
 
+    def test_aggregate_quantile_basic(self, key_type, dialect, vector_data_type):
+        """Test basic QUANTILE functionality with common quantile values."""
+        self.setup_data("sortable numbers", key_type)
+        
+        # Test common quantiles: min, quartiles, median, 99th percentile, max
+        quantiles = ["0.0", "0.25", "0.5", "0.75", "0.99", "1.0"]
+        for q in quantiles:
+            self.check(dialect, 
+                f"ft.aggregate {key_type}_idx1 * load 2 @__key @n1 groupby 0 reduce quantile 2 @n1 {q} as q{q.replace('.', '_')}"
+            )
+            self.check(dialect, 
+                f"ft.aggregate {key_type}_idx1 * load 2 @__key @n2 groupby 0 reduce quantile 2 @n2 {q} as q{q.replace('.', '_')}"
+            )
+        
+        # Test with groupby to verify odd/even number of values in groups
+        self.check(dialect, 
+            f"ft.aggregate {key_type}_idx1 * load 3 @__key @n1 @t1 groupby 1 @t1 reduce quantile 2 @n1 0.5 as median"
+        )
+        self.check(dialect, 
+            f"ft.aggregate {key_type}_idx1 * load 3 @__key @n2 @t3 groupby 1 @t3 reduce quantile 2 @n2 0.5 as median"
+        )
+
+    def test_aggregate_quantile_multiple(self, key_type, dialect, vector_data_type):
+        """Test multiple QUANTILE reducers in same query."""
+        self.setup_data("sortable numbers", key_type)
+        
+        # Two quantiles on same property
+        self.check(dialect, 
+            f"ft.aggregate {key_type}_idx1 * load 2 @__key @n1 groupby 0 reduce quantile 2 @n1 0.5 as median reduce quantile 2 @n1 0.99 as p99"
+        )
+        
+        # Three quantiles on same property
+        self.check(dialect, 
+            f"ft.aggregate {key_type}_idx1 * load 2 @__key @n1 groupby 0 reduce quantile 2 @n1 0.25 as q1 reduce quantile 2 @n1 0.5 as q2 reduce quantile 2 @n1 0.75 as q3"
+        )
+        
+        # Multiple quantiles on different properties
+        self.check(dialect, 
+            f"ft.aggregate {key_type}_idx1 * load 3 @__key @n1 @n2 groupby 0 reduce quantile 2 @n1 0.5 as median_n1 reduce quantile 2 @n2 0.5 as median_n2"
+        )
+        
+        # Multiple quantiles with groupby
+        self.check(dialect, 
+            f"ft.aggregate {key_type}_idx1 * load 3 @__key @n1 @t1 groupby 1 @t1 reduce quantile 2 @n1 0.5 as p50 reduce quantile 2 @n1 0.95 as p95 reduce quantile 2 @n1 0.99 as p99"
+        )
+
+        # Compare two quantile outputs: lo=5, hi=19 is true numerically but
+        # false as text ("5" > "19"), so this checks the outputs are numbers.
+        self.check(dialect,
+            f"ft.aggregate {key_type}_idx1 * load 1 @n1 apply 10+@n1 as m groupby 0 reduce quantile 2 @m 0 as lo reduce quantile 2 @m 1 as hi filter @lo<@hi"
+        )
+
+    def test_aggregate_quantile_edge_cases(self, key_type, dialect, vector_data_type):
+        """Test QUANTILE with edge cases: nil values, duplicates, negatives."""
+        self.setup_data("hard numbers", key_type)
+        
+        # Test with hard numbers dataset which includes nil, negative, inf values
+        for q in ["0.0", "0.5", "1.0"]:
+            self.check(dialect, 
+                f"ft.aggregate {key_type}_idx1 * load 2 @__key @n1 groupby 0 reduce quantile 2 @n1 {q} as q{q.replace('.', '_')}"
+            )
+            self.check(dialect, 
+                f"ft.aggregate {key_type}_idx1 * load 2 @__key @n2 groupby 0 reduce quantile 2 @n2 {q} as q{q.replace('.', '_')}"
+            )
+            self.check(dialect, 
+                f"ft.aggregate {key_type}_idx1 * load 2 @__key @n3 groupby 0 reduce quantile 2 @n3 {q} as q{q.replace('.', '_')}"
+            )
+        
+        # Test with groupby to get groups with different characteristics
+        self.check(dialect, 
+            f"ft.aggregate {key_type}_idx1 * load 3 @__key @n1 @t1 groupby 1 @t1 reduce quantile 2 @n1 0.5 as median"
+        )
+        
+        # Test single value groups and small groups
+        self.check(dialect, 
+            f"ft.aggregate {key_type}_idx1 * load 3 @__key @n1 @t3 groupby 1 @t3 reduce quantile 2 @n1 0.5 as median"
+        )
+
+    # COUNT_DISTINCTISH uses HyperLogLog: ours is P=14 with MurmurHash64A,
+    # Redis's is P=8 with FNV, so estimates diverge at larger cardinalities.
+    # Only tiny cardinalities, where both estimate exactly, are compared here.
+    # Functional testing is covered in integration/test_non_vector.py.
+    def test_count_distinctish_close_doubles(self, key_type, dialect, vector_data_type):
+        """Doubles that differ beyond 12 significant digits stay distinct."""
+        self.setup_data("sortable numbers", key_type)
+        self.check(dialect,
+            f"ft.aggregate {key_type}_idx1 * "
+            f"load 2 @n2 @t3 "
+            f"apply 1+(@n2>0)*0.0000000000001 as close "
+            f"groupby 1 @t3 "
+            f"reduce count_distinctish 1 @close as approx "
+            f"reduce count_distinct 1 @close as exact"
+        )

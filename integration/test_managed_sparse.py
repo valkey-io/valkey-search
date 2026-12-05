@@ -57,6 +57,19 @@ class TestManagedSparse(ValkeySearchTestCaseBase):
             "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2",
         )
 
+    def test_sparse_vector_metrics(self):
+        """INFO counts sparse fields and their ingestion alongside dense vectors."""
+        client = self.server.get_new_client()
+        client.execute_command("CONFIG", "SET", "search.info-developer-visible", "yes")
+        before = client.info("SEARCH")
+        self.setup_index(client)
+        client.hset("doc:1", "s", sparse([(7, 1)]))
+        waiters.wait_for_true(lambda: len(search(client, sparse([(7, 1)]))) == 1)
+        after = client.info("SEARCH")
+        for metric, delta in [("search_number_of_vector_attributes", 2),
+                              ("search_ingest_field_vector", 1)]:
+            assert int(after[metric]) == int(before.get(metric, 0)) + delta
+
     def test_mutations_filters_and_reload(self):
         """Updates/deletes remove old postings; RDB rebuild preserves results."""
         client = self.server.get_new_client()

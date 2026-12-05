@@ -65,8 +65,10 @@ WINDOW limits contributions per arm, not necessarily the underlying scan work.
 ## Compatibility
 
 This implementation targets Valkey 9.1 or later. Sparse fields support HASH
-input and KNN queries. The stored schema uses a new protobuf field type;
-restore it only on nodes running a module that supports SPARSE.
+input and KNN queries. The stored schema uses a new protobuf field type and
+declares a minimum module version of 1.3.0. This version check
+cannot distinguish builds with the same version number. Verify SPARSE support
+on every primary and replica before creating or restoring a sparse schema.
 
 Use RDB snapshots or AOF with `aof-use-rdb-preamble yes`. Schema metadata lives
 in module RDB auxiliary sections: rewriting a pure AOF with the preamble disabled

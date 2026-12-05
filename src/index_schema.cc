@@ -878,6 +878,7 @@ bool IndexSchema::ProcessAttributeMutation(ValkeyModuleCtx *ctx,
         case indexes::IndexerType::kVector:
         case indexes::IndexerType::kHNSW:
         case indexes::IndexerType::kFlat:
+        case indexes::IndexerType::kSparse:
           Metrics::GetStats().ingest_field_vector++;
           break;
         case indexes::IndexerType::kNumeric:
@@ -1271,9 +1272,8 @@ int IndexSchema::GetVectorAttributeCount() const {
   return std::count_if(attributes_.begin(), attributes_.end(),
                        [](const auto &attr) {
                          auto type = attr.second.GetIndex()->GetIndexerType();
-                         return type == indexes::IndexerType::kVector ||
-                                type == indexes::IndexerType::kHNSW ||
-                                type == indexes::IndexerType::kFlat;
+                         return indexes::IsVectorIndex(type) ||
+                                type == indexes::IndexerType::kSparse;
                        });
 }
 
@@ -2488,6 +2488,11 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
   bool has_text_index = false;
   bool has_low_precision_vector = false;
   for (const auto &attr : unpacked->attributes()) {
+    // Older readers do not recognize the sparse index oneof and would see
+    // an attribute with no index type.
+    if (attr.index().has_sparse_index()) {
+      return kRelease13;
+    }
     if (attr.index().has_text_index()) {
       has_text_index = true;
     }

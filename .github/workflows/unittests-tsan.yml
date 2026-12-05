@@ -24,6 +24,9 @@ concurrency:
 jobs:
   cmake-tests:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
 
     steps:
     # Checkout the code from the repository
@@ -46,6 +49,11 @@ jobs:
         restore-keys: |
           ccache-unittests-tsan-
 
+    # The image's own mmap_rnd_bits=28 no longer applies on ubuntu-26.04, and GCC 13's TSAN aborts at the kernel default.
+    - name: Limit mmap randomization for TSAN
+      run: |
+        sudo sysctl vm.mmap_rnd_bits
+        sudo sysctl -w vm.mmap_rnd_bits=28
 
     - name: Run Tests TSAN
       id: test-run
@@ -56,7 +64,7 @@ jobs:
           --mount type=bind,source="$(pwd)/test-results",target=/workspace/test-results \
           -v "$(pwd):/workspace" \
           -e CCACHE_DIR=/workspace/.ccache \
-          -e CCACHE_MAXSIZE=1G \
+          -e CCACHE_MAXSIZE=2G \
           --user "ubuntu:ubuntu" \
           presubmit-image \
           sudo -E ci/build_ubuntu.sh --run-tests --tsan --unittest-output=/workspace/test-results
@@ -67,6 +75,13 @@ jobs:
       with:
         path: .ccache
         key: ccache-unittests-tsan-${{ github.sha }}
+
+    - name: Prune superseded ccache
+      if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: ci/prune_ccache.sh ccache-unittests-tsan-
 
     - name: Update Test Results Permissions
       if: always()

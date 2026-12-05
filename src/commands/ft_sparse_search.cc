@@ -65,7 +65,7 @@ absl::Status SearchPacked(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
     lists.push_back({absl::string_view(data, length), weight});
   }
 
-  // ponytail: DMA views require synchronous main-thread execution. Background
+  // DMA views require synchronous main-thread execution. Background
   // search would need an index-owned immutable snapshot, not borrowed key data.
   auto hits = query::SparseSearch(lists, k);
   if (!hits.ok()) {

@@ -1866,10 +1866,12 @@ absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
   if (auto *sparse = dynamic_cast<indexes::Sparse *>(index)) {
     QueryContext query_ctx(*parameters.index_schema,
                            indexes::scoring::GetScorer(parameters.scorer));
+    // Sparse postings establish vector overlap only. Text predicates must
+    // still be evaluated for each candidate, including children of an AND.
     indexes::PrefilterEvaluator evaluator(
         query_ctx, parameters.filter_parse_results.query_operations,
-        *parameters.index_schema);
-    auto filter = [&](const InternedStringPtr &key) {
+        *parameters.index_schema, /*source_resolves_text=*/false);
+    auto filter = [&](const InternedStringPtr &key) -> bool {
       if (parameters.inkeys && !parameters.inkeys->contains(key->Str())) {
         return false;
       }

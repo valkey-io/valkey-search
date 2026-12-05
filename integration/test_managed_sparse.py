@@ -97,6 +97,21 @@ class TestManagedSparse(ValkeySearchTestCaseBase):
         client.hdel("doc:c", "s")
         waiters.wait_for_true(lambda: search(client, q) == [], timeout=10)
 
+    def test_postings_check_text_inside_and(self):
+        """A matching tag cannot admit the highest score if its text differs."""
+        client = self.server.get_new_client()
+        client.execute_command(
+            "FT.CREATE", "idx", "ON", "HASH", "SCHEMA",
+            "s", "SPARSE", "region", "TAG", "title", "TEXT")
+        for i in range(4):
+            client.hset(f"doc:{i}", mapping={
+                "s": sparse([(1, i + 1)]), "region": "east",
+                "title": "repair" if i < 3 else "delivery"})
+        query = sparse([(1, 1)])
+        waiters.wait_for_true(lambda: len(search(client, query)) == 4, timeout=10)
+        assert search(client, query, 1, "@region:{east} @title:repair") == [
+            (b"doc:2", -3)]
+
     def test_validation_and_invalid_update(self):
         """Malformed query values fail and invalid updates disappear."""
         client = self.server.get_new_client()

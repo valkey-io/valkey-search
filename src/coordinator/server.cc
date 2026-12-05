@@ -153,11 +153,11 @@ class RemoteResponderSearch : public query::SearchParameters {
   }
 
  private:
-  // Reports shard results, preserving validation failures even when partial
-  // results are allowed; malformed sparse input cannot become empty success.
+  // Forward sparse errors, including score overflow, to the coordinator.
+  // Only the coordinator knows whether other shards can supply partial hits.
   void QueryCompleteImpl() {
-    if (!search_result.status.ok() && (!enable_partial_results || multi_arm ||
-                                       sparse_query_validation_failed)) {
+    if (!search_result.status.ok() &&
+        (!enable_partial_results || multi_arm || is_sparse_query)) {
       (*on_done)(ToGrpcStatus(search_result.status));
       RecordSearchMetrics(true, std::move(latency_sample));
       return;

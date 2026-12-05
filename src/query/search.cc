@@ -2161,10 +2161,10 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
     if (vector_index->GetIndexerType() == indexes::IndexerType::kSparse) {
       // Validate even when INKEYS is empty. No shard can turn malformed
       // command input into a successful (possibly partial) result.
+      parameters.is_sparse_query = true;
       auto decoded = indexes::Sparse::Decode(
           parameters.query, parameters.cancellation_token.get());
       if (!decoded.ok()) {
-        parameters.sparse_query_validation_failed = true;
         return decoded.status();
       }
       parameters.sparse_query = std::move(*decoded);

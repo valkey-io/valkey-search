@@ -113,9 +113,7 @@ struct SearchPartitionResultsTracker {
   std::atomic_bool consistency_failed{false};
   std::atomic<size_t> accumulated_total_count{0};
   std::atomic_bool has_successful_node{false};  // Whether any node succeeded
-  std::atomic_bool has_node_error{false};       // Whether any node failed
-  absl::Status first_node_error
-      ABSL_GUARDED_BY(mutex);  // First error encountered
+  absl::Status node_error ABSL_GUARDED_BY(mutex);
 
   // Silent mode (FT.HYBRID multi-arm fanout): when meta_tracker_ is set, the
   // destructor reports this arm's merged result to the meta-tracker instead of
@@ -131,15 +129,25 @@ struct SearchPartitionResultsTracker {
         outstanding_requests(outstanding_requests),
         parameters(std::move(parameters)) {}
 
+  // Invalid sparse inputs and scores invalidate the whole ranking, even if
+  // another shard succeeded or a transport failure arrived first.
+  bool IsSparseError(const absl::Status &status) const {
+    return order.sparse && absl::IsInvalidArgument(status);
+  }
+
+  // Local and remote responders use the same error precedence.
+  void RecordError(const absl::Status &status)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+    if (node_error.ok() || IsSparseError(status)) {
+      node_error = status;
+    }
+  }
+
   void HandleResponse(coordinator::SearchIndexPartitionResponse &response,
                       const std::string &address, const grpc::Status &status) {
     if (!status.ok()) {
       absl::MutexLock lock(&mutex);
-      // Store first error for partial results disabled case
-      if (!has_node_error.load()) {
-        has_node_error.store(true);
-        first_node_error = ToAbslStatus(status);
-      }
+      RecordError(ToAbslStatus(status));
       if (parameters->enable_consistency &&
           status.error_code() == grpc::FAILED_PRECONDITION) {
         consistency_failed.store(true);
@@ -239,12 +247,10 @@ struct SearchPartitionResultsTracker {
     if (consistency_failed) {
       // Consistency failures always take precedence
       status = absl::FailedPreconditionError(kFailedPreconditionMsg);
-    } else if (has_node_error.load() && (!parameters->enable_partial_results ||
-                                         !has_successful_node.load())) {
-      // Use first error when:
-      // - Partial results disabled (any error fails the operation), OR
-      // - Partial results enabled but no nodes succeeded (all failed)
-      status = first_node_error;
+    } else if (!node_error.ok() &&
+               (!parameters->enable_partial_results ||
+                !has_successful_node.load() || IsSparseError(node_error))) {
+      status = node_error;
     } else {
       // No errors detected - success case
       std::vector<indexes::Neighbor> neighbors;
@@ -324,13 +330,9 @@ class LocalResponderSearch : public query::SearchParameters {
       tracker->AddResults(search_result.neighbors);
       tracker->AddTotalCount(search_result.total_count);
     } else {
-      // Store first error for partial results disabled case
       {
         absl::MutexLock lock(&tracker->mutex);
-        if (!tracker->has_node_error.load()) {
-          tracker->has_node_error.store(true);
-          tracker->first_node_error = search_result.status;
-        }
+        tracker->RecordError(search_result.status);
       }
       // Only add results if partial results are enabled
       if (enable_partial_results) {

@@ -5,6 +5,7 @@ import random
 import struct
 
 import pytest
+from utils import find_local_key
 from valkey.exceptions import ResponseError
 from valkey_search_test_case import ValkeySearchClusterTestCase, ValkeySearchTestCaseBase
 from valkeytestframework.conftest import resource_port_tracker
@@ -247,6 +248,29 @@ class TestManagedSparseCluster(ValkeySearchClusterTestCase):
         for partial in ("yes", "no"):
             client.config_set("search.enable-partial-results", partial)
             check_malformed_queries(client)
+
+    def test_overflow_is_not_a_partial_result(self):
+        """One overflowing shard invalidates KNN and RRF even with healthy peers."""
+        nodes = [self.client_for_primary(i) for i in range(self.CLUSTER_SIZE)]
+        nodes[0].execute_command(
+            "FT.CREATE", "idx", "ON", "HASH", "SCHEMA", "s", "SPARSE")
+        for i, node in enumerate(nodes):
+            node.hset(find_local_key(node), "s", sparse([(1, 1e20 if i == 0 else 1)]))
+        safe = sparse([(1, 1)])
+        waiters.wait_for_true(lambda: all(len(search(n, safe)) == len(nodes)
+                                          for n in nodes), timeout=15)
+        overflow = sparse([(1, 1e20)])
+        for partial in ("yes", "no"):
+            for node in nodes:
+                node.config_set("search.enable-partial-results", partial)
+            for node in nodes:
+                with pytest.raises(ResponseError, match="exceeds FLOAT32"):
+                    search(node, overflow)
+                with pytest.raises(ResponseError, match="exceeds FLOAT32"):
+                    node.execute_command(
+                        "FT.HYBRID", "idx", "SEARCH", "*", "VSIM", "@s", "$q",
+                        "KNN", 2, "K", 3, "COMBINE", "RRF", 0,
+                        "PARAMS", 2, "q", overflow)
 
     def test_filtered_global_topk_after_updates(self):
         """All three coordinators return the same filtered top-K after HASH mutations."""

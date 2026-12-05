@@ -33,7 +33,8 @@ Unfiltered searches also use postings. Both select top-K with a bounded heap
 and return only documents with nonzero-weight overlap. Accumulation uses double precision in increasing dimension order;
 the existing query pipeline represents the final distance as FLOAT32. Distance
 is **negative dot product**, sorted ascending with key-ascending ties. Overflow
-outside FLOAT32 is an error. This is exact retrieval for that declared ranking
+outside FLOAT32 is an error even if other shards succeed and partial results
+are enabled. This is exact retrieval for that declared ranking
 contract; it is not WAND, ANN or a quantized/pruned search algorithm.
 
 Queries use the existing reader thread pool and cancellation token. Index

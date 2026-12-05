@@ -252,7 +252,7 @@ struct SearchParameters {
   // The executing shard retains the decoded query for planning, scoring and
   // rescoring documents mutated before reply.
   std::vector<indexes::Sparse::Entry> sparse_query;
-  bool sparse_query_validation_failed{false};
+  bool is_sparse_query{false};
   uint32_t dialect{kDialect};
   uint32_t db_num_{0};
   bool local_only{false};

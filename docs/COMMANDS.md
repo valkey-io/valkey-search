@@ -8,3 +8,4 @@
 - [`FT.INFO`](commands/ft.info.md)
 - [`FT._LIST`](commands/ft._list.md)
 - [`FT.SEARCH`](commands/ft.search.md)
+- [`FT.SPARSESEARCH` and `FT.SPARSESEARCHBIN`](packed_sparse_search.md)

@@ -10,3 +10,4 @@ The command reference lives in [docs/COMMANDS.md](docs/COMMANDS.md), with one pa
 - [`FT.INFO`](docs/commands/ft.info.md)
 - [`FT._LIST`](docs/commands/ft._list.md)
 - [`FT.SEARCH`](docs/commands/ft.search.md)
+- [`FT.SPARSESEARCH` and `FT.SPARSESEARCHBIN`](docs/packed_sparse_search.md)

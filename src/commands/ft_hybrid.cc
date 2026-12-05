@@ -474,9 +474,9 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
         continue;
       }
       if (can_recompute_distance) {
-        auto distance = query::RecomputeKnnDistance(
-            attribute_data_type, records, *arm, *vector_identifier[i],
-            vector_index);
+        auto distance =
+            query::RecomputeKnnDistance(attribute_data_type, records, *arm,
+                                        *vector_identifier[i], vector_index);
         if (!distance.ok()) {
           // Missing or unusable current vector: no current distance.
           drop[j] = 1;

@@ -101,7 +101,7 @@ The Search architecture relies on having identical index definitions distributed
 
 On top of the eventual consistency machinery the individual commands also perform additional consistency checks on the involved index, typically retrying operations until consistency is achieved or a timeout occurs, terminating the command with a consistency error message.
 
-The metadata mutation commands (`FT.CREATE` and `FT.DROPINDEX`) use the consistency machinery described above. The commands operate by mutating the local copy of the metadata and then triggering the convergence protocol. If convergence cannot be achieved within a bounded period of time the command is terminated with an error. No attempt is made to undo any failed metadata mutation. The most likely cause of failure is a shard-down or network partition situation.
+The metadata mutation commands (`FT.CREATE` and `FT.DROPINDEX`) use the consistency machinery described above. The commands operate by mutating the local copy of the metadata and then triggering the convergence protocol. Their consistency check also carries the sending node's id and metadata version, so a node that missed the broadcast fetches the new metadata as soon as the check reaches it, or once its writes are no longer paused. Nodes on older versions, and nodes whose fetches keep failing, wait for the periodic broadcast. If convergence cannot be achieved within a bounded period of time the command is terminated with an error. No attempt is made to undo any failed metadata mutation. The most likely cause of failure is a shard-down or network partition situation.
 
 The `FT.INFO` command has options that allow aggregation of index statistics and status across the cluster.
 

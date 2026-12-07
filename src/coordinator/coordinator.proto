@@ -308,6 +308,10 @@ message InfoIndexPartitionRequest {
   bool require_consistency = 3;
   IndexFingerprintVersion index_fingerprint_version = 4;
   uint64 slot_fingerprint = 5;
+  // Set by FT.CREATE and FT.DROPINDEX checks. A receiver that is behind
+  // fetches from the sender, in case it missed the sender's broadcast.
+  string sender_node_id = 6;
+  GlobalMetadataVersionHeader sender_version_header = 7;
 }
 
 enum FanoutErrorType {

@@ -178,3 +178,35 @@ class TestFTDropindexConsistency(ValkeySearchClusterTestCaseDebugMode):
         assert dropindex_result == b"OK"
         pause_handle_cluster_message_round_count = int(node1.info("SEARCH")["search_pause_handle_cluster_message_round_count"])
         assert pause_handle_cluster_message_round_count > 0
+
+    def test_dropindex_with_lost_metadata_broadcast(self):
+        node0: Valkey = self.new_client_for_primary(0)
+        node1: Valkey = self.new_client_for_primary(1)
+        index_name = "index1"
+        assert node0.execute_command(
+            "FT.CREATE", index_name,
+            "ON", "HASH",
+            "PREFIX", "1", "doc:",
+            "SCHEMA", "price", "NUMERIC"
+        ) == b"OK"
+        assert index_name.encode() in node1.execute_command("FT._LIST")
+        node1_id = node1.execute_command("CLUSTER", "MYID")
+        reconciled_before = node1.info("SEARCH")[
+            "search_coordinator_metadata_reconciliation_completed_count"]
+
+        # Same pipeline, so the bus link to node1 is still down when
+        # FT.DROPINDEX broadcasts and node1 never hears of the drop. The
+        # short check timeout keeps the periodic resend from rescuing it.
+        node0.execute_command(
+            "CONFIG", "SET", "search.ft-info-timeout-ms", "500")
+        pipe = node0.pipeline(transaction=False)
+        pipe.execute_command("DEBUG", "CLUSTERLINK", "KILL", "to", node1_id)
+        pipe.execute_command("FT.DROPINDEX", index_name)
+        kill_result, drop_result = pipe.execute(raise_on_error=False)
+
+        assert kill_result == b"OK"
+        assert drop_result == b"OK", f"FT.DROPINDEX failed: {drop_result}"
+        assert index_name.encode() not in node1.execute_command("FT._LIST")
+        assert node1.info("SEARCH")[
+            "search_coordinator_metadata_reconciliation_completed_count"
+        ] > reconciled_before

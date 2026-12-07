@@ -140,6 +140,14 @@ class MetadataManager {
       ValkeyModuleCtx *ctx, const char *sender_id,
       std::unique_ptr<GlobalMetadataVersionHeader> header);
 
+  // Adds this node's id and version header to a consistency check request.
+  void AddSenderVersion(InfoIndexPartitionRequest &request);
+
+  // Fetches from the sender of a consistency check if its version header is
+  // newer than ours, so a node that missed the sender's broadcast catches up
+  // while the check is still waiting.
+  void HandleSenderVersion(const InfoIndexPartitionRequest &request);
+
   absl::Status ReconcileMetadata(const GlobalMetadata &proposed,
                                  absl::string_view source,
                                  bool trigger_callbacks = true,
@@ -187,6 +195,16 @@ class MetadataManager {
   absl::StatusOr<const GlobalMetadataEntry *> GetEntry(
       absl::string_view type_name, const ObjName &obj_name) const;
 
+  // Fetches the sender's metadata if its header is newer than ours or
+  // conflicts with it, unless the same header is already being fetched from
+  // that sender. skip_if_fetched is for check rounds, which resend one header
+  // many times: they also skip older headers, and refetch a header only after
+  // it failed (up to kMaxCheckFetchFailures times), or after a write pause
+  // deferred it and writes have resumed.
+  void FetchIfNewer(ValkeyModuleCtx *ctx, const std::string &sender_id,
+                    const GlobalMetadataVersionHeader &header,
+                    bool skip_if_fetched);
+
   void ReplicateFTInternalUpdate(
       const coordinator::GlobalMetadataEntry &entry,
       const coordinator::GlobalMetadataVersionHeader &header,
@@ -197,6 +215,26 @@ class MetadataManager {
   vmsdk::MainThreadAccessGuard<bool> is_loading_ = false;
   vmsdk::MainThreadAccessGuard<absl::flat_hash_map<std::string, RegisteredType>>
       registered_types_;
+  // Last fetch per sender node id. The broadcast and the first check round
+  // of one FT.CREATE arrive together, and a check that lost a concurrent
+  // FT.CREATE resends a header nobody holds every round; this keeps each to
+  // one fetch. One small entry per node id ever seen.
+  struct SenderFetch {
+    uint64_t version;
+    uint64_t fingerprint;
+    bool in_flight = false;
+    int failures = 0;
+    // Fetched while writes were paused, so nothing was applied.
+    bool deferred = false;
+    bool operator==(const SenderFetch &other) const {
+      return version == other.version && fingerprint == other.fingerprint;
+    }
+  };
+  vmsdk::MainThreadAccessGuard<absl::flat_hash_map<std::string, SenderFetch>>
+      sender_fetches_;
+  // Each fetch already retries inside gRPC before it counts as failed. Past
+  // this, check rounds stop fetching and the periodic broadcast retries.
+  static constexpr int kMaxCheckFetchFailures = 3;
   coordinator::ClientPool &client_pool_;
   vmsdk::UniqueValkeyDetachedThreadSafeContext detached_ctx_;
   std::atomic_int64_t last_healthy_metadata_millis_{0};

@@ -37,6 +37,8 @@ class TestAggregateHybridDistance(ValkeySearchTestCaseBase):
             "FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:",
             "SCHEMA",
             "title", "TEXT",
+            # Field names that spell a PARAMS clause inside a LOAD.
+            "PARAMS", "TAG", "2", "TAG", "alias", "TAG", "wrong", "TAG",
             "vec", "VECTOR", "HNSW", "6",
             "TYPE", "FLOAT32", "DIM", "3", "DISTANCE_METRIC", "L2",
         ) == b"OK"
@@ -151,3 +153,61 @@ class TestAggregateHybridDistance(ValkeySearchTestCaseBase):
 
         with pytest.raises(ResponseError, match="Parameter alias not found"):
             aggregate("LOAD", "1", "@__key", params=())
+
+    def test_param_alias_ignores_params_inside_clause_arguments(self):
+        """A field named PARAMS inside a clause is not the PARAMS clause.
+
+        Taking it for one rebinds the alias: to `wrong`, which leaves the
+        distance column unnamed for FILTER, or to `__key`, which collides with
+        the key column. Every pipeline must behave as the literal `AS mydist`.
+        """
+        client: Valkey = self.server.get_new_client()
+        self._populate(client)
+
+        def run(literal, stages, params_first):
+            params = (["PARAMS", "2", "q", self.QUERY_VECTOR] if literal else
+                      ["PARAMS", "4", "q", self.QUERY_VECTOR,
+                       "alias", "mydist"])
+            query = f"*=>[KNN 4 @vec $q AS {'mydist' if literal else '$alias'}]"
+            try:
+                reply = client.execute_command(
+                    "FT.AGGREGATE", "idx", query,
+                    *(params if params_first else []), *stages,
+                    *([] if params_first else params),
+                    *([] if "DIALECT" in stages else ["DIALECT", "2"]))
+            except ResponseError as e:
+                return str(e)
+            if "WITHCURSOR" in stages:
+                # Only the first page is comparable: the cursor id differs.
+                reply, cursor = reply
+                client.execute_command("FT.CURSOR", "DEL", "idx", cursor)
+            return sorted(reply[1:], key=repr)
+
+        pipelines = [
+            ("LOAD", "4", "PARAMS", "2", "alias", "wrong",
+             "FILTER", "@mydist < 2"),
+            ("LOAD", "4", "PARAMS", "2", "alias", "__key"),
+            # Each clause is skipped by its arity, so PARAMS still follows.
+            ("LOAD", "1", "@__key", "APPLY", "@mydist * 2", "AS", "dbl",
+             "GROUPBY", "1", "@dbl", "REDUCE", "COUNT", "0", "AS", "c",
+             "SORTBY", "2", "@dbl", "DESC", "MAX", "3", "LIMIT", "0", "2"),
+            # Flags and one-argument clauses ahead of PARAMS.
+            ("DIALECT", "2", "TIMEOUT", "5000", "SLOP", "1", "INORDER",
+             "VERBATIM", "SCORER", "BM25STD", "ADDSCORES",
+             "FILTER", "@mydist < 2"),
+            # `LOAD *` takes no count, and a later LOAD can still hold a decoy.
+            ("LOAD", "*", "LOAD", "4", "PARAMS", "2", "alias", "wrong",
+             "FILTER", "@mydist < 2"),
+            # A reducer without AS must not take PARAMS for its alias.
+            ("LOAD", "4", "PARAMS", "2", "alias", "wrong",
+             "GROUPBY", "1", "@mydist", "REDUCE", "COUNT", "0",
+             "REDUCE", "SUM", "1", "@mydist"),
+            ("LOAD", "2", "@__key", "@mydist", "SORTBY", "2", "@mydist", "ASC",
+             "WITHCURSOR", "COUNT", "2", "MAXIDLE", "10000"),
+        ]
+        for stages in pipelines:
+            for params_first in (True, False):
+                expected = run(True, stages, params_first)
+                assert isinstance(expected, list) and expected
+                assert run(False, stages, params_first) == expected
+        assert len(run(False, pipelines[0], True)) == 2

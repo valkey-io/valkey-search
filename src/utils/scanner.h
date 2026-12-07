@@ -272,7 +272,28 @@ class Scanner {
 #else
     absl::string_view s(sv_);
     s.remove_prefix(pos_);
-    std::string null_terminated(s);
+    // Copy only the span strtod can consume, not the whole remaining input:
+    // copying the tail on every call made long expressions quadratic.
+    size_t n = 0;
+    while (n < s.size() && std::isspace(static_cast<unsigned char>(s[n]))) {
+      ++n;
+    }
+    if (n < s.size() && (s[n] == '+' || s[n] == '-')) {
+      ++n;
+    }
+    while (n < s.size()) {
+      const char c = s[n];
+      const char prev = n > 0 ? s[n - 1] : '\0';
+      if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' ||
+          c == '(' || c == ')' || c == '_' ||
+          ((c == '+' || c == '-') &&
+           (prev == 'e' || prev == 'E' || prev == 'p' || prev == 'P'))) {
+        ++n;
+      } else {
+        break;
+      }
+    }
+    std::string null_terminated(s.substr(0, n));
     char* scanned{nullptr};
     d = std::strtod(null_terminated.data(), &scanned);
     if (scanned == null_terminated.data()) {

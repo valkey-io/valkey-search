@@ -6,9 +6,12 @@
 
 #include "src/utils/scanner.h"
 
+#include <cmath>
 #include <string>
 #include <vector>
 
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "gtest/gtest.h"
 
 namespace valkey_search {
@@ -566,6 +569,43 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<StrictDrainCase>& info) {
       return info.param.name;
     });
+
+TEST(ScannerPopDoubleTest, ParsesNumberAndStopsAtOperator) {
+  struct Case {
+    std::string input;
+    double value;
+    size_t pos;
+  };
+  for (const auto& c : std::vector<Case>{{"1+1", 1.0, 1},
+                                         {" -2.5e+3)", -2500.0, 8},
+                                         {"0x1p+3+2", 8.0, 6},
+                                         {"7_", 7.0, 1},
+                                         {"inf*2", HUGE_VAL, 3}}) {
+    Scanner s(c.input);
+    auto d = s.PopDouble();
+    ASSERT_TRUE(d.has_value()) << c.input;
+    EXPECT_EQ(*d, c.value) << c.input;
+    EXPECT_EQ(s.GetPosition(), c.pos) << c.input;
+  }
+  Scanner bad("abc");
+  EXPECT_FALSE(bad.PopDouble().has_value());
+}
+
+// Each PopDouble call used to copy the whole remaining input, so a long
+// "1+1+...+1" expression was quadratic. Parsing 400k numbers must stay fast.
+TEST(ScannerPopDoubleTest, LongChainIsLinear) {
+  std::string chain = "1";
+  for (int i = 1; i < 400000; ++i) chain += "+1";
+  Scanner s(chain);
+  auto start = absl::Now();
+  size_t count = 0;
+  while (auto d = s.PopDouble()) {
+    ++count;
+    s.SkipWhiteSpacePopByte('+');
+  }
+  EXPECT_EQ(count, 400000u);
+  EXPECT_LT(absl::Now() - start, absl::Seconds(1));
+}
 
 }  // namespace utils
 }  // namespace valkey_search

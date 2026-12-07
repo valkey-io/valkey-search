@@ -9,7 +9,6 @@ import logging
 import os
 import socket
 import tempfile
-import warnings
 from pathlib import Path
 import pytest
 
@@ -103,10 +102,10 @@ class SafePortTracker(object):
             + cls.SEARCH_COORDINATOR_PORT_OFFSET
         )
         if highest_port >= ephemeral_floor:
-            warnings.warn(
+            raise RuntimeError(
                 f"Coordinator ports reach {highest_port}, inside the ephemeral range "
                 f"starting at {ephemeral_floor} ({cls.EPHEMERAL_PORT_RANGE_FILE}); "
-                "tests may flake on port collisions. Raise the range floor with "
+                "raise the range floor with "
                 "`sysctl -w net.ipv4.ip_local_port_range=\"32768 60999\"`, or in "
                 "Docker `--sysctl net.ipv4.ip_local_port_range=\"32768 60999\"`."
             )

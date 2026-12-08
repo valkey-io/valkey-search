@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -132,7 +133,11 @@ TEST_P(EntryOperationTest, TestEntryOperations) {
           callbacks_tracker.push_back(std::move(callback_result));
           return type_to_register.status_to_return;
         },
-        [](auto) { return 1; }, type_to_register.encoding_version);
+        [](auto) { return 1; },
+        [](absl::string_view, const google::protobuf::Any&) {
+          return absl::OkStatus();
+        },
+        type_to_register.encoding_version);
   }
   if (test_case.expect_num_broadcasts > 0) {
     EXPECT_CALL(*kMockValkeyModule,
@@ -489,6 +494,12 @@ class MetadataManagerReconciliationTest
   std::unique_ptr<MockClientPool> mock_client_pool_;
   MetadataManager* test_metadata_manager_;
 
+  // Queues a reconciliation of kV2Metadata over kV1Metadata, runs
+  // before_apply just before the queued main-thread callback, and expects
+  // the callback to apply nothing.
+  void ExpectQueuedReconciliationSkipped(
+      absl::FunctionRef<void(int& context_flags)> before_apply);
+
  protected:
   void SetUp() override {
     ValkeySearchTestWithParam::SetUp();
@@ -596,7 +607,11 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
           });
           return type_to_register.status_to_return;
         },
-        [](auto) { return kModuleVersion; }, type_to_register.encoding_version);
+        [](auto) { return kModuleVersion; },
+        [](absl::string_view, const google::protobuf::Any&) {
+          return absl::OkStatus();
+        },
+        type_to_register.encoding_version);
   }
 
   if (test_case.expect_broadcast && !expect_failure) {
@@ -624,7 +639,7 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
   int sender_coordinator_port = sender_port + 20294;
   std::string sender_coordinator_addr =
       absl::StrCat(sender_ip, ":", sender_coordinator_port);
-  if (test_case.expect_get_cluster_node_info && !expect_failure) {
+  if (test_case.expect_get_cluster_node_info) {
     EXPECT_CALL(
         *kMockValkeyModule,
         GetClusterNodeInfo(&fake_ctx_, testing::StrEq(sender_id), testing::_,
@@ -646,7 +661,7 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
         .Times(0);
   }
 
-  if (test_case.expect_reconcile && !expect_failure) {
+  if (test_case.expect_reconcile) {
     auto mock_client = std::make_shared<MockClient>();
     EXPECT_CALL(*mock_client_pool_,
                 GetClient(testing::StrEq(sender_coordinator_addr)))
@@ -662,33 +677,27 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
         });
   }
 
-  if (!test_case.expected_callbacks.empty() && !expect_failure) {
+  if (!test_case.expected_callbacks.empty()) {
+    // A failed callback aborts reconciliation before FT.INTERNAL_UPDATE.
     EXPECT_CALL(*kMockValkeyModule,
                 Call(testing::_, testing::StrEq("FT.INTERNAL_UPDATE"),
                      testing::StrEq("!Kcbb"), testing::_, testing::_,
                      testing::_, testing::_, testing::_))
-        .Times(test_case.expected_callbacks.size());
+        .Times(expect_failure ? 0 : test_case.expected_callbacks.size());
   }
   std::string payload = proposed_metadata.version_header().SerializeAsString();
-
-  if (expect_failure) {
-    // Expect the process to crash when callback fails
-    VMSDK_ASSERT_DEATH(
-        {
-          test_metadata_manager_->HandleClusterMessage(
-              &fake_ctx_, sender_id.c_str(),
-              kMetadataBroadcastClusterMessageReceiverId,
-              reinterpret_cast<const unsigned char*>(payload.c_str()),
-              payload.length());
-        },
-        "");
-    return;
-  }
 
   test_metadata_manager_->HandleClusterMessage(
       &fake_ctx_, sender_id.c_str(), kMetadataBroadcastClusterMessageReceiverId,
       reinterpret_cast<const unsigned char*>(payload.c_str()),
       payload.length());
+
+  if (expect_failure) {
+    // A failed callback is logged and rejects the proposed metadata; the
+    // existing metadata must be left unchanged.
+    EXPECT_THAT(callbacks_tracker, testing::UnorderedElementsAreArray(
+                                       test_case.expected_callbacks));
+  }
 
   auto actual_metadata = test_metadata_manager_->GetGlobalMetadata();
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
@@ -1630,8 +1639,8 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.test_name;
     });
 
-TEST_F(MetadataManagerReconciliationTest,
-       SkipsQueuedReconciliationAfterDemotion) {
+void MetadataManagerReconciliationTest::ExpectQueuedReconciliationSkipped(
+    absl::FunctionRef<void(int& context_flags)> before_apply) {
   GlobalMetadata existing_metadata;
   GlobalMetadata proposed_metadata;
   ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
@@ -1664,7 +1673,11 @@ TEST_F(MetadataManagerReconciliationTest,
         callback_called = true;
         return absl::OkStatus();
       },
-      [](auto) { return kModuleVersion; }, vmsdk::ValkeyVersion{0, 0, 1});
+      [](auto) { return kModuleVersion; },
+      [](absl::string_view, const google::protobuf::Any&) {
+        return absl::OkStatus();
+      },
+      vmsdk::ValkeyVersion{0, 0, 1});
 
   int context_flags = 0;
   ON_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
@@ -1721,12 +1734,26 @@ TEST_F(MetadataManagerReconciliationTest,
   callback_thread.join();
 
   ASSERT_NE(pending_callback, nullptr);
-  context_flags = VALKEYMODULE_CTX_FLAGS_SLAVE;
+  before_apply(context_flags);
   pending_callback(pending_data);
 
   EXPECT_FALSE(callback_called);
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
       *test_metadata_manager_->GetGlobalMetadata(), existing_metadata));
+}
+
+TEST_F(MetadataManagerReconciliationTest,
+       SkipsQueuedReconciliationAfterDemotion) {
+  ExpectQueuedReconciliationSkipped(
+      [](int& context_flags) { context_flags = VALKEYMODULE_CTX_FLAGS_SLAVE; });
+}
+
+TEST_F(MetadataManagerReconciliationTest,
+       SkipsQueuedReconciliationWhileWritesPaused) {
+  ExpectQueuedReconciliationSkipped([](int&) {
+    EXPECT_CALL(*kMockValkeyModule, AvoidReplicaTraffic())
+        .WillOnce(testing::Return(1));
+  });
 }
 
 class MetadataManagerTest : public vmsdk::ValkeyTest {
@@ -1752,6 +1779,28 @@ class MetadataManagerTest : public vmsdk::ValkeyTest {
     vmsdk::ValkeyTest::TearDown();
   }
 };
+
+TEST_F(MetadataManagerTest, CompatibleMinimumVersionIgnoresHighCounter) {
+  GlobalMetadata proposed_metadata;
+  auto* header = proposed_metadata.mutable_version_header();
+  header->set_top_level_version(kModuleVersion.ToInt() + 1);
+  header->set_top_level_min_version(kModuleVersion.ToInt());
+
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->ReconcileMetadata(proposed_metadata, "test"));
+}
+
+TEST_F(MetadataManagerTest, IncompatibleMinimumVersionIsRejected) {
+  GlobalMetadata proposed_metadata;
+  proposed_metadata.mutable_version_header()->set_top_level_min_version(
+      kModuleVersion.ToInt() + 1);
+
+  EXPECT_FALSE(
+      test_metadata_manager_->ReconcileMetadata(proposed_metadata, "test")
+          .ok());
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
+      *test_metadata_manager_->GetGlobalMetadata(), GlobalMetadata()));
+}
 
 TEST_F(MetadataManagerTest, TestBroadcastMetadata) {
   GlobalMetadata existing_metadata;
@@ -2225,12 +2274,246 @@ TEST_F(MetadataManagerTest, IndexName) {
       }
     }
   }
-  //
-  // Prove that the new code ignores potential extension to within the hash tag
-  //
-  auto obj_name = ObjName::Decode("{1abc}def");
-  EXPECT_EQ("def", obj_name.GetName());
-  EXPECT_EQ(1, obj_name.GetDbNum());
+}
+
+class MetadataManagerValidateTest : public MetadataManagerTest {
+ protected:
+  void SetUp() override {
+    MetadataManagerTest::SetUp();
+    test_metadata_manager_->RegisterType(
+        "my_type",
+        [](const google::protobuf::Any&) -> absl::StatusOr<uint64_t> {
+          return 1234;
+        },
+        [this](const ObjName&, const google::protobuf::Any*, uint64_t,
+               uint32_t) {
+          update_called_ = true;
+          return absl::OkStatus();
+        },
+        [](auto) { return kModuleVersion; },
+        [this](absl::string_view id, const google::protobuf::Any&) {
+          validated_.emplace_back(id);
+          return validate_status_;
+        });
+  }
+
+  static GlobalMetadataEntry EntryWithContent() {
+    GlobalMetadataEntry entry;
+    entry.set_version(1);
+    entry.mutable_content()->PackFrom(GlobalMetadataVersionHeader());
+    return entry;
+  }
+
+  absl::Status Load(absl::string_view id, const GlobalMetadataEntry& entry) {
+    FakeSafeRDB fake_rdb;
+    auto section = std::make_unique<data_model::RDBSection>();
+    section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
+    (*(*section->mutable_global_metadata_contents()
+            ->mutable_type_namespace_map())["my_type"]
+          .mutable_entries())[std::string(id)] = entry;
+    section->set_supplemental_count(0);
+    return test_metadata_manager_->LoadMetadata(
+        fake_ctx, std::move(section), SupplementalContentIter(&fake_rdb, 0));
+  }
+
+  absl::Status validate_status_ = absl::OkStatus();
+  bool update_called_ = false;
+  std::vector<std::string> validated_;
+};
+
+TEST_F(MetadataManagerValidateTest, CreateEntryOnReplicaRejectsInvalidEntry) {
+  validate_status_ = absl::InvalidArgumentError("bad");
+  auto entry = EntryWithContent();
+  GlobalMetadataVersionHeader header;
+  header.set_top_level_version(5);
+
+  auto status = test_metadata_manager_->CreateEntryOnReplica(
+      fake_ctx, "my_type", "{3}idx", &entry, &header);
+
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(validated_, testing::ElementsAre("{3}idx"));
+  EXPECT_FALSE(update_called_);
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
+      *test_metadata_manager_->GetGlobalMetadata(), GlobalMetadata()));
+}
+
+TEST_F(MetadataManagerValidateTest, LoadMetadataRejectsInvalidEntry) {
+  validate_status_ = absl::InvalidArgumentError("bad");
+
+  auto status = Load("idx", EntryWithContent());
+
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(validated_, testing::ElementsAre("idx"));
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
+      *test_metadata_manager_->GetGlobalMetadata(), GlobalMetadata()));
+}
+
+TEST_F(MetadataManagerValidateTest, LoadMetadataDuringReplicationRejects) {
+  validate_status_ = absl::InvalidArgumentError("bad");
+  test_metadata_manager_->OnReplicationLoadStart(fake_ctx);
+
+  EXPECT_EQ(Load("idx", EntryWithContent()).code(),
+            absl::StatusCode::kInvalidArgument);
+  test_metadata_manager_->OnLoadingEnded(fake_ctx);
+
+  // The rejected entry was never staged, so nothing is applied at load end.
+  EXPECT_TRUE(test_metadata_manager_->GetGlobalMetadata()
+                  ->type_namespace_map()
+                  .empty());
+}
+
+TEST_F(MetadataManagerValidateTest, LoadMetadataAcceptsValidEntry) {
+  VMSDK_EXPECT_OK(Load("{2}idx", EntryWithContent()));
+  EXPECT_THAT(validated_, testing::ElementsAre("{2}idx"));
+}
+
+TEST_F(MetadataManagerValidateTest, TombstoneIsNotValidated) {
+  validate_status_ = absl::InvalidArgumentError("bad");
+  GlobalMetadataEntry tombstone;
+  tombstone.set_version(2);
+
+  VMSDK_EXPECT_OK(Load("idx", tombstone));
+  EXPECT_TRUE(validated_.empty());
+}
+
+TEST_F(MetadataManagerTest, Db0NameWithDbTagGetsItsDbNumber) {
+  // A DB 0 name that starts with a tag of digits gets the prefix "{0}".
+  for (std::string name : {"{1}idx", "{0}idx", "{01}idx"}) {
+    std::string encoded = ObjName(0, name).Encode();
+    EXPECT_EQ("{0}" + name, encoded);
+    auto decoded = ObjName::Decode(encoded);
+    EXPECT_EQ(0, decoded.GetDbNum());
+    EXPECT_EQ(name, decoded.GetName());
+  }
+  // Other names keep their ids.
+  EXPECT_EQ("idx", ObjName(0, "idx").Encode());
+  EXPECT_EQ("{a}idx", ObjName(0, "{a}idx").Encode());
+  EXPECT_EQ("idx{1}", ObjName(0, "idx{1}").Encode());
+  EXPECT_EQ("{12-x}idx", ObjName(0, "{12-x}idx").Encode());
+  EXPECT_EQ("{1}idx", ObjName(1, "idx").Encode());
+}
+
+TEST_F(MetadataManagerTest, DecodeReadsOnlyDigitsUpToIntMaxAsDbNumber) {
+  auto decoded = ObjName::Decode("{2147483647}idx");
+  EXPECT_EQ(2147483647, decoded.GetDbNum());
+  EXPECT_EQ("idx", decoded.GetName());
+  // Any other tag is part of a DB 0 name. No Valkey database number is above
+  // INT_MAX.
+  for (std::string id :
+       {std::string("{2147483648}idx"), std::string("{4294967297}idx"),
+        "{" + std::string(30, '9') + "}idx", std::string("{1abc}def"),
+        std::string("{12-x}idx"), std::string("{ 1}idx"),
+        std::string("{+1}idx"), std::string("{-1}idx"), std::string("{}idx"),
+        std::string("{1idx"), std::string("abc{123}def"),
+        std::string("a{1}idx"), std::string("idx{1}")}) {
+    decoded = ObjName::Decode(id);
+    EXPECT_EQ(0, decoded.GetDbNum());
+    EXPECT_EQ(id, decoded.GetName());
+    EXPECT_EQ(id, ObjName(0, id).Encode());
+  }
+}
+
+TEST_F(MetadataManagerTest, CreateEntryOnReplicaTriggersCallbackDuringLoading) {
+  ValkeyModuleCtx* fake_ctx = reinterpret_cast<ValkeyModuleCtx*>(0xBADF00D0);
+  ON_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(testing::_))
+      .WillByDefault(testing::Return(fake_ctx));
+  ON_CALL(*kMockValkeyModule, FreeThreadSafeContext(testing::_))
+      .WillByDefault(testing::Return());
+  ON_CALL(*kMockValkeyModule, GetContextFlags(fake_ctx))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_LOADING));
+
+  ClientPool client_pool{
+      vmsdk::UniqueValkeyDetachedThreadSafeContext(fake_ctx)};
+  MockMetadataManager manager(fake_ctx, client_pool);
+
+  struct CallRecord {
+    uint32_t db_num;
+    std::string name;
+    bool has_content;
+    uint64_t fingerprint;
+    uint32_t version;
+  };
+  std::vector<CallRecord> calls;
+  absl::Status next_status = absl::OkStatus();
+  manager.RegisterType(
+      "my_type", [](const google::protobuf::Any&) { return uint64_t{1}; },
+      [&](const ObjName& obj_name, const google::protobuf::Any* content,
+          uint64_t fingerprint, uint32_t version) {
+        calls.push_back({obj_name.GetDbNum(), std::string(obj_name.GetName()),
+                         content != nullptr, fingerprint, version});
+        return next_status;
+      },
+      [](const google::protobuf::Any&) {
+        return vmsdk::ValkeyVersion(0, 0, 1);
+      },
+      [](absl::string_view, const google::protobuf::Any&) {
+        return absl::OkStatus();
+      });
+
+  const std::string encoded_id = ObjName(0, "cme_idx").Encode();
+  GlobalMetadataVersionHeader header;
+
+  // 1. CREATE during AOF LOADING must invoke the schema callback.
+  GlobalMetadataEntry create_entry;
+  create_entry.set_version(1);
+  create_entry.set_fingerprint(111);
+  create_entry.set_encoding_version(1);
+  create_entry.mutable_content()->set_type_url("type.googleapis.com/FakeType");
+  create_entry.mutable_content()->set_value("schema_v1");
+  header.set_top_level_version(1);
+  VMSDK_EXPECT_OK(manager.CreateEntryOnReplica(fake_ctx, "my_type", encoded_id,
+                                               &create_entry, &header));
+  ASSERT_EQ(calls.size(), 1);
+  EXPECT_EQ(calls[0].db_num, 0);
+  EXPECT_EQ(calls[0].name, "cme_idx");
+  EXPECT_TRUE(calls[0].has_content);
+  EXPECT_EQ(calls[0].fingerprint, 111);
+  EXPECT_EQ(calls[0].version, 1);
+
+  // 2. DROP tombstone during AOF LOADING must invoke callback with nullptr.
+  GlobalMetadataEntry drop_entry;
+  drop_entry.set_version(2);
+  drop_entry.set_fingerprint(0);
+  drop_entry.set_encoding_version(1);
+  header.set_top_level_version(2);
+  VMSDK_EXPECT_OK(manager.CreateEntryOnReplica(fake_ctx, "my_type", encoded_id,
+                                               &drop_entry, &header));
+  ASSERT_EQ(calls.size(), 2);
+  EXPECT_FALSE(calls[1].has_content);
+  EXPECT_EQ(calls[1].version, 2);
+
+  // 3. RE-CREATE during AOF LOADING must invoke callback with new schema.
+  GlobalMetadataEntry recreate_entry;
+  recreate_entry.set_version(3);
+  recreate_entry.set_fingerprint(333);
+  recreate_entry.set_encoding_version(1);
+  recreate_entry.mutable_content()->set_type_url(
+      "type.googleapis.com/FakeType");
+  recreate_entry.mutable_content()->set_value("schema_v3");
+  header.set_top_level_version(3);
+  VMSDK_EXPECT_OK(manager.CreateEntryOnReplica(fake_ctx, "my_type", encoded_id,
+                                               &recreate_entry, &header));
+  ASSERT_EQ(calls.size(), 3);
+  EXPECT_TRUE(calls[2].has_content);
+  EXPECT_EQ(calls[2].fingerprint, 333);
+  EXPECT_EQ(calls[2].version, 3);
+
+  // 4. Callback error during LOADING must propagate without mutating metadata.
+  next_status = absl::InternalError("callback failed");
+  GlobalMetadataEntry bad_entry;
+  bad_entry.set_version(4);
+  bad_entry.set_fingerprint(444);
+  bad_entry.set_encoding_version(1);
+  bad_entry.mutable_content()->set_type_url("type.googleapis.com/FakeType");
+  bad_entry.mutable_content()->set_value("schema_v4");
+  header.set_top_level_version(4);
+  EXPECT_EQ(manager
+                .CreateEntryOnReplica(fake_ctx, "my_type", encoded_id,
+                                      &bad_entry, &header)
+                .code(),
+            absl::StatusCode::kInternal);
+  EXPECT_EQ(manager.GetGlobalMetadata()->version_header().top_level_version(),
+            3);
 }
 
 }  // namespace valkey_search::coordinator

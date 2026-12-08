@@ -69,7 +69,7 @@ int Reply(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
   }
   // Check if operation was cancelled and partial results are disabled
   if (!parameters->enable_partial_results &&
-      parameters->cancellation_token->IsCancelled()) {
+      parameters->cancellation_token.IsCancelled()) {
     ++Metrics::GetStats().query_failed_requests_cnt;
     return ValkeyModule_ReplyWithError(ctx, query::kTimeoutMsg.data());
   }
@@ -149,7 +149,6 @@ absl::Status ExecuteCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   auto status = [&]() -> absl::Status {
     auto &schema_manager = SchemaManager::Instance();
     vmsdk::ArgsIterator itr{argv + 1, argc - 1};
-    parameters->timeout_ms = options::GetDefaultTimeoutMs().GetValue();
     VMSDK_RETURN_IF_ERROR(
         vmsdk::ParseParamValue(itr, parameters->index_schema_name));
 
@@ -159,6 +158,9 @@ absl::Status ExecuteCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
     VMSDK_ASSIGN_OR_RETURN(
         parameters->index_schema,
         schema_manager.GetIndexSchema(db_num, parameters->index_schema_name));
+    parameters->timeout_ms =
+        parameters->index_schema->GetQueryTimeoutMs().value_or(
+            options::GetDefaultTimeoutMs().GetValue());
     VMSDK_RETURN_IF_ERROR(Cmd::ParseAfterIndex(*parameters, itr));
     parameters->cancellation_token =
         cancel::Make(parameters->timeout_ms, nullptr);
@@ -255,6 +257,7 @@ absl::Status QueryCommand::ParseAfterIndex(QueryCommand &cmd,
 
 absl::Status QueryCommand::ExecuteSyncLocal(ValkeyModuleCtx *ctx,
                                             std::unique_ptr<QueryCommand> cmd) {
+  const absl::Time deadline = absl::Now() + absl::Milliseconds(cmd->timeout_ms);
   VMSDK_RETURN_IF_ERROR(query::Search(*cmd, query::SearchMode::kLocal));
   if (!cmd->search_result.status.ok()) {
     ValkeyModule_ReplyWithError(ctx,
@@ -262,7 +265,18 @@ absl::Status QueryCommand::ExecuteSyncLocal(ValkeyModuleCtx *ctx,
     ++Metrics::GetStats().query_failed_requests_cnt;
     return absl::OkStatus();
   }
-  if (!cmd->enable_partial_results && cmd->cancellation_token->IsCancelled()) {
+  if (!cmd->enable_partial_results && cmd->cancellation_token.IsCancelled()) {
+    ValkeyModule_ReplyWithError(ctx, query::kTimeoutMsg.data());
+    ++Metrics::GetStats().query_failed_requests_cnt;
+    return absl::OkStatus();
+  }
+  // SendReply revalidates text predicates against a key's index unlocked,
+  // which is only correct and safe once its in-flight mutation is applied.
+  // A synchronous reply cannot park this query, so block here, bounded by
+  // its timeout.
+  if (cmd->GetContentProcessing() == query::kContentionCheckRequired &&
+      !cmd->index_schema->WaitForContendedKeys(cmd->search_result.neighbors,
+                                               deadline)) {
     ValkeyModule_ReplyWithError(ctx, query::kTimeoutMsg.data());
     ++Metrics::GetStats().query_failed_requests_cnt;
     return absl::OkStatus();

@@ -1893,9 +1893,9 @@ absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
       std::queue<std::unique_ptr<indexes::EntriesFetcherBase>> fetchers;
       auto estimate =
           EvaluateFilterAsPrimary(parameters, predicate, fetchers, false);
-      VMSDK_ASSIGN_OR_RETURN(
-          use_prefilter, sparse->PreferPrefilter(parameters.sparse_query,
-                                                 estimate, &cancellation));
+      VMSDK_ASSIGN_OR_RETURN(use_prefilter,
+                             sparse->PreferPrefilter(parameters.sparse_query,
+                                                     estimate, &cancellation));
       if (use_prefilter) {
         EvaluatePrefilteredKeys(
             parameters, fetchers,
@@ -1906,10 +1906,10 @@ absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
             estimate, false, query_ctx);
       }
     } else if (!predicate && parameters.inkeys) {
-      VMSDK_ASSIGN_OR_RETURN(use_prefilter,
-                             sparse->PreferPrefilter(parameters.sparse_query,
-                                                     parameters.inkeys->size(),
-                                                     &cancellation));
+      VMSDK_ASSIGN_OR_RETURN(
+          use_prefilter,
+          sparse->PreferPrefilter(parameters.sparse_query,
+                                  parameters.inkeys->size(), &cancellation));
       if (use_prefilter) {
         for (const auto &key : *parameters.inkeys) {
           candidates.push_back(StringInternStore::Intern(key));
@@ -2164,8 +2164,8 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
       // Validate even when INKEYS is empty. No shard can turn malformed
       // command input into a successful (possibly partial) result.
       parameters.is_sparse_query = true;
-      auto decoded = indexes::Sparse::Decode(
-          parameters.query, &parameters.cancellation_token);
+      auto decoded = indexes::Sparse::Decode(parameters.query,
+                                             &parameters.cancellation_token);
       if (!decoded.ok()) {
         return decoded.status();
       }

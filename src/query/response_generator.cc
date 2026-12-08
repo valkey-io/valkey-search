@@ -428,9 +428,8 @@ absl::StatusOr<float> RecomputeKnnDistance(
   }
   // Local hybrid arms execute directly. In fanout the local responder owns
   // the decoded query. Remote hits have already been checked on their shard.
-  const auto &executed = parameters.local_responder_
-                             ? *parameters.local_responder_
-                             : parameters;
+  const auto &executed =
+      parameters.local_responder_ ? *parameters.local_responder_ : parameters;
   return indexes::Sparse::RecomputeDistance(
       vmsdk::ToStringView(it->second.value.get()), executed.sparse_query);
 }

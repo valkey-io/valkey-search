@@ -79,9 +79,9 @@ void ResolveContent(std::unique_ptr<SearchParameters> params) {
     }
   }
 
-  auto status = query::ProcessNeighborsForReply(
-      ctx.get(), attribute_data_type, params->search_result.neighbors, *params,
-      vector_identifier);
+  auto status = query::ProcessNeighborsForReply(ctx.get(), attribute_data_type,
+                                                params->search_result.neighbors,
+                                                *params, vector_identifier);
   if (!status.ok()) {
     params->search_result.status = status;
     params->QueryCompleteMainThread(std::move(params));

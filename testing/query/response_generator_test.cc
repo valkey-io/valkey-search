@@ -167,9 +167,9 @@ TEST_P(ResponseGeneratorTest, ProcessNeighborsForReply) {
           return std::move(returned_records_map);
         });
   }
-  VMSDK_EXPECT_OK(ProcessNeighborsForReply(
-      &fake_ctx, data_type, expected_neighbors, parameters,
-      parameters.attribute_alias));
+  VMSDK_EXPECT_OK(ProcessNeighborsForReply(&fake_ctx, data_type,
+                                           expected_neighbors, parameters,
+                                           parameters.attribute_alias));
   EXPECT_EQ(expected_neighbors.size(), params.expected_neighbors.size());
   for (size_t i = 0; i < params.expected_neighbors.size(); ++i) {
     EXPECT_EQ(std::string(*expected_neighbors[i].external_id),
@@ -367,8 +367,8 @@ void RunSingleNeighborRecompute(
         return m;
       });
 
-  VMSDK_EXPECT_OK(ProcessNeighborsForReply(
-      fake_ctx, data_type, neighbors, parameters, vector_identifier));
+  VMSDK_EXPECT_OK(ProcessNeighborsForReply(fake_ctx, data_type, neighbors,
+                                           parameters, vector_identifier));
 }
 }  // namespace
 
@@ -483,9 +483,9 @@ TEST_F(ResponseGeneratorTest, VectorQueryDistanceRecomputedAndReordered) {
         return m;
       });
 
-  VMSDK_EXPECT_OK(ProcessNeighborsForReply(
-      &fake_ctx, data_type, neighbors, parameters,
-      std::make_optional<std::string>("vec")));
+  VMSDK_EXPECT_OK(
+      ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                               std::make_optional<std::string>("vec")));
 
   ASSERT_EQ(neighbors.size(), 2);
   // k1 now sits at 81 and therefore last; k2 keeps the 4 it came in with.
@@ -571,9 +571,9 @@ TEST_F(ResponseGeneratorTest, VectorScoreOnlyArmRefreshesScoreWithDistance) {
         return m;
       });
 
-  VMSDK_EXPECT_OK(ProcessNeighborsForReply(
-      &fake_ctx, data_type, neighbors, parameters,
-      std::make_optional<std::string>("vec")));
+  VMSDK_EXPECT_OK(
+      ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                               std::make_optional<std::string>("vec")));
 
   ASSERT_EQ(neighbors.size(), 2);
   // Re-sorted distance-ascending: k1 moved from 1 to 81.
@@ -1438,8 +1438,8 @@ TEST_F(ResponseGeneratorTest, SortByValueFiledForTheCoordinatorVersion) {
          .alias = vmsdk::MakeUniqueValkeyString("n")});
     std::vector<indexes::Neighbor> neighbors;
     neighbors.push_back(indexes::Neighbor(StringInternStore::Intern("k1"), 0));
-    VMSDK_EXPECT_OK(ProcessNeighborsForReply(
-        &fake_ctx, data_type, neighbors, parameters, std::nullopt));
+    VMSDK_EXPECT_OK(ProcessNeighborsForReply(&fake_ctx, data_type, neighbors,
+                                             parameters, std::nullopt));
     ASSERT_EQ(neighbors.size(), 1);
     std::unordered_map<std::string, std::string> expected{{"n", "1"}};
     expected.emplace(new_coordinator ? "a" : "s", "7");

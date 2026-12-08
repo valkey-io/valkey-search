@@ -322,8 +322,7 @@ absl::StatusOr<std::vector<Neighbor>> Sparse::Search(
       if (it == ids_.end()) {
         continue;
       }
-      auto score =
-          Dot(records_[it->second].entries, entries, &cancellation);
+      auto score = Dot(records_[it->second].entries, entries, &cancellation);
       if (!score.ok()) {
         break;  // Dot was interrupted; this candidate is incomplete.
       }

@@ -694,6 +694,9 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
         first reservation is half that of the same FLOAT32 index. FT.INFO
         reports INITIAL_CAP as the capacity."""
         client: Valkey = self.server.get_new_client()
+        # Keep the shared vector chunks out of the external-memory count, so
+        # it measures only SVS's allocator.
+        client.config_set("search.vector-chunk-huge-pages", "no")
 
         def reserved_bytes(index, vtype, encode):
             before = _module_external_memory(client)
@@ -709,8 +712,11 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
             assert _v_index(client, index)["capacity"] == 4096
             return _module_external_memory(client) - before
 
-        fp32 = reserved_bytes("cap32", "FLOAT32", _fp32)
-        fp16 = reserved_bytes("cap16", "FLOAT16", _fp16)
+        try:
+            fp32 = reserved_bytes("cap32", "FLOAT32", _fp32)
+            fp16 = reserved_bytes("cap16", "FLOAT16", _fp16)
+        finally:
+            client.config_set("search.vector-chunk-huge-pages", "yes")
         assert fp16 * 2 == pytest.approx(fp32, rel=0.25), (fp16, fp32)
 
     def test_knn_with_tag_filter_returns_only_matching(self):

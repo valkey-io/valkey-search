@@ -10,6 +10,7 @@ import pytest
 from valkey.client import Valkey
 
 from ft_info_parser import FTInfoParser
+from utils import server_threads
 from valkey_search_test_case import ValkeySearchTestCaseBase
 from valkeytestframework.conftest import resource_port_tracker
 
@@ -34,12 +35,6 @@ METRICS = ["L2", "IP", "COSINE"]
 COMBOS = [(t, c, m) for t in ENCODERS for c in COMPRESSIONS for m in METRICS]
 
 
-def _threads(pid: int) -> int:
-    with open(f"/proc/{pid}/status") as status:
-        for line in status:
-            if line.startswith("Threads:"):
-                return int(line.split()[1])
-    raise AssertionError(f"no Threads: line in /proc/{pid}/status")
 
 
 def _wait_indexed(client: Valkey, index: str, n: int, timeout: float = 30.0):
@@ -67,7 +62,7 @@ class TestSVSTypeCompressionCombos(ValkeySearchTestCaseBase):
         index = f"combo_{vtype.lower()}_{compression.lower()}_{metric.lower()}"
         key = f"{index}:1"
 
-        threads_before = _threads(pid)
+        threads_before = server_threads(pid)
         client.execute_command(
             "FT.CREATE", index, "PREFIX", "1", f"{index}:",
             "SCHEMA", "v", "VECTOR", "SVS_VAMANA",
@@ -96,6 +91,6 @@ class TestSVSTypeCompressionCombos(ValkeySearchTestCaseBase):
         payload = dict(zip(reply[2][::2], reply[2][1::2]))
         assert float(payload[b"__v_score"]) == pytest.approx(0.0, abs=tolerance)
 
-        assert _threads(pid) == threads_before, (
+        assert server_threads(pid) == threads_before, (
             f"{index}: thread count moved from {threads_before} to "
-            f"{_threads(pid)} across FT.CREATE + HSET + FT.SEARCH")
+            f"{server_threads(pid)} across FT.CREATE + HSET + FT.SEARCH")

@@ -10,6 +10,7 @@ import time
 from valkey.client import Valkey
 
 from ft_info_parser import FTInfoParser
+from utils import server_threads
 from valkey_search_test_case import ValkeySearchTestCaseBase
 from valkeytestframework.conftest import resource_port_tracker
 
@@ -32,13 +33,6 @@ def _doc_vector(i):
     return [float(i)] + [0.0] * (DIM - 1)
 
 
-def _threads(pid: int) -> int:
-    """Thread count of the server process, from /proc/<pid>/status."""
-    with open(f"/proc/{pid}/status") as status:
-        for line in status:
-            if line.startswith("Threads:"):
-                return int(line.split()[1])
-    raise AssertionError(f"no Threads: line in /proc/{pid}/status")
 
 
 def _wait_indexed(client: Valkey, index: str, n: int, timeout: float = 60.0):
@@ -125,16 +119,16 @@ class TestSVSThreadpool(ValkeySearchTestCaseBase):
         client: Valkey = self.server.get_new_client()
         pid = self.server.pid()
 
-        baseline = _threads(pid)
+        baseline = server_threads(pid)
         self._create(client, "thr", "SVS_VAMANA", "thr:")
-        after_create = _threads(pid)
+        after_create = server_threads(pid)
         self._populate(client, "thr:")
         _wait_indexed(client, "thr", NUM_DOCS)
-        after_ingest = _threads(pid)
+        after_ingest = server_threads(pid)
 
         during_search = []
         _search_load(self._clients(), "thr", LOAD_SECONDS,
-                     sampler=lambda: during_search.append(_threads(pid)))
+                     sampler=lambda: during_search.append(server_threads(pid)))
         assert during_search, "no samples taken during the search load"
 
         observed = {
@@ -210,7 +204,7 @@ class TestSVSConcurrentWriters(ValkeySearchTestCaseBase):
         vectors = [[rng.uniform(-1.0, 1.0) for _ in range(self.DIM)]
                    for _ in range(n)]
 
-        baseline = _threads(pid)
+        baseline = server_threads(pid)
         client.execute_command(
             "FT.CREATE", "cw", "PREFIX", "1", "cw:",
             "SCHEMA", "v", "VECTOR", "SVS_VAMANA",
@@ -237,7 +231,7 @@ class TestSVSConcurrentWriters(ValkeySearchTestCaseBase):
             t.start()
         during = []
         while any(t.is_alive() for t in threads):
-            during.append(_threads(pid))
+            during.append(server_threads(pid))
             time.sleep(0.05)
         for t in threads:
             t.join()
@@ -248,9 +242,9 @@ class TestSVSConcurrentWriters(ValkeySearchTestCaseBase):
         assert info.num_docs == n
         assert info.hash_indexing_failures == 0
         assert info.attributes[0]["index"]["size"] == n
-        assert _threads(pid) == baseline and max(during) == baseline, (
+        assert server_threads(pid) == baseline and max(during) == baseline, (
             f"threads moved: baseline {baseline}, during {set(during)}, "
-            f"after {_threads(pid)}")
+            f"after {server_threads(pid)}")
 
         # A KNN with the window widened to the index size returns all n keys.
         reply = client.execute_command(

@@ -14,6 +14,24 @@ from ft_info_parser import FTInfoParser
 from valkeytestframework.util import waiters
 
 
+def server_threads(pid: int) -> int:
+    """Threads of the server process, without jemalloc's background threads.
+
+    jemalloc starts one when an allocation first touches a new arena, which
+    can be a module's first write from a worker thread, so they would make a
+    "no new threads" check depend on allocation timing.
+    """
+    count = 0
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        try:
+            with open(f"/proc/{pid}/task/{tid}/comm") as comm:
+                if comm.read().strip() != "jemalloc_bg_thd":
+                    count += 1
+        except FileNotFoundError:
+            pass  # The thread exited while we listed them.
+    return count
+
+
 def wait_for_background_tasks(timeout=30):
     """Decorator that, after the test body runs, waits until the server reports
     zero in-flight asynchronous query operations before returning.

@@ -187,7 +187,7 @@ class RemoteResponderSearch : public query::SearchParameters {
       RecordMetrics(true);
       return;
     }
-    if (cancellation_token->IsCancelled()) {
+    if (cancellation_token.IsCancelled()) {
       (*on_done)({grpc::StatusCode::DEADLINE_EXCEEDED,
                   std::string(query::kTimeoutMsg)});
       RecordMetrics(true);

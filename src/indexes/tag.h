@@ -193,6 +193,10 @@ class Tag : public IndexBase {
   // Normalize each tag in `tags`, for diffing old vs. new tag sets.
   absl::flat_hash_set<std::string> NormalizeTags(
       const absl::flat_hash_set<absl::string_view> &tags) const;
+  template <typename TagSet>
+  void ApplyTagDiff(const InternedStringPtr &key, const TagSet &old_tags,
+                    const TagSet &new_tags)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(index_mutex_);
 
   mutable absl::Mutex index_mutex_;
   struct TagInfo {

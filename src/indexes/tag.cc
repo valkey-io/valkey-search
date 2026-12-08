@@ -120,6 +120,21 @@ absl::flat_hash_set<std::string> Tag::NormalizeTags(
   return normalized;
 }
 
+template <typename TagSet>
+void Tag::ApplyTagDiff(const InternedStringPtr &key, const TagSet &old_tags,
+                       const TagSet &new_tags) {
+  for (const auto &tag : new_tags) {
+    if (!old_tags.contains(tag)) {
+      IndexTagForKey(tag, key);
+    }
+  }
+  for (const auto &tag : old_tags) {
+    if (!new_tags.contains(tag)) {
+      DeindexTagForKey(tag, key);
+    }
+  }
+}
+
 void Tag::IndexTagForKey(absl::string_view tag, const InternedStringPtr &key) {
   std::string norm = Normalize(tag);
   MutateCtx ctx{&key, /*insert=*/true};
@@ -275,20 +290,12 @@ absl::StatusOr<RecordResult> Tag::ModifyRecord(const InternedStringPtr &key,
   }
   auto old_parsed_tags = ParseRecordTags(*tag_info.raw_tag_string, separator_);
 
-  // Diff normalized tags: a case-only change maps to the same bag.
-  auto old_tags = NormalizeTags(old_parsed_tags);
-  auto new_tags = NormalizeTags(new_parsed_tags);
-  // insert new tags that are not present in the old tags.
-  for (const auto &tag : new_tags) {
-    if (!old_tags.contains(tag)) {
-      IndexTagForKey(tag, key);
-    }
-  }
-  // remove old tags that are not present in the new tags.
-  for (const auto &tag : old_tags) {
-    if (!new_tags.contains(tag)) {
-      DeindexTagForKey(tag, key);
-    }
+  if (case_sensitive_) {
+    ApplyTagDiff(key, old_parsed_tags, new_parsed_tags);
+  } else {
+    auto old_tags = NormalizeTags(old_parsed_tags);
+    auto new_tags = NormalizeTags(new_parsed_tags);
+    ApplyTagDiff(key, old_tags, new_tags);
   }
 
   tag_info.raw_tag_string = std::move(interned_data);

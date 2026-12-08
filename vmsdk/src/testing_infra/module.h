@@ -1845,7 +1845,8 @@ inline void TestValkeyModule_Init() {
         return ok_reply.get();
       });
   ON_CALL(*kMockValkeyModule, Milliseconds()).WillByDefault([]() -> long long {
-    static long long fake_time = 0;
+    // Atomic because tests may read the clock from several threads.
+    static std::atomic<long long> fake_time{0};
     return ++fake_time;
   });
   static absl::once_flag flag;

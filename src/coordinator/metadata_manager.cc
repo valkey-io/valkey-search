@@ -512,6 +512,16 @@ void MetadataManager::HandleBroadcastedMetadata(
                    "replica";
             return;
           }
+          // Reconciliation replicates FT.INTERNAL_UPDATE, which the server
+          // refuses or asserts on while writes are paused (CLIENT PAUSE,
+          // SHUTDOWN waiting for replicas, failover, slot migration). The
+          // version is not stored, so the next metadata broadcast retries.
+          if (ValkeyModule_AvoidReplicaTraffic()) {
+            VMSDK_LOG_EVERY_N_SEC(NOTICE, ctx, 1)
+                << "Deferring metadata reconciliation because writes are "
+                   "paused";
+            return;
+          }
           VMSDK_LOG_EVERY_N_SEC(DEBUG, ctx, 1)
               << "Got GlobalMetadata from " << address << ": "
               << schema->DebugString();

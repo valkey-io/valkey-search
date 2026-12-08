@@ -67,7 +67,7 @@ constexpr size_t kRangeReserve = 128;
 class CancelCondition : public hnswlib::BaseCancellationFunctor {
  public:
   explicit CancelCondition(cancel::Token &token) : token_(token) {}
-  bool isCancelled() override { return token_->IsCancelled(); }
+  bool isCancelled() override { return token_.IsCancelled(); }
 
  private:
   cancel::Token &token_;

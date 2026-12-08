@@ -679,8 +679,8 @@ int ReplyMulti(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return ValkeyModule_ReplyWithError(
         ctx, params->search_result.status.message().data());
   }
-  if (!params->enable_partial_results && params->cancellation_token &&
-      params->cancellation_token->IsCancelled()) {
+  if (!params->enable_partial_results &&
+      params->cancellation_token.IsCancelled()) {
     ++Metrics::GetStats().query_failed_requests_cnt;
     return ValkeyModule_ReplyWithError(
         ctx, "Search operation cancelled due to timeout");

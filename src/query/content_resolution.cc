@@ -25,7 +25,7 @@ void ResolveContent(std::unique_ptr<SearchParameters> params) {
   vmsdk::ScopedThreadCPUMonitor cpu_monitor(
       params->content_resolution_cpu_time_usec);
   // 1. Check cancellation
-  if (params->cancellation_token->IsCancelled()) {
+  if (params->cancellation_token.IsCancelled()) {
     params->QueryCompleteMainThread(std::move(params));
     return;
   }

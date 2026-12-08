@@ -25,6 +25,7 @@
 #include "src/indexes/text/text_index.h"
 #include "src/query/predicate.h"
 #include "src/utils/string_interning.h"
+#include "vmsdk/src/testing_infra/utils.h"
 
 namespace valkey_search::indexes {
 
@@ -62,9 +63,10 @@ struct TextIndexTestCase {
   std::string description;
 };
 
-class TextTest : public ::testing::Test {
+class TextTest : public vmsdk::ValkeyTest {
  protected:
   void SetUp() override {
+    vmsdk::ValkeyTest::SetUp();
     // Create default text index schema for testing
     std::vector<std::string> empty_stop_words;
     text_index_schema_ = std::make_shared<text::TextIndexSchema>(
@@ -80,9 +82,6 @@ class TextTest : public ::testing::Test {
     // Create Text instance
     text_index_ =
         std::make_unique<Text>(*text_index_proto_, text_index_schema_);
-
-    // Default configuration
-    stemming_enabled_ = true;
   }
 
   // Helper to create custom schema with specific settings
@@ -177,7 +176,7 @@ class TextTest : public ::testing::Test {
   std::shared_ptr<text::TextIndexSchema> text_index_schema_;
   std::unique_ptr<data_model::TextIndex> text_index_proto_;
   std::unique_ptr<Text> text_index_;
-  bool stemming_enabled_;
+  bool stemming_enabled_{true};
 };
 
 // Parameterized test class for systematic index validation

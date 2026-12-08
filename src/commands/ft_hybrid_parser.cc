@@ -243,7 +243,6 @@ void InitArmFromEnvelope(MultiSearchParameters &env, MultiArmShim &arm) {
   arm.timeout_ms = env.timeout_ms;
   arm.enable_partial_results = env.enable_partial_results;
   arm.enable_consistency = env.enable_consistency;
-  arm.cancellation_token = env.cancellation_token;
   arm.index_fingerprint_version = env.index_fingerprint_version;
   arm.slot_fingerprint = env.slot_fingerprint;
   arm.dialect = 2;  // FT.HYBRID is fixed at DIALECT 2.
@@ -810,7 +809,6 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
     env.agg->index_schema = env.index_schema;
     env.agg->index_schema_name = env.index_schema_name;
     env.agg->dialect = 2;
-    env.agg->cancellation_token = env.cancellation_token;
     env.agg->timeout_ms = env.timeout_ms;
     env.agg->no_content = false;
     // Make the aggregate pipeline treat the fused result as a "scored" set so
@@ -1112,7 +1110,6 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
     auto &arm = env.arms[arm_index];
     arm->parse_vars.params = env.agg->parse_vars.params;
     arm->timeout_ms = env.timeout_ms;
-    arm->cancellation_token = env.cancellation_token;
     // Two paths:
     //  - Any arm that came from a non-empty query string -- the SEARCH arm,
     //    and a VSIM arm whose FILTER was rewritten into one: run the existing
@@ -1217,6 +1214,12 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
 
   // Clear the now-stale stack-local index_interface_ pointer.
   env.agg->parse_vars_.index_interface_ = nullptr;
+  // parse_vars views argv (and a stack local for a filtered VSIM arm); a
+  // parked cursor outlives both.
+  env.agg->parse_vars.ClearAtEndOfParse();
+  for (auto &arm : env.arms) {
+    arm->parse_vars.ClearAtEndOfParse();
+  }
 
   // A score alias naming a column the LOAD clause explicitly emits is
   // rejected rather than silently resolved. Both would land in the same reply

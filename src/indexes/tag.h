@@ -190,6 +190,13 @@ class Tag : public IndexBase {
   // Normalize a tag for storage / lookup: lowercase if !case_sensitive_,
   // pass-through otherwise.
   std::string Normalize(absl::string_view tag) const;
+  // Normalize each tag in `tags`, for diffing old vs. new tag sets.
+  absl::flat_hash_set<std::string> NormalizeTags(
+      const absl::flat_hash_set<absl::string_view> &tags) const;
+  template <typename TagSet>
+  void ApplyTagDiff(const InternedStringPtr &key, const TagSet &old_tags,
+                    const TagSet &new_tags)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(index_mutex_);
 
   mutable absl::Mutex index_mutex_;
   struct TagInfo {
@@ -199,6 +206,9 @@ class Tag : public IndexBase {
       ABSL_GUARDED_BY(index_mutex_);
   KeySet untracked_keys_ ABSL_GUARDED_BY(index_mutex_);
   const char separator_;
+  // Carried through ToProto so it survives RDB save/load; unset for indexes
+  // created before the field existed.
+  const std::optional<bool> explicit_separator_;
   const bool case_sensitive_;
   rax *tree_ ABSL_GUARDED_BY(index_mutex_);
 };

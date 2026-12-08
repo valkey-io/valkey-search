@@ -159,7 +159,7 @@ class RemoteResponderSearch : public query::SearchParameters {
       RecordSearchMetrics(true, std::move(latency_sample));
       return;
     }
-    if (cancellation_token->IsCancelled()) {
+    if (cancellation_token.IsCancelled()) {
       (*on_done)({grpc::StatusCode::DEADLINE_EXCEEDED,
                   std::string(query::kTimeoutMsg)});
       RecordSearchMetrics(true, std::move(latency_sample));
@@ -167,6 +167,7 @@ class RemoteResponderSearch : public query::SearchParameters {
     }
     SerializeNeighbors(response, search_result.neighbors);
     response->set_total_count(search_result.total_count);
+    response->set_sortby_keyed_by_lookup_key(sortby_by_lookup_key);
     (*on_done)(grpc::Status::OK);
     RecordSearchMetrics(false, std::move(latency_sample));
   }

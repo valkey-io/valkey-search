@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -38,9 +39,11 @@
 #include "src/rdb_serialization.h"
 #include "src/schema_manager.h"
 #include "src/server_events.h"
+#include "src/utils/cancel.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search.h"
 #include "src/vector_registry.h"
+#include "vmsdk/src/huge/flat_hash_map.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/module_config.h"
 #include "vmsdk/src/status/status_macros.h"
@@ -249,10 +252,7 @@ class MockIndex : public indexes::VectorBase {
     static indexes::VectorRecord p;
     return p;
   }
-  indexes::VectorRecord &GetVector(uint64_t) const override {
-    static indexes::VectorRecord p;
-    return p;
-  }
+  indexes::VectorRecord GetVector(uint64_t) const override { return {}; }
   float ComputeDistance(absl::string_view, const indexes::VectorRecord &,
                         float) const override {
     return 0.0f;
@@ -276,10 +276,10 @@ class MockIndex : public indexes::VectorBase {
       std::optional<size_t> = std::nullopt, bool = false) override {
     return std::vector<indexes::Neighbor>{};
   }
-  absl::StatusOr<std::vector<indexes::Neighbor>> SearchRange(
-      absl::string_view, float, cancel::Token &,
-      std::unique_ptr<hnswlib::BaseFilterFunctor> = nullptr) override {
-    return std::vector<indexes::Neighbor>{};
+  absl::StatusOr<indexes::RangeResult> SearchRange(absl::string_view,
+                                                   const indexes::RangeQuery &,
+                                                   cancel::Token &) override {
+    return indexes::RangeResult{};
   }
 };
 
@@ -525,6 +525,31 @@ inline void SetDebugMode(bool enabled) {
   }
 }
 
+// While alive, every HugeFlatHashMap/Set migration batch is 1, so hash-table
+// backgrounds linger for tests of the server cron drain. Restores the defaults
+// and turns debug mode off when destroyed.
+class MinimalHugeMapMigration {
+ public:
+  MinimalHugeMapMigration() {
+    SetDebugMode(true);
+    for (auto *config : Configs()) {
+      VMSDK_EXPECT_OK(config->SetValue(1));
+    }
+  }
+  ~MinimalHugeMapMigration() {
+    for (auto *config : Configs()) {
+      VMSDK_EXPECT_OK(config->SetValue(config->GetDefaultValue()));
+    }
+    SetDebugMode(false);
+  }
+
+ private:
+  static std::vector<vmsdk::config::Number *> Configs() {
+    return {&vmsdk::GetHugeFlatHashMapMigrateBatch(),
+            &vmsdk::GetHugeFlatHashMapCronMigrateBatch()};
+  }
+};
+
 absl::StatusOr<std::shared_ptr<MockIndexSchema>> CreateIndexSchema(
     std::string index_schema_key, ValkeyModuleCtx *fake_ctx = nullptr,
     vmsdk::ThreadPool *writer_thread_pool = nullptr,
@@ -744,6 +769,22 @@ inline AttributeData MakeDeletionAttributeData(
 }
 
 }  // namespace testing_infra
+
+// A cancellation token for tests that counts every poll and reports cancelled
+// from poll `grace` + 1 on; by default it never does.
+class PollCountingToken {
+ public:
+  explicit PollCountingToken(size_t grace = std::numeric_limits<size_t>::max())
+      : polls_(std::make_shared<size_t>(0)),
+        token_(cancel::MakeForTesting(
+            [polls = polls_, grace] { return ++*polls > grace; })) {}
+  const cancel::Token &token() const { return token_; }
+  int polls() const { return static_cast<int>(*polls_); }
+
+ private:
+  std::shared_ptr<size_t> polls_;
+  cancel::Token token_;
+};
 
 }  // namespace valkey_search
 

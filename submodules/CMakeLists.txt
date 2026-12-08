@@ -186,6 +186,12 @@ else()
                      "mutable int32_t" "mutable int")
   endif()
 
+  # X509_CRL_get_issuer returns const X509_NAME* on OpenSSL 3.x; auto* fits both
+  find_and_replace(
+    "${MODULES_DIR}/grpc/src/core/lib/security/credentials/tls/grpc_tls_crl_provider.cc"
+    "X509_NAME* issuer = X509_CRL_get_issuer(crl);"
+    "auto* issuer = X509_CRL_get_issuer(crl);")
+
   if(APPLE)
     # Fix wrong detection of fdopen on macOS
     find_and_replace("${MODULES_DIR}/grpc/third_party/zlib/zutil.h"

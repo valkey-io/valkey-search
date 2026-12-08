@@ -245,7 +245,6 @@ void InitArmFromEnvelope(MultiSearchParameters &env, MultiArmShim &arm) {
   arm.timeout_ms = env.timeout_ms;
   arm.enable_partial_results = env.enable_partial_results;
   arm.enable_consistency = env.enable_consistency;
-  arm.cancellation_token = env.cancellation_token;
   arm.index_fingerprint_version = env.index_fingerprint_version;
   arm.slot_fingerprint = env.slot_fingerprint;
   arm.dialect = 2;  // FT.HYBRID is fixed at DIALECT 2.
@@ -845,7 +844,6 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
     env.agg->index_schema = env.index_schema;
     env.agg->index_schema_name = env.index_schema_name;
     env.agg->dialect = 2;
-    env.agg->cancellation_token = env.cancellation_token;
     env.agg->timeout_ms = env.timeout_ms;
     env.agg->no_content = false;
     // Make the aggregate pipeline treat the fused result as a "scored" set so
@@ -1152,7 +1150,6 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
     arm->parse_vars.sparse_query_bytes_left = sparse_query_bytes_left;
     arm->parse_vars.params = env.agg->parse_vars.params;
     arm->timeout_ms = env.timeout_ms;
-    arm->cancellation_token = env.cancellation_token;
     // Two paths:
     //  - Any arm that came from a non-empty query string -- the SEARCH arm,
     //    and a VSIM arm whose FILTER was rewritten into one: run the existing

@@ -78,7 +78,7 @@ absl::StatusOr<float> RecomputeKnnDistance(
 // Neighbor already contained in the attribute content map.
 // Neighbor without any attribute content.
 // Neighbor not comply to the pre-filter expression.
-void ProcessNeighborsForReply(
+absl::Status ProcessNeighborsForReply(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     std::vector<indexes::Neighbor> &neighbors,
     const query::SearchParameters &parameters,

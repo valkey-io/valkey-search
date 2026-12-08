@@ -102,7 +102,13 @@ See [Text Field Format](../topics/search-data-formats.md#text-fields) for more d
 
 See [Numeric Field Format](../topics/search-data-formats.md#numeric-fields) for details and examples.
 
-`SPARSE` indexes variable-length pairs of dimensions and weights on HASH documents. It accepts no algorithm parameters, `SORTABLE` or `UNF`. See [Managed sparse vectors](../managed_sparse.md) for the binary format and KNN examples.
+`SPARSE` indexes a variable-length list of weighted dimensions on HASH documents. Use `<field> [AS <alias>] SPARSE` directly in the schema. Each HASH value contains little-endian pairs of a UINT32 dimension and FLOAT32 weight in strictly increasing dimension order. The field accepts no algorithm parameters, `SORTABLE` or `UNF`.
+
+```text
+FT.CREATE items ON HASH PREFIX 1 item: SCHEMA features AS embedding SPARSE region TAG
+```
+
+Write the binary value to `features` with `HSET` and query `@embedding` with KNN. See [Managed sparse vectors](../managed_sparse.md) for encoding, ranking and hybrid examples.
 
 `VECTOR`: A vector field contains a vector. Two vector indexing algorithms are currently supported: HNSW (Hierarchical Navigable Small World) and FLAT (brute force). Each algorithm has a set of additional attributes, some required and other optional.
 

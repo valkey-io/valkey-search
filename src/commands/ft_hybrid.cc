@@ -358,10 +358,10 @@ absl::StatusOr<RecordsMap> FetchRecordForRevalidation(
 // matching, or newly near enough to enter the vector arm's top K. Those were
 // never in any arm's list and nothing short of re-running the arms would find
 // them. The single-arm path has the same limit.
-void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
+absl::Status RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
   vmsdk::VerifyMainThread();
   if (params.index_schema == nullptr) {
-    return;
+    return absl::OkStatus();
   }
   // Arm parameters come back in completion order, so they are indexed by the
   // arm_index each one recorded. An arm that failed to dispatch left a null.
@@ -478,6 +478,9 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
             query::RecomputeKnnDistance(attribute_data_type, records, *arm,
                                         *vector_identifier[i], vector_index);
         if (!distance.ok()) {
+          if (sparse && absl::IsInvalidArgument(distance.status())) {
+            return distance.status();
+          }
           // Missing or unusable current vector: no current distance.
           drop[j] = 1;
           ++dropped;
@@ -529,6 +532,7 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
                        });
     }
   }
+  return absl::OkStatus();
 }
 
 // SearchParameters used to drive the SINGLE, atomic, post-fusion content
@@ -624,6 +628,9 @@ class ArmGate : public query::SearchParameters {
  private:
   void DoComplete(std::unique_ptr<query::SearchParameters> /*self*/) {
     auto env = std::move(envelope);
+    if (search_result.status.ok()) {
+      search_result.status = RevalidateArmsBeforeFusion(*env);
+    }
     if (!search_result.status.ok()) {
       // A cancelled query or a dropped index. Surface it rather than fusing
       // whatever the arms happened to return.
@@ -633,7 +640,6 @@ class ArmGate : public query::SearchParameters {
       raw->blocked_client->UnblockClient();
       return;
     }
-    RevalidateArmsBeforeFusion(*env);
     FuseAndResolveLocal(std::move(env));
   }
 };
@@ -688,8 +694,8 @@ int ReplyMulti(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return ValkeyModule_ReplyWithError(
         ctx, params->search_result.status.message().data());
   }
-  if (!params->enable_partial_results && params->cancellation_token &&
-      params->cancellation_token->IsCancelled()) {
+  if (!params->enable_partial_results &&
+      params->cancellation_token.IsCancelled()) {
     ++Metrics::GetStats().query_failed_requests_cnt;
     return ValkeyModule_ReplyWithError(
         ctx, "Search operation cancelled due to timeout");

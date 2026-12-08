@@ -2486,12 +2486,10 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
         "calculation");
   }
   bool has_text_index = false;
-  bool has_low_precision_vector = false;
+  bool requires_13 = unpacked->has_filter();
   for (const auto &attr : unpacked->attributes()) {
-    // Older readers do not recognize the sparse index oneof and would see
-    // an attribute with no index type.
     if (attr.index().has_sparse_index()) {
-      return kRelease13;
+      requires_13 = true;
     }
     if (attr.index().has_text_index()) {
       has_text_index = true;
@@ -2500,7 +2498,7 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
       const auto dt = attr.index().vector_index().vector_data_type();
       if (dt == data_model::VECTOR_DATA_TYPE_FLOAT16 ||
           dt == data_model::VECTOR_DATA_TYPE_BFLOAT16) {
-        has_low_precision_vector = true;
+        requires_13 = true;
       }
     }
   }
@@ -2508,9 +2506,6 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
   // proto field, so it would load the index, silently ignore the filter, and
   // index every key the filter exists to exclude -- a wrong index rather than
   // a failed load. Recording 1.3.0 makes that RDB refuse to load instead.
-  if (has_low_precision_vector || unpacked->has_filter()) {
-    return kRelease13;
-  }
   if (has_text_index) {
     auto lang =
         indexes::text::LanguageRegistry::Instance().Get(unpacked->language());
@@ -2520,12 +2515,13 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
           " is not supported in module version ", kModuleVersion.ToString()));
     }
     auto min_lang_version = lang->MinRequiredVersion();
-    if (min_lang_version > kRelease12) {
-      return min_lang_version;
-    }
-    return kRelease12;
-  } else if ((unpacked->has_db_num() && unpacked->db_num() != 0) ||
-             vmsdk::ParseDbTag(unpacked->name()).has_value()) {
+    return std::max(min_lang_version, requires_13 ? kRelease13 : kRelease12);
+  }
+  if (requires_13) {
+    return kRelease13;
+  }
+  if ((unpacked->has_db_num() && unpacked->db_num() != 0) ||
+      vmsdk::ParseDbTag(unpacked->name()).has_value()) {
     // Both use the "{<db>}<name>" id. A DB 0 name that starts with a DB tag
     // gets "{0}" (coordinator::ObjName::Encode).
     return kRelease11;

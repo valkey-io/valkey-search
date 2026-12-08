@@ -426,8 +426,13 @@ absl::StatusOr<float> RecomputeKnnDistance(
   if (it == records.end() || !it->second.value) {
     return absl::NotFoundError("Sparse field not found");
   }
+  // Local hybrid arms execute directly. In fanout the local responder owns
+  // the decoded query. Remote hits have already been checked on their shard.
+  const auto &executed = parameters.local_responder_
+                             ? *parameters.local_responder_
+                             : parameters;
   return indexes::Sparse::RecomputeDistance(
-      vmsdk::ToStringView(it->second.value.get()), parameters.sparse_query);
+      vmsdk::ToStringView(it->second.value.get()), executed.sparse_query);
 }
 
 // The distance from the query to the vector this document holds now, or an
@@ -474,7 +479,7 @@ absl::StatusOr<float> RecomputeCurrentDistance(
 //
 // Any neighbors already contained in the attribute content map will be skipped.
 // Any data not found locally will be skipped.
-void ProcessNeighborsForReply(
+absl::Status ProcessNeighborsForReply(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     std::vector<indexes::Neighbor> &neighbors,
     const query::SearchParameters &parameters,
@@ -572,8 +577,10 @@ void ProcessNeighborsForReply(
         auto distance = RecomputeCurrentDistance(
             ctx, attribute_data_type, parameters, neighbor.external_id->Str(),
             *vector_identifier, content.value(), vector_index);
-        // No usable current vector: drop it, as above.
         if (!distance.ok()) {
+          if (sparse_index && absl::IsInvalidArgument(distance.status())) {
+            return distance.status();
+          }
           continue;
         }
         neighbor.distance = *distance;
@@ -670,6 +677,7 @@ void ProcessNeighborsForReply(
           return a.external_id->Str() < b.external_id->Str();
         });
   }
+  return absl::OkStatus();
 }
 
 }  // namespace valkey_search::query

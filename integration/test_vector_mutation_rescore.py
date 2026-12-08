@@ -16,6 +16,7 @@ import struct
 import pytest
 
 from valkey.client import Valkey
+from valkey.exceptions import ResponseError
 from valkey_search_test_case import (
     ValkeySearchClusterTestCaseDebugMode,
     ValkeySearchTestCaseDebugMode,
@@ -234,6 +235,29 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
             want.append((b"d:1", -expected))
         assert [(k, float(d)) for k, d in rows] == want
 
+    @pytest.mark.parametrize("hybrid", [False, True])
+    @pytest.mark.parametrize("partial", ["yes", "no"])
+    def test_sparse_overflow_after_write(self, hybrid, partial):
+        """A valid but overflowing replacement must fail both reply paths."""
+        client = self.server.get_new_client()
+        client.config_set("search.enable-partial-results", partial)
+        self.Q = struct.pack("<If", 7, 2.0)
+        client.execute_command("FT.CREATE", self.INDEX, "ON", "HASH",
+                               "SCHEMA", "price", "NUMERIC", "vec", "SPARSE")
+        client.hset("d:1", mapping={"price": 1, "vec": struct.pack("<If", 7, 1)})
+        IndexingTestHelper.wait_for_indexing_complete_on_node(client, self.INDEX)
+        assert self.knn(client)[0][0] == b"d:1"
+        write = ("HSET", "d:1", "vec", struct.pack("<If", 7, 3e38))
+        with pytest.raises(ResponseError, match="exceeds FLOAT32"):
+            if hybrid:
+                self._hybrid_during_write(client, *write)
+            else:
+                thread, err = self._park_mutation(client, *write)
+                try:
+                    self.knn(client)
+                finally:
+                    self._release(client, thread, err)
+
     def setup_json_index(self, client: Valkey, data_type="FLOAT32") -> bytes:
         """Indexes j:1..j:4 at [i, 0, 0, 0] and returns the origin query."""
         client.execute_command(
@@ -295,7 +319,14 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
         bytes, so a moved vector is rescored rather than dropped."""
         client: Valkey = self.server.get_new_client()
         self.setup_json_index(client)
-        thread, err = self._park_mutation(client, *_JSON_WRITES["vector"])
+        during = self._hybrid_during_write(client, *_JSON_WRITES["vector"])
+        # VSIM exposes L2 similarity 1 / (1 + distance).
+        assert float(during[b"j:1"][b"vdist"]) == pytest.approx(1 / (1 + 25))
+        assert during == self._hybrid_rows(client)
+
+    def _hybrid_during_write(self, client, *write):
+        """Run both arms on the old index, then allow the mutation to finish."""
+        thread, err = self._park_mutation(client, *write)
         query_thread = None
         try:
             blocked_before = client.info("SEARCH").get(
@@ -311,11 +342,9 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
             self._release(client, thread, err)
             if query_thread is not None:
                 query_thread.join()
-        assert query_err[0] is None, query_err[0]
-        during = out[0]
-        # VSIM exposes L2 similarity 1 / (1 + distance), not the distance.
-        assert float(during[b"j:1"][b"vdist"]) == pytest.approx(1 / (1 + 25))
-        assert during == self._hybrid_rows(client)
+        if query_err[0] is not None:
+            raise query_err[0]
+        return out[0]
 
     def _hybrid_rows(self, client: Valkey):
         """{key: fields} from FT.HYBRID.

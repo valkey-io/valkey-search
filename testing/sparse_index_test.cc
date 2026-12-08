@@ -32,23 +32,13 @@ std::string Encode(std::initializer_list<Sparse::Entry> entries) {
 class SparseIndexTest : public vmsdk::ValkeyTest {
  protected:
   Sparse index;
-  struct Token : cancel::Base {
-    bool cancelled = false;
-    bool IsCancelled() override { return cancelled; }
-    void Cancel() override { cancelled = true; }
-  };
-  // A deterministic deadline measured in cancellation polls, not wall time.
-  struct Budget : cancel::Base {
-    int remaining;
-    int polls = 0;
-    explicit Budget(int budget) : remaining(budget) {}
-    bool IsCancelled() override {
-      ++polls;
-      return --remaining <= 0;
-    }
-    void Cancel() override { remaining = 0; }
-  };
-  cancel::Token token = std::make_shared<Token>();
+  cancel::Token token = cancel::MakeForTesting([] { return false; });
+
+  // Give each operation a deterministic cancellation point.
+  static cancel::Token Budget(int polls) {
+    return cancel::MakeForTesting([polls]() mutable { return --polls == 0; });
+  }
+
   // Inserts an encoded HASH value through the normal ingestion interface.
   absl::StatusOr<RecordResult> Add(absl::string_view key,
                                    absl::string_view blob) {
@@ -58,7 +48,7 @@ class SparseIndexTest : public vmsdk::ValkeyTest {
   // Uses the same cancellable decode and search stages as a sparse request.
   absl::StatusOr<std::vector<Neighbor>> Search(absl::string_view query,
                                                size_t k = 10) {
-    auto entries = Sparse::Decode(query, token.get());
+    auto entries = Sparse::Decode(query, &token);
     if (!entries.ok()) {
       return entries.status();
     }
@@ -117,7 +107,7 @@ TEST_F(SparseIndexTest, SignedDotProductsTiesFilterAndUpdates) {
   EXPECT_TRUE(index.IsUnTracked(b));
   EXPECT_EQ(index.GetTrackedKeyCount(), 2);
   EXPECT_TRUE(index.ToProto()->has_sparse_index());
-  token->Cancel();
+  token.Cancel();
   EXPECT_EQ(Search(query).status().code(), absl::StatusCode::kDeadlineExceeded);
 }
 
@@ -152,7 +142,7 @@ TEST_F(SparseIndexTest, ScoreCutoffPreservesFilteredOverflow) {
   ASSERT_TRUE(hits.ok());
   ASSERT_EQ(hits->size(), 1);
   EXPECT_EQ(hits->front().external_id->Str(), "finite");
-  EXPECT_FALSE(Search(q, 1).ok());
+  EXPECT_EQ(Search(q, 1).status().code(), absl::StatusCode::kInvalidArgument);
 }
 
 // A full heap skips worse finite scores before filtering, but still checks
@@ -217,8 +207,8 @@ TEST_F(SparseIndexTest, CancelsAtSecondPostingBatch) {
   }
   for (const bool partial : {false, true}) {
     SCOPED_TRACE(partial);
-    auto budget = std::make_shared<Budget>(3);
-    token = budget;
+    int polls = 0;
+    token = cancel::MakeForTesting([&] { return ++polls == 3; });
     int filter_calls = 0;
     auto hits = index.Search(
         {{1, 1}}, 1, token,
@@ -229,7 +219,7 @@ TEST_F(SparseIndexTest, CancelsAtSecondPostingBatch) {
         nullptr, partial);
     EXPECT_EQ(hits.status().code(), absl::StatusCode::kDeadlineExceeded);
     // One plan poll, then polls before the first and second posting batches.
-    EXPECT_EQ(budget->polls, 3);
+    EXPECT_EQ(polls, 3);
     EXPECT_EQ(filter_calls, 0);
   }
 }
@@ -259,11 +249,11 @@ TEST_F(SparseIndexTest, CancellationKeepsOnlyFullyScoredCandidates) {
   ASSERT_TRUE(Add("a", Encode({{1, 4}})).ok());
   std::vector<InternedStringPtr> candidates{key};
   auto run = [&](bool partial) {
-    token = std::make_shared<Token>();
+    token = cancel::MakeForTesting([] { return false; });
     return index.Search(
         {{1, 2}}, 1, token,
         [&](const auto &) {
-          token->Cancel();
+          token.Cancel();
           return true;
         },
         &candidates, partial);
@@ -275,24 +265,53 @@ TEST_F(SparseIndexTest, CancellationKeepsOnlyFullyScoredCandidates) {
   EXPECT_EQ(hits->front().distance, -8);
 }
 
+// A deadline can expire after scoring, while popping the retained heap.
+TEST_F(SparseIndexTest, CancellationDuringHeapDrain) {
+  std::vector<InternedStringPtr> candidates;
+  for (int i = 1; i <= 300; ++i) {
+    auto key = std::to_string(i);
+    ASSERT_TRUE(Add(key, Encode({{1, static_cast<float>(i)}})).ok());
+    candidates.push_back(StringInternStore::Intern(key));
+  }
+  // Two candidate polls, one before extraction, then two extraction polls.
+  token = Budget(5);
+  auto hits = index.Search(
+      {{1, 1}}, 300, token, [](const auto &) { return true; }, &candidates);
+  EXPECT_EQ(hits.status().code(), absl::StatusCode::kDeadlineExceeded);
+}
+
+// Sparse documents retain storage proportional to the nonzero coordinates.
+TEST_F(SparseIndexTest, CompactsMostlyZeroVectors) {
+  std::string blob;
+  for (uint32_t i = 0; i < 8192; ++i) {
+    blob += Encode({{i, i == 7 ? 1.0f : 0.0f}});
+  }
+  auto entries = Sparse::Decode(blob);
+  ASSERT_TRUE(entries.ok());
+  ASSERT_EQ(entries->size(), 1);
+  EXPECT_EQ(entries->front().dimension, 7);
+  EXPECT_LT(entries->capacity(), 4096);
+}
+
 // Checks bounded cancellation during decode, planning and forward scoring.
 TEST_F(SparseIndexTest, PollsLongDecodesAndEstimatesWithAbsentDimensions) {
   std::string query;
   for (uint32_t i = 0; i < 1024; ++i) {
     query += Encode({{i, 1}});
   }
-  Budget decode(2), estimate(2);
+  auto decode = Budget(2);
+  auto estimate = Budget(2);
   EXPECT_EQ(Sparse::Decode(query, &decode).status().code(),
             absl::StatusCode::kDeadlineExceeded);
   EXPECT_EQ(index.PreferPrefilter(*Sparse::Decode(query), 1, &estimate)
                 .status()
                 .code(),
             absl::StatusCode::kDeadlineExceeded);
-  token = std::make_shared<Budget>(6);
+  token = Budget(6);
   EXPECT_EQ(Search(query).status().code(), absl::StatusCode::kDeadlineExceeded);
   ASSERT_TRUE(Add("long", query).ok());
   std::vector<InternedStringPtr> candidates{StringInternStore::Intern("long")};
-  token = std::make_shared<Budget>(2);
+  token = Budget(2);
   bool reached_filter = false;
   auto hits = index.Search(
       {{1023, 1}}, 1, token,
@@ -339,7 +358,11 @@ TEST_F(SparseIndexTest, RescoringAndOverflow) {
   EXPECT_FALSE(Sparse::RecomputeDistance(record, {{5, 2}}).ok());
   auto huge = Encode({{1, std::numeric_limits<float>::max()}});
   ASSERT_TRUE(Add("a", huge).ok());
-  EXPECT_FALSE(Search(huge).ok());
+  EXPECT_EQ(Search(huge).status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(Sparse::RecomputeDistance(huge, {{1, 2}}).status().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(Sparse::RecomputeDistance("bad", {{1, 2}}).status().code(),
+            absl::StatusCode::kNotFound);
 }
 
 // Checks swap-removal back-references and ID reuse across repeated mutations.

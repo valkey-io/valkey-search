@@ -35,7 +35,7 @@ class Sparse : public IndexBase {
 
   // Rejects non-finite values, duplicate/out-of-order IDs and truncated pairs.
   static absl::StatusOr<std::vector<Entry>> Decode(
-      absl::string_view blob, cancel::Base *cancel = nullptr);
+      absl::string_view blob, cancel::Token *cancel = nullptr);
   // Re-scores a HASH value after a concurrent mutation, without reading index
   // state. A document with no overlap is no longer a sparse search candidate.
   static absl::StatusOr<float> RecomputeDistance(
@@ -81,7 +81,7 @@ class Sparse : public IndexBase {
   // Forward work includes both sorted vectors, posting work their list sizes.
   absl::StatusOr<bool> PreferPrefilter(const std::vector<Entry> &entries,
                                        size_t candidate_count,
-                                       cancel::Base *cancel = nullptr) const;
+                                       cancel::Token *cancel = nullptr) const;
 
  private:
   using DocId = uint32_t;

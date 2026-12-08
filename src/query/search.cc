@@ -844,7 +844,7 @@ void EvaluatePrefilteredKeys(
         }
       }
       iterator->Next();
-      if (parameters.cancellation_token->IsCancelled()) {
+      if (parameters.cancellation_token.IsCancelled()) {
         return;
       }
     }
@@ -894,7 +894,7 @@ CalcBestMatchingInkeys(const SearchParameters &parameters,
   // since INKEYS are already unique (flat_hash_set, iterated once).
   absl::flat_hash_set<const char *> top_keys;
   for (const auto &key_str : *parameters.inkeys) {
-    if (parameters.cancellation_token->IsCancelled()) {
+    if (parameters.cancellation_token.IsCancelled()) {
       break;
     }
     InternedStringPtr key = StringInternStore::Intern(key_str);
@@ -1290,7 +1290,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
       if (direct_inkeys &&
           !parameters.index_schema->GetIndexKeyInfo().contains(key)) {
         iterator->Next();
-        if (parameters.cancellation_token->IsCancelled()) {
+        if (parameters.cancellation_token.IsCancelled()) {
           cancelled = true;
           break;
         }
@@ -1302,7 +1302,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
           (parameters.inkeys.has_value() &&
            !parameters.inkeys->contains(key->Str()))) {
         iterator->Next();
-        if (parameters.cancellation_token->IsCancelled()) {
+        if (parameters.cancellation_token.IsCancelled()) {
           cancelled = true;
           break;
         }
@@ -1353,7 +1353,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
         }
       }
       iterator->Next();
-      if (parameters.cancellation_token->IsCancelled()) {
+      if (parameters.cancellation_token.IsCancelled()) {
         cancelled = true;
         break;
       }
@@ -1818,12 +1818,12 @@ absl::StatusOr<std::vector<indexes::BorrowedNeighbor>> DoSearchNonVector(
                             .distance = 0.0f,
                             .score = raw});
         iterator->Next();
-        if (parameters.cancellation_token->IsCancelled()) {
+        if (parameters.cancellation_token.IsCancelled()) {
           break;
         }
       }
       if (borrowed.size() >= max_keys ||
-          parameters.cancellation_token->IsCancelled()) {
+          parameters.cancellation_token.IsCancelled()) {
         break;
       }
     }
@@ -1878,7 +1878,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
       auto *predicate = parameters.filter_parse_results.root_predicate.get();
       return !predicate || evaluator.Evaluate(*predicate, key);
     };
-    auto cancellation = parameters.cancellation_token;
+    auto &cancellation = parameters.cancellation_token;
     std::vector<InternedStringPtr> candidates;
     bool use_prefilter = false;
     auto *predicate = parameters.filter_parse_results.root_predicate.get();
@@ -1895,7 +1895,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
           EvaluateFilterAsPrimary(parameters, predicate, fetchers, false);
       VMSDK_ASSIGN_OR_RETURN(
           use_prefilter, sparse->PreferPrefilter(parameters.sparse_query,
-                                                 estimate, cancellation.get()));
+                                                 estimate, &cancellation));
       if (use_prefilter) {
         EvaluatePrefilteredKeys(
             parameters, fetchers,
@@ -1909,14 +1909,14 @@ absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
       VMSDK_ASSIGN_OR_RETURN(use_prefilter,
                              sparse->PreferPrefilter(parameters.sparse_query,
                                                      parameters.inkeys->size(),
-                                                     cancellation.get()));
+                                                     &cancellation));
       if (use_prefilter) {
         for (const auto &key : *parameters.inkeys) {
           candidates.push_back(StringInternStore::Intern(key));
         }
       }
     }
-    if (cancellation->IsCancelled()) {
+    if (cancellation.IsCancelled()) {
       return absl::DeadlineExceededError("Sparse prefilter cancelled");
     }
     if (use_prefilter) {
@@ -2165,7 +2165,7 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
       // command input into a successful (possibly partial) result.
       parameters.is_sparse_query = true;
       auto decoded = indexes::Sparse::Decode(
-          parameters.query, parameters.cancellation_token.get());
+          parameters.query, &parameters.cancellation_token);
       if (!decoded.ok()) {
         return decoded.status();
       }
@@ -2179,10 +2179,8 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
   // iteration loop produces when it discovers cancellation mid-search) so the
   // coordinator tracker counts this as a "successful" node with 0 results —
   // enabling partial results from other shards that did complete.
-  if (parameters.cancellation_token->IsCancelled()) {
-    if (vector_index &&
-        vector_index->GetIndexerType() == indexes::IndexerType::kSparse) {
-      // The deadline can expire in the final block between decoder polls.
+  if (parameters.cancellation_token.IsCancelled()) {
+    if (parameters.is_sparse_query) {
       return absl::DeadlineExceededError(kTimeoutMsg);
     }
     return absl::OkStatus();

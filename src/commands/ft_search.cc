@@ -288,9 +288,9 @@ absl::Status ProcessNeighborsForQuery(ValkeyModuleCtx *ctx,
   }
   // Handle vector queries
 
-  query::ProcessNeighborsForReply(
+  VMSDK_RETURN_IF_ERROR(query::ProcessNeighborsForReply(
       ctx, command.index_schema->GetAttributeDataType(),
-      search_result.neighbors, command, vector_identifier);
+      search_result.neighbors, command, vector_identifier));
   // Adjust total count based on neighbors removed during processing
   // due to filtering or missing attributes.
   search_result.total_count -= (original_size - search_result.neighbors.size());

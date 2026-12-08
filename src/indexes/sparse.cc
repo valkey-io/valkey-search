@@ -37,7 +37,7 @@ absl::StatusOr<float> Distance(double dot) {
 // order.
 absl::StatusOr<std::optional<double>> Dot(
     const std::vector<Sparse::Entry> &record,
-    const std::vector<Sparse::Entry> &query, cancel::Base *cancel) {
+    const std::vector<Sparse::Entry> &query, cancel::Token *cancel) {
   size_t steps = 0;
   size_t i = 0, j = 0;
   double sum = 0;
@@ -76,7 +76,7 @@ absl::Status Sparse::CheckQuerySize(absl::string_view blob, size_t &remaining) {
 // Decodes strictly increasing dimensions, omits zero weights, and polls the
 // deadline every 256 pairs. Bit checks reject NaN/Inf even under fast-math.
 absl::StatusOr<std::vector<Sparse::Entry>> Sparse::Decode(
-    absl::string_view blob, cancel::Base *cancel) {
+    absl::string_view blob, cancel::Token *cancel) {
   if (blob.size() % 8 != 0) {
     return absl::InvalidArgumentError("SPARSE requires uint32/FLOAT32 pairs");
   }
@@ -105,14 +105,23 @@ absl::StatusOr<std::vector<Sparse::Entry>> Sparse::Decode(
       entries.push_back({dimension, weight});
     }
   }
+  // Avoid retaining the wire size in the forward index for zero-heavy blobs.
+  if (entries.size() < entries.capacity() / 2) {
+    entries.shrink_to_fit();
+  }
   return entries;
 }
 
 // Re-scores a current HASH value after mutation; no overlap removes the hit.
 absl::StatusOr<float> Sparse::RecomputeDistance(
     absl::string_view record, const std::vector<Entry> &query) {
-  VMSDK_ASSIGN_OR_RETURN(auto a, Decode(record));
-  VMSDK_ASSIGN_OR_RETURN(auto score, Dot(a, query, nullptr));
+  auto entries = Decode(record);
+  if (!entries.ok()) {
+    // Invalid HASH values leave the index on ingestion. A pending mutation
+    // must omit the same hit, while a valid score overflow fails the query.
+    return absl::NotFoundError("Invalid sparse record");
+  }
+  VMSDK_ASSIGN_OR_RETURN(auto score, Dot(*entries, query, nullptr));
   if (!score) {
     return absl::NotFoundError("No sparse overlap");
   }
@@ -234,7 +243,7 @@ absl::StatusOr<bool> Sparse::RemoveRecord(const InternedStringPtr &key,
 // phase. Cancellation also covers dimensions absent from the index.
 absl::StatusOr<bool> Sparse::PreferPrefilter(
     const std::vector<Entry> &entries, size_t candidate_count,
-    cancel::Base *cancel) const ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    cancel::Token *cancel) const ABSL_NO_THREAD_SAFETY_ANALYSIS {
   size_t inspected = 0;
   double posting_work = 0;
   for (const auto &entry : entries) {
@@ -302,7 +311,7 @@ absl::StatusOr<std::vector<Neighbor>> Sparse::Search(
   };
   size_t visited = 0;
   auto expired = [&] {
-    return (visited++ & 255) == 0 && cancellation->IsCancelled();
+    return (visited++ & 255) == 0 && cancellation.IsCancelled();
   };
   if (candidates) {
     for (const auto &key : *candidates) {
@@ -314,7 +323,7 @@ absl::StatusOr<std::vector<Neighbor>> Sparse::Search(
         continue;
       }
       auto score =
-          Dot(records_[it->second].entries, entries, cancellation.get());
+          Dot(records_[it->second].entries, entries, &cancellation);
       if (!score.ok()) {
         break;  // Dot was interrupted; this candidate is incomplete.
       }
@@ -351,7 +360,7 @@ absl::StatusOr<std::vector<Neighbor>> Sparse::Search(
         }
         const auto &list = posting->second;
         for (size_t begin = 0; begin < list.size(); begin += 256) {
-          if (cancellation->IsCancelled()) {
+          if (cancellation.IsCancelled()) {
             return absl::DeadlineExceededError("Sparse search cancelled");
           }
           const size_t end = std::min(begin + 256, list.size());
@@ -372,7 +381,7 @@ absl::StatusOr<std::vector<Neighbor>> Sparse::Search(
         scores[id] += term;
       }));
       for (size_t word = 0; word < seen.size(); ++word) {
-        if (word % 4 == 0 && cancellation->IsCancelled()) {
+        if (word % 4 == 0 && cancellation.IsCancelled()) {
           break;
         }
         for (auto mask = seen[word]; mask; mask &= mask - 1) {
@@ -393,16 +402,24 @@ absl::StatusOr<std::vector<Neighbor>> Sparse::Search(
       }
     }
   }
-  if (cancellation->IsCancelled() && (!partial || heap.empty())) {
+  if (cancellation.IsCancelled() && (!partial || heap.empty())) {
     return absl::DeadlineExceededError("Sparse search cancelled");
   }
   std::vector<Neighbor> result;
   result.reserve(heap.size());
   while (!heap.empty()) {
+    // The heap emits worst first. A partial reply still needs the entire
+    // retained heap, whereas a strict request can stop immediately.
+    if (!partial && result.size() % 256 == 0 && cancellation.IsCancelled()) {
+      return absl::DeadlineExceededError("Sparse search cancelled");
+    }
     result.emplace_back(records_[heap.top().id].key, heap.top().distance);
     heap.pop();
   }
   std::reverse(result.begin(), result.end());
+  if (!partial && cancellation.IsCancelled()) {
+    return absl::DeadlineExceededError("Sparse search cancelled");
+  }
   return result;
 }
 

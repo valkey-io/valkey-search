@@ -3867,6 +3867,20 @@ TEST(IndexSchemaMinVersionTest, SparseVectorRequires13) {
   EXPECT_EQ(MinVersionOf(schema), kRelease13);
 }
 
+TEST(IndexSchemaMinVersionTest, SparsePreservesTextLanguageValidation) {
+  data_model::IndexSchema schema;
+  schema.set_name("idx");
+  schema.add_attributes()->mutable_index()->mutable_sparse_index();
+  schema.add_attributes()->mutable_index()->mutable_text_index();
+  schema.set_language(data_model::LANGUAGE_ENGLISH);
+  EXPECT_EQ(MinVersionOf(schema), kRelease13);
+  schema.set_language(static_cast<data_model::Language>(999));
+  google::protobuf::Any any;
+  any.PackFrom(schema);
+  EXPECT_EQ(IndexSchema::GetMinVersion(any).status().code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
 TEST(IndexSchemaMinVersionTest, Float32VectorDoesNotRequire13) {
   EXPECT_LT(MinVersionOf(
                 MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_FLOAT32)),

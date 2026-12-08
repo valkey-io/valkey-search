@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -38,6 +39,7 @@
 #include "src/rdb_serialization.h"
 #include "src/schema_manager.h"
 #include "src/server_events.h"
+#include "src/utils/cancel.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search.h"
 #include "src/vector_registry.h"
@@ -767,6 +769,22 @@ inline AttributeData MakeDeletionAttributeData(
 }
 
 }  // namespace testing_infra
+
+// A cancellation token for tests that counts every poll and reports cancelled
+// from poll `grace` + 1 on; by default it never does.
+class PollCountingToken {
+ public:
+  explicit PollCountingToken(size_t grace = std::numeric_limits<size_t>::max())
+      : polls_(std::make_shared<size_t>(0)),
+        token_(cancel::MakeForTesting(
+            [polls = polls_, grace] { return ++*polls > grace; })) {}
+  const cancel::Token &token() const { return token_; }
+  int polls() const { return static_cast<int>(*polls_); }
+
+ private:
+  std::shared_ptr<size_t> polls_;
+  cancel::Token token_;
+};
 
 }  // namespace valkey_search
 

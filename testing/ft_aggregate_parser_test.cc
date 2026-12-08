@@ -788,6 +788,25 @@ TEST_F(ParseCommandRegistrationTest, NonVectorOneVrPredicate) {
   EXPECT_EQ(params.vr_score_field_name_, "my_dist");
 }
 
+// A score named `__key` is rejected, as FT.HYBRID rejects YIELD_SCORE_AS
+// __key (#1775). Before, seeding the columns aborted.
+TEST_F(ParseCommandRegistrationTest, ScoreNamedKeyIsRejected) {
+  auto schema = MakeSchemaWithVec("vec");
+  std::string blob = MakeBlob3();
+  for (absl::string_view query :
+       {"*=>[KNN 3 @vec $blob AS __key]",
+        "@vec:[VECTOR_RANGE 0.5 $blob]=>{$yield_distance_as: __key}"}) {
+    AggregateParameters params(0);
+    params.index_schema = schema;
+    params.parse_vars.query_string = query;
+    params.parse_vars.params["blob"] = {1, absl::string_view(blob)};
+    EXPECT_EQ(RunParseCommandStatus(params).message(),
+              "Score name `__key` attempts to redefine the reserved `__key` "
+              "field")
+        << query;
+  }
+}
+
 // Non-vector query with two VR predicates: rejected in the single-VR model.
 TEST_F(ParseCommandRegistrationTest, NonVectorTwoVrPredicatesRejected) {
   auto schema = MakeSchemaWithVec("vec");

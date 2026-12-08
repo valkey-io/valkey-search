@@ -283,11 +283,16 @@ absl::Status AggregateParameters::ParseCommand(vmsdk::ArgsIterator &itr) {
   if (score_as == nullptr) {
     score_as = vmsdk::MakeUniqueValkeyString("__score");
   }
+  auto score_sv = vmsdk::ToStringView(score_as.get());
+  // The score cannot take the key's name, as in FT.HYBRID YIELD_SCORE_AS.
+  if (score_sv == "__key") {
+    return absl::InvalidArgumentError(
+        "Score name `__key` attempts to redefine the reserved `__key` field");
+  }
   // Ensure that key is first value if it gets included...
   CHECK(AddRecordAttribute("__key", "__key", "__key",
                            indexes::IndexerType::kNone,
                            expr::Expression::Type::kString) == kKeyColumn);
-  auto score_sv = vmsdk::ToStringView(score_as.get());
   CHECK(AddRecordAttribute(score_sv, score_sv, score_sv,
                            indexes::IndexerType::kNone,
                            expr::Expression::Type::kNumber) == kScoreColumn);

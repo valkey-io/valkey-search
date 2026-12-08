@@ -842,7 +842,7 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     ValkeyModuleCtx* /*ctx*/, const AttributeDataType* attribute_data_type,
     const data_model::VectorIndex& vector_index_proto,
     absl::string_view attribute_identifier, SupplementalContentChunkIter&& iter,
-    int db_num) {
+    int db_num, TrackedKeys* /*key_labels*/) {
 #if defined(__linux__) && defined(__x86_64__)
   const absl::Time load_start = absl::Now();
   RDBChunkInputStream input(std::move(iter));
@@ -1120,7 +1120,7 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::Search(
   // SVS can't be cancelled mid-search and polls the token too rarely for its
   // periodic deadline check, so check the deadline now that it has returned.
   // Without partial results, a timed-out query reports the timeout.
-  if (!enable_partial_results && cancellation_token->IsCancelledNow()) {
+  if (!enable_partial_results && cancellation_token.IsCancelledNow()) {
     return absl::CancelledError(query::kTimeoutMsg);
   }
   return this->CreateReply(knn);
@@ -1135,36 +1135,64 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::Search(
 #endif
 }
 
-// Fetches up to search.max-nonvector-search-results-fetched nearest
-// neighbors and keeps those within the radius. When the fetch reaches the cap
-// with its farthest candidate still in range, keys may be missing, so every
-// vector is scanned exactly instead.
+// Fetches up to the result cap's worth of nearest neighbors and keeps those
+// within the radius. When the fetch reaches the cap with its farthest
+// candidate still in range, keys may be missing, so every vector is scanned
+// exactly instead. SVS_VAMANA accepts $EPSILON but doesn't use it.
 template <typename T>
-absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::SearchRange(
-    absl::string_view query, float radius, cancel::Token& cancellation_token,
-    std::unique_ptr<hnswlib::BaseFilterFunctor> filter) {
+absl::StatusOr<RangeResult> VectorSVS<T>::SearchRange(
+    absl::string_view query, const RangeQuery& range,
+    cancel::Token& cancellation_token) {
 #if defined(__linux__) && defined(__x86_64__)
-  const size_t max_candidates = static_cast<size_t>(
-      options::GetMaxNonVectorSearchResultsFetched().GetValue());
+  VMSDK_ASSIGN_OR_RETURN(const float radius,
+                         this->ValidateRangeSearchInputs(query, range));
+  // As in SearchKnn, checked before the exact-scan shortcuts below.
+  if (!unavailable_.empty()) {
+    return absl::UnimplementedError(unavailable_);
+  }
+  VMSDK_RETURN_IF_ERROR(
+      CheckFiniteVector<T>(reinterpret_cast<const T*>(query.data()),
+                           static_cast<size_t>(dimensions_)));
+  const size_t max_candidates = RangeResultLimit(
+      range, static_cast<size_t>(
+                 options::GetMaxNonVectorSearchResultsFetched().GetValue()));
+  auto exact_scan = [&](RangeFallback fallback) {
+    RangeResult result = this->SearchRangeExhaustive(
+        query, radius, cancellation_token, max_candidates, range.filter);
+    result.fallback = fallback;
+    return result;
+  };
+  // A cap of 0 uses the bounded exact scan to look for one witness.
+  if (max_candidates == 0) {
+    return exact_scan(RangeFallback::kCapZero);
+  }
+  // COSINE distances clamp into [0, 2], so radius 2 holds every key.
+  if (this->normalize_ && radius >= 2.0f) {
+    return exact_scan(RangeFallback::kCosineFullRadius);
+  }
   VMSDK_ASSIGN_OR_RETURN(
-      auto knn, SearchKnn(query, max_candidates, filter.get(), std::nullopt));
+      auto knn,
+      SearchKnn(query, max_candidates, range.filter, range.ef_runtime));
   // As in Search: check the deadline now that SVS has returned. A timed-out
   // query keeps the candidates SVS found and skips the exhaustive scan; the
   // caller reports the timeout unless partial results are enabled.
-  const bool timed_out = cancellation_token->IsCancelledNow();
+  const bool timed_out = cancellation_token.IsCancelledNow();
 
   const bool fetch_full = knn.size() >= max_candidates;
   if (!timed_out && fetch_full &&
       (knn.empty() || this->ClampCosineDistance(knn.top().first) <= radius)) {
-    query::RecordNonVectorResultsFetchedLimited();
-    return this->SearchRangeExhaustive(query, radius, cancellation_token,
-                                       filter.get());
+    // A probe only has to lose to its sibling, so it reports truncation
+    // instead of paying for the scan.
+    if (range.probe_limit.has_value()) {
+      return RangeResult{.truncated = true};
+    }
+    return exact_scan(RangeFallback::kShellFilled);
   }
 
-  std::vector<Neighbor> neighbors;
-  neighbors.reserve(knn.size());
+  RangeResult result;
+  result.neighbors.reserve(knn.size());
   for (; !knn.empty(); knn.pop()) {
-    if (!timed_out && cancellation_token->IsCancelled()) {
+    if (!timed_out && cancellation_token.IsCancelled()) {
       break;
     }
     const auto [distance, label] = knn.top();
@@ -1174,15 +1202,14 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::SearchRange(
     }
     auto key = this->GetKeyDuringSearch(label);
     if (key.ok()) {
-      neighbors.emplace_back(*key, clamped);
+      result.neighbors.emplace_back(*key, clamped);
     }
   }
-  return neighbors;
+  return result;
 #else
   (void)query;
-  (void)radius;
+  (void)range;
   (void)cancellation_token;
-  (void)filter;
   return absl::UnimplementedError(kUnavailableMsg);
 #endif
 }
@@ -1812,7 +1839,7 @@ VectorRecord& VectorSVS<T>::GetOrCreateVectorLockFree(uint64_t internal_id) {
 }
 
 template <typename T>
-VectorRecord& VectorSVS<T>::GetVector(uint64_t internal_id) const {
+VectorRecord VectorSVS<T>::GetVector(uint64_t internal_id) const {
   absl::ReaderMutexLock lock(&label_mutex_);
   return GetVectorLockFree(internal_id);
 }

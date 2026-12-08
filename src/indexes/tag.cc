@@ -37,14 +37,6 @@ namespace valkey_search::indexes {
 
 namespace {
 
-// INFO counter for the non-UTF-8 TAG compatibility defect (see
-// COMPATIBILITY.md). Statically constructed because AddRecord/ModifyRecord run
-// on worker threads, where VALKEY_SEARCH_COMPATIBILITY_FIX's lazily
-// constructed counter is unsafe.
-vmsdk::info_field::Integer tag_rejects_non_utf8_compat_counter(
-    "compatibility", "compatibility-tag_rejects_non_utf8",
-    vmsdk::info_field::IntegerBuilder().App());
-
 // Redisearch rejects non-UTF-8 TAG data. This is gated on
 // search.emulate-release so the legacy behavior (index it) is preserved by
 // default.
@@ -52,11 +44,9 @@ bool RejectNonUtf8(absl::string_view data) {
   if (ABSL_PREDICT_TRUE(utils::IsValidUtf8(data))) {
     return false;
   }
-  if (options::EnabledInVersion(1, 3, 0)) {
-    return true;
-  }
-  tag_rejects_non_utf8_compat_counter.Increment();
-  return false;
+  return VALKEY_SEARCH_COMPATIBILITY_FIX(
+      1, 3, 0, "tag_rejects_non_utf8", [] { return true; },
+      [] { return false; });
 }
 
 inline uintptr_t SlotToStorage(void *p) {
@@ -100,6 +90,10 @@ bool IsValidPrefix(absl::string_view str) {
 Tag::Tag(const data_model::TagIndex &tag_index_proto)
     : IndexBase(IndexerType::kTag),
       separator_(tag_index_proto.separator()[0]),
+      explicit_separator_(
+          tag_index_proto.has_explicit_separator()
+              ? std::optional<bool>(tag_index_proto.explicit_separator())
+              : std::nullopt),
       case_sensitive_(tag_index_proto.case_sensitive()),
       tree_(raxNew()) {}
 
@@ -114,6 +108,31 @@ std::string Tag::Normalize(absl::string_view tag) const {
     c = absl::ascii_tolower(static_cast<unsigned char>(c));
   }
   return out;
+}
+
+absl::flat_hash_set<std::string> Tag::NormalizeTags(
+    const absl::flat_hash_set<absl::string_view> &tags) const {
+  absl::flat_hash_set<std::string> normalized;
+  normalized.reserve(tags.size());
+  for (const auto &tag : tags) {
+    normalized.insert(Normalize(tag));
+  }
+  return normalized;
+}
+
+template <typename TagSet>
+void Tag::ApplyTagDiff(const InternedStringPtr &key, const TagSet &old_tags,
+                       const TagSet &new_tags) {
+  for (const auto &tag : new_tags) {
+    if (!old_tags.contains(tag)) {
+      IndexTagForKey(tag, key);
+    }
+  }
+  for (const auto &tag : old_tags) {
+    if (!new_tags.contains(tag)) {
+      DeindexTagForKey(tag, key);
+    }
+  }
 }
 
 void Tag::IndexTagForKey(absl::string_view tag, const InternedStringPtr &key) {
@@ -265,19 +284,18 @@ absl::StatusOr<RecordResult> Tag::ModifyRecord(const InternedStringPtr &key,
         absl::StrCat("Key `", key->Str(), "` not found"));
   }
   auto &tag_info = it->second;
+  // Interning makes equal values share a pointer.
+  if (tag_info.raw_tag_string == interned_data) {
+    return RecordResult::kAdded;
+  }
   auto old_parsed_tags = ParseRecordTags(*tag_info.raw_tag_string, separator_);
 
-  // insert new tags that are not present in the old tags.
-  for (const auto &tag : new_parsed_tags) {
-    if (!old_parsed_tags.contains(tag)) {
-      IndexTagForKey(tag, key);
-    }
-  }
-  // remove old tags that are not present in the new tags.
-  for (const auto &tag : old_parsed_tags) {
-    if (!new_parsed_tags.contains(tag)) {
-      DeindexTagForKey(tag, key);
-    }
+  if (case_sensitive_) {
+    ApplyTagDiff(key, old_parsed_tags, new_parsed_tags);
+  } else {
+    auto old_tags = NormalizeTags(old_parsed_tags);
+    auto new_tags = NormalizeTags(new_parsed_tags);
+    ApplyTagDiff(key, old_tags, new_tags);
   }
 
   tag_info.raw_tag_string = std::move(interned_data);
@@ -327,6 +345,9 @@ std::unique_ptr<data_model::Index> Tag::ToProto() const {
   auto index_proto = std::make_unique<data_model::Index>();
   auto tag_index = std::make_unique<data_model::TagIndex>();
   tag_index->set_separator(absl::string_view(&separator_, 1));
+  if (explicit_separator_.has_value()) {
+    tag_index->set_explicit_separator(*explicit_separator_);
+  }
   tag_index->set_case_sensitive(case_sensitive_);
   index_proto->set_allocated_tag_index(tag_index.release());
   return index_proto;

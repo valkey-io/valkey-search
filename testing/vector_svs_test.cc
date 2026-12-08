@@ -143,14 +143,17 @@ VectorBase *AsBase(const std::shared_ptr<VectorSVS<float>> &p) {
   return p.get();
 }
 
-// A token that is never cancelled and never checks the deadline, for tests
-// that search from several threads at once.
-class NeverCancelledToken : public cancel::Base {
- public:
-  bool IsCancelled() override { return false; }
-  bool IsCancelledNow() override { return false; }
-  void Cancel() override {}
-};
+// A token that is never cancelled and never reads the clock, for tests that
+// search from several threads at once.
+cancel::Token NeverCancelledToken() {
+  return cancel::MakeForTesting([] { return false; });
+}
+
+// A token whose deadline has already passed. Its periodic poll reads the clock
+// only every TimeoutPollFrequency calls, so IsCancelled() still returns false
+// for the first polls while IsCancelledNow() reports the deadline: what an SVS
+// query sees when it times out between the token's periodic deadline checks.
+cancel::Token DeadlinePassedToken() { return cancel::Make(-1, nullptr); }
 
 class VectorSVSTest : public ValkeySearchTest {
  public:
@@ -404,7 +407,7 @@ TEST_F(VectorSVSTest, SaveWhileSearchingIsExclusive) {
     readers.emplace_back([&, t] {
       // A token per reader that never reads the clock: a token serves one
       // query at a time, and the test module's clock isn't thread-safe.
-      cancel::Token token = std::make_shared<NeverCancelledToken>();
+      cancel::Token token = NeverCancelledToken();
       for (size_t q = t; !stop.load(); q = (q + 1) % kNumVectors) {
         auto result = (*index)->Search(VectorToStr(vectors[q]), 5, token);
         if (!result.ok() || result->empty()) ++failed_searches;
@@ -2248,16 +2251,6 @@ TEST_F(VectorSVSTest, Sq8RebuildFromKeyspaceConverts) {
 
 // -- Timeouts -----------------------------------------------------------------
 
-// A token whose periodic poll never fires, but whose immediate check reports
-// the deadline as passed: what an SVS query sees when it times out between
-// the token's periodic deadline checks.
-class DeadlinePassedToken : public cancel::Base {
- public:
-  bool IsCancelled() override { return false; }
-  bool IsCancelledNow() override { return true; }
-  void Cancel() override {}
-};
-
 TEST_F(VectorSVSTest, SearchChecksDeadlineAfterReturning) {
   auto index = VectorSVS<float>::Create(
       CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
@@ -2269,7 +2262,7 @@ TEST_F(VectorSVSTest, SearchChecksDeadlineAfterReturning) {
     VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
                                                    VectorToStr(vectors[i])));
   }
-  cancel::Token token = std::make_shared<DeadlinePassedToken>();
+  cancel::Token token = DeadlinePassedToken();
   const auto query = VectorToStr(vectors[0]);
 
   auto without_partial =
@@ -2411,8 +2404,9 @@ TEST_P(VectorSVSMetricTest, ScoresAreDistancesOnEveryPath) {
 }
 
 // Radius 0.3 holds docs 1 (0.2) and 2 (0.0). Under the default cap the SVS
-// fetch is not full, so the radius filters it; with a cap of 1 the fetch is
+// fetch is not full, so the radius filters it; with a cap of 2 the fetch is
 // full and still in range, so the exhaustive scan answers. Both must agree.
+// With a cap of 1 the scan retains one of them and reports truncation.
 TEST_P(VectorSVSMetricTest, SearchRangeKeepsDocsWithinRadius) {
   const auto &param = GetParam();
   auto svs = CreatePopulatedSvs();
@@ -2423,21 +2417,37 @@ TEST_P(VectorSVSMetricTest, SearchRangeKeepsDocsWithinRadius) {
   absl::Cleanup restore = [&] {
     VMSDK_EXPECT_OK(fetch_cap.SetValue(saved_cap));
   };
-
-  for (const long long cap : {saved_cap, 1LL}) {
+  auto docs_within = [&](long long cap) {
     VMSDK_EXPECT_OK(fetch_cap.SetValue(cap));
-    auto result = svs->SearchRange(query, 0.3f, CancelNever());
+    auto result = svs->SearchRange(query, {.radius = 0.3f}, CancelNever());
     VMSDK_EXPECT_OK(result);
     std::vector<size_t> docs;
-    for (const auto &neighbor : *result) {
+    for (const auto &neighbor : result->neighbors) {
       const size_t doc = DocIndex(neighbor);
       EXPECT_NEAR(neighbor.distance, kMetricExpectedScores[doc],
                   param.tolerance)
           << "cap " << cap << " doc " << doc;
       docs.push_back(doc);
     }
-    EXPECT_THAT(docs, testing::UnorderedElementsAre(1, 2)) << "cap " << cap;
-  }
+    return std::make_pair(std::move(docs), std::move(*result));
+  };
+
+  auto [walk_docs, walk] = docs_within(saved_cap);
+  EXPECT_THAT(walk_docs, testing::UnorderedElementsAre(1, 2));
+  EXPECT_FALSE(walk.truncated);
+  EXPECT_EQ(walk.fallback, RangeFallback::kNone);
+
+  auto [scan_docs, scan] = docs_within(2);
+  EXPECT_THAT(scan_docs, testing::UnorderedElementsAre(1, 2));
+  EXPECT_FALSE(scan.truncated);
+  EXPECT_EQ(scan.fallback, RangeFallback::kShellFilled);
+
+  auto [capped_docs, capped] = docs_within(1);
+  EXPECT_THAT(capped_docs,
+              testing::ElementsAre(testing::AnyOf(testing::Eq(1u),
+                                                  testing::Eq(2u))));
+  EXPECT_TRUE(capped.truncated);
+  EXPECT_EQ(capped.fallback, RangeFallback::kShellFilled);
 }
 
 TEST_P(VectorSVSMetricTest, ZeroQueryScoresOne) {
@@ -2534,7 +2544,7 @@ TEST_P(VectorSVSL2CosineTest, NonFiniteQueryRejectedOnEveryPath) {
   EXPECT_TRUE(absl::IsInvalidArgument(
       (*index)->Search(query, 3, CancelNever()).status()));
   EXPECT_TRUE(absl::IsInvalidArgument(
-      (*index)->SearchRange(query, 1.0f, CancelNever()).status()));
+      (*index)->SearchRange(query, {.radius = 1.0f}, CancelNever()).status()));
 
   auto vectors = RandomVectors(5, kDimensions);
   for (size_t i = 0; i < vectors.size(); ++i) {
@@ -2550,7 +2560,7 @@ TEST_P(VectorSVSL2CosineTest, NonFiniteQueryRejectedOnEveryPath) {
   };
   VMSDK_EXPECT_OK(fetch_cap.SetValue(0));
   EXPECT_TRUE(absl::IsInvalidArgument(
-      (*index)->SearchRange(query, 1.0f, CancelNever()).status()));
+      (*index)->SearchRange(query, {.radius = 1.0f}, CancelNever()).status()));
 }
 
 // A failed SVS add counts in svs_add_exceptions_count; forced with an id SVS
@@ -2812,18 +2822,6 @@ TEST_P(VectorSVSL2CosineTest, RestoredIndexLogsWithItsTag) {
   VMSDK_EXPECT_OK(VectorSVSTestPeer::AddPoint(**loaded, 2, vectors[2].data()));
 }
 
-// A token whose deadline has passed but whose periodic poll hasn't noticed
-// yet: IsCancelledNow sees the deadline and latches it, as TokenImpl does.
-class ExpiredDeadlineToken : public cancel::Base {
- public:
-  bool IsCancelled() override { return cancelled_; }
-  bool IsCancelledNow() override { return cancelled_ = true; }
-  void Cancel() override { cancelled_ = true; }
-
- private:
-  bool cancelled_ = false;
-};
-
 // A range search that finishes after its deadline marks the token, so the
 // caller reports the timeout when partial results are disabled, and keeps the
 // in-range candidates SVS found for when they're enabled. With a fetch cap of
@@ -2846,12 +2844,14 @@ TEST_P(VectorSVSL2CosineTest, SearchRangeChecksDeadlineAfterSvs) {
   };
   VMSDK_EXPECT_OK(fetch_cap.SetValue(1));
 
-  cancel::Token token = std::make_shared<ExpiredDeadlineToken>();
-  auto result = (*index)->SearchRange(VectorToStr(vectors[0]), 0.001f, token);
+  cancel::Token token = DeadlinePassedToken();
+  auto result = (*index)->SearchRange(VectorToStr(vectors[0]),
+                                      {.radius = 0.001f}, token);
   VMSDK_EXPECT_OK(result);
-  EXPECT_TRUE(token->IsCancelled());
-  ASSERT_EQ(result->size(), 1u);
-  EXPECT_EQ((*result)[0].external_id, IndexToKey(0));
+  EXPECT_TRUE(token.IsCancelled());
+  EXPECT_EQ(result->fallback, RangeFallback::kNone);
+  ASSERT_EQ(result->neighbors.size(), 1u);
+  EXPECT_EQ(result->neighbors[0].external_id, IndexToKey(0));
 }
 
 // SVS settings as a build with an extra compression writes them: that

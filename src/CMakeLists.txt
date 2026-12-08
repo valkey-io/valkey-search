@@ -293,6 +293,7 @@ target_link_libraries(server_events PUBLIC cursor)
 target_link_libraries(server_events PUBLIC schema_manager)
 target_link_libraries(server_events PUBLIC valkey_search)
 target_link_libraries(server_events PUBLIC metadata_manager)
+target_link_libraries(server_events PUBLIC string_interning)
 target_link_libraries(server_events PUBLIC valkey_module)
 target_link_libraries(server_events PUBLIC vector_svs)
 

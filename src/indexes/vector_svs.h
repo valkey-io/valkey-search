@@ -155,8 +155,9 @@ class VectorSVS : public VectorType<T>,
       ValkeyModuleCtx *ctx, const AttributeDataType *attribute_data_type,
       const data_model::VectorIndex &vector_index_proto,
       absl::string_view attribute_identifier,
-      SupplementalContentChunkIter &&iter,
-      int db_num) ABSL_NO_THREAD_SAFETY_ANALYSIS;
+      SupplementalContentChunkIter &&iter, int db_num,
+      // Unused: SVS restores its key maps from the tracked-keys section.
+      TrackedKeys *key_labels = nullptr) ABSL_NO_THREAD_SAFETY_ANALYSIS;
   ~VectorSVS() override;
 
   size_t GetCapacity() const override ABSL_NO_THREAD_SAFETY_ANALYSIS;
@@ -172,9 +173,9 @@ class VectorSVS : public VectorType<T>,
   // Rejects vectors with non-finite components: SVS's graph search stalls on
   // NaN distances.
   bool IsValidVectorData(absl::string_view record) const override;
-  absl::StatusOr<std::vector<Neighbor>> SearchRange(
-      absl::string_view query, float radius, cancel::Token &cancellation_token,
-      std::unique_ptr<hnswlib::BaseFilterFunctor> filter = nullptr) override
+  absl::StatusOr<RangeResult> SearchRange(
+      absl::string_view query, const RangeQuery &range,
+      cancel::Token &cancellation_token) override
       ABSL_NO_THREAD_SAFETY_ANALYSIS;
 
  protected:
@@ -199,7 +200,7 @@ class VectorSVS : public VectorType<T>,
   // it; try_emplace instead of the base class's CHECK.
   VectorRecord &GetOrCreateVectorLockFree(uint64_t internal_id) override
       ABSL_LOCKS_EXCLUDED(label_mutex_);
-  VectorRecord &GetVector(uint64_t internal_id) const override
+  VectorRecord GetVector(uint64_t internal_id) const override
       ABSL_NO_THREAD_SAFETY_ANALYSIS;
   std::optional<hnswlib::tableint> GetAlgoIdLockFree(
       uint64_t internal_id) const override ABSL_NO_THREAD_SAFETY_ANALYSIS;

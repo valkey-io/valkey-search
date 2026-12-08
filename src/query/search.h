@@ -398,7 +398,9 @@ struct SearchParameters {
 
   SearchParameters() = default;
   SearchParameters(uint64_t timeout_ms, cancel::Token token, uint32_t db_num)
-      : timeout_ms(timeout_ms), cancellation_token(token), db_num_(db_num) {}
+      : timeout_ms(timeout_ms),
+        cancellation_token(std::move(token)),
+        db_num_(db_num) {}
 
   SearchParameters(SearchParameters &&) = default;
 

@@ -99,9 +99,15 @@ TEST(RefetchRateEstimatorTest, ShardWithNoShareGetsNoContent) {
 // ---------------------------------------------------------------------------
 
 // FT.SEARCH opts in; the base parameters do not.
-class BoundableSearchParameters : public UnitTestSearchParameters {
+class BoundableSearchParameters : public UnitTestSearchParameters,
+                                  public BoundedContentCapable {
  public:
-  bool SupportsBoundedContent() const override { return supports; }
+  const BoundedContentCapable *bounded_content() const override {
+    return supports ? this : nullptr;
+  }
+  size_t ContentNeededEnd(const SearchResult &) const override { return 0; }
+  void RestartWithFullContent(
+      std::unique_ptr<SearchParameters>) const override {}
   bool supports{true};
 };
 

@@ -98,11 +98,8 @@ class Metrics {
     std::atomic<uint64_t> coordinator_bytes_in{0};
     // Bounded content fan-out (query/content_bounded_fanout.h).
     std::atomic<uint64_t> bounded_content_queries{0};
-    std::atomic<uint64_t> bounded_content_single_round_queries{0};
-    std::atomic<uint64_t> bounded_content_refetch_queries{0};
-    std::atomic<uint64_t> bounded_content_missing_winners{0};
-    std::atomic<uint64_t> bounded_content_fetch_requests{0};
-    std::atomic<uint64_t> bounded_content_fetch_failures{0};
+    std::atomic<uint64_t> bounded_content_restarts{0};
+    std::atomic<uint64_t> bounded_content_restart_timeouts{0};
 
     // Global ingestion stats (counts across all indexes)
     std::atomic<uint64_t> ingest_hash_keys{0};

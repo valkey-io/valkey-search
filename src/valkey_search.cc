@@ -746,61 +746,25 @@ static vmsdk::info_field::Integer bounded_content_queries(
           return ValkeySearch::Instance().UsingCoordinator();
         }));
 
-// Bounded content fan-outs completed in one round.
-static vmsdk::info_field::Integer bounded_content_single_round_queries(
-    "coordinator", "bounded_content_single_round_queries",
+// Bounded content fan-outs re-run with full content.
+static vmsdk::info_field::Integer bounded_content_restarts(
+    "coordinator", "bounded_content_restarts",
     vmsdk::info_field::IntegerBuilder()
         .Dev()
         .Computed([]() -> long long {
-          return Metrics::GetStats().bounded_content_single_round_queries;
+          return Metrics::GetStats().bounded_content_restarts;
         })
         .VisibleIf([]() -> bool {
           return ValkeySearch::Instance().UsingCoordinator();
         }));
 
-// Bounded content fan-outs that needed a FetchContent round.
-static vmsdk::info_field::Integer bounded_content_refetch_queries(
-    "coordinator", "bounded_content_refetch_queries",
+// Bounded content fan-outs that needed a restart but were out of time.
+static vmsdk::info_field::Integer bounded_content_restart_timeouts(
+    "coordinator", "bounded_content_restart_timeouts",
     vmsdk::info_field::IntegerBuilder()
         .Dev()
         .Computed([]() -> long long {
-          return Metrics::GetStats().bounded_content_refetch_queries;
-        })
-        .VisibleIf([]() -> bool {
-          return ValkeySearch::Instance().UsingCoordinator();
-        }));
-
-// Winners that arrived without content and were fetched.
-static vmsdk::info_field::Integer bounded_content_missing_winners(
-    "coordinator", "bounded_content_missing_winners",
-    vmsdk::info_field::IntegerBuilder()
-        .Dev()
-        .Computed([]() -> long long {
-          return Metrics::GetStats().bounded_content_missing_winners;
-        })
-        .VisibleIf([]() -> bool {
-          return ValkeySearch::Instance().UsingCoordinator();
-        }));
-
-// Fetch requests sent (FetchContent, or local).
-static vmsdk::info_field::Integer bounded_content_fetch_requests(
-    "coordinator", "bounded_content_fetch_requests",
-    vmsdk::info_field::IntegerBuilder()
-        .Dev()
-        .Computed([]() -> long long {
-          return Metrics::GetStats().bounded_content_fetch_requests;
-        })
-        .VisibleIf([]() -> bool {
-          return ValkeySearch::Instance().UsingCoordinator();
-        }));
-
-// FetchContent requests that failed.
-static vmsdk::info_field::Integer bounded_content_fetch_failures(
-    "coordinator", "bounded_content_fetch_failures",
-    vmsdk::info_field::IntegerBuilder()
-        .Dev()
-        .Computed([]() -> long long {
-          return Metrics::GetStats().bounded_content_fetch_failures;
+          return Metrics::GetStats().bounded_content_restart_timeouts;
         })
         .VisibleIf([]() -> bool {
           return ValkeySearch::Instance().UsingCoordinator();

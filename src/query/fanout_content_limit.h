@@ -11,10 +11,10 @@
 // all K from one shard in the worst case, so today every shard returns K
 // results with content: N * K records moved to keep K. Bounded content asks
 // every shard for K candidates (keys and scores) but content for only its
-// first E_i. The coordinator still ranks every candidate, so the result is
-// exact; a winner that arrived without content is fetched from its shard in a
-// second round. A low E_i therefore costs latency on some queries, never
-// correctness.
+// first E_i. The coordinator still ranks every candidate; if a winner arrived
+// without content, the query is restarted once with full content, so the
+// result is the single-round one (content_bounded_fanout.h). A low E_i
+// therefore costs latency on some queries, never correctness.
 //
 // How E_i is chosen. Keys hash to slots, so a global winner lands on shard i
 // with probability p_i, the shard's share of the slots, and the number of

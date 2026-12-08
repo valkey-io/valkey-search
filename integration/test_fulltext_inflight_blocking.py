@@ -704,8 +704,8 @@ class TestFullTextInFlightBlockingCME(ValkeySearchClusterTestCaseDebugMode):
 
 class TestFullTextInFlightBlockingCMEBoundedContent(TestFullTextInFlightBlockingCME):
     """Every CME test above again with bounded content fan-out on, where a
-    shard checks contention only for the results it returns content for and
-    the rest are revalidated when the coordinator fetches them."""
+    shard checks contention only for the results it returns content for; a
+    winner past that is covered by the restart, which checks them all."""
 
     def append_startup_args(self, args: dict[str, str]) -> dict[str, str]:
         args = super().append_startup_args(args)
@@ -715,8 +715,8 @@ class TestFullTextInFlightBlockingCMEBoundedContent(TestFullTextInFlightBlocking
 
     def test_inflight_write_past_the_content_limit(self):
         """A write in flight to a winner past its shard's content limit (6 of
-        10 here) does not block that shard's search, but does block the
-        FetchContent for it, which then sees the written document."""
+        10 here) does not block that shard's round-1 search, but does block
+        the restart's search of it, which then sees the written document."""
         cluster_client: ValkeyCluster = self.new_cluster_client()
         primary_clients = self.get_all_primary_clients()
         keys = [f"doc:{{hot}}:{i:02d}" for i in range(12)]
@@ -732,7 +732,7 @@ class TestFullTextInFlightBlockingCMEBoundedContent(TestFullTextInFlightBlocking
             cluster_client.execute_command("HSET", key, "content", "hello world")
         IndexingTestHelper.wait_for_indexing_complete_on_all_nodes(primary_clients, "idx")
         winners = coordinator.execute_command("FT.SEARCH", "idx", "@content:hello")[1::2]
-        target = winners[7]  # Past the content limit: fetched in round 2.
+        target = winners[7]  # Past the content limit: needs the restart.
 
         owner.execute_command("FT._DEBUG PAUSEPOINT SET mutation_processing")
         writer, _, _ = run_in_thread(

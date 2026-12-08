@@ -23,14 +23,6 @@
 
 namespace valkey_search::query {
 
-void SeedContentFetch(SearchParameters &params,
-                      std::vector<indexes::Neighbor> candidates) {
-  // Every candidate is a global winner: resolve content for all of them.
-  params.content_limit.reset();
-  params.search_result.neighbors = std::move(candidates);
-  params.search_result.total_count = params.search_result.neighbors.size();
-}
-
 void ResolveContent(std::unique_ptr<SearchParameters> params) {
   vmsdk::VerifyMainThread();
   vmsdk::ScopedThreadCPUMonitor cpu_monitor(
@@ -51,7 +43,8 @@ void ResolveContent(std::unique_ptr<SearchParameters> params) {
 
   // Bounded content fan-out: only the first `content_limit` results (the head)
   // are resolved here; the rest go back to the coordinator as key and score,
-  // and are resolved on demand if they win (see query/fanout_content_limit.h).
+  // and if one of them wins, the coordinator restarts the query with full
+  // content (see query/content_bounded_fanout.h).
   // Without a content limit the head is every result.
   const size_t result_count = params->search_result.neighbors.size();
   const size_t head = std::min<size_t>(

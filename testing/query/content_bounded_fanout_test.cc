@@ -7,21 +7,19 @@
 
 #include "src/query/content_bounded_fanout.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "absl/status/status.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "gmock/gmock.h"
 #include "grpcpp/support/status.h"
 #include "gtest/gtest.h"
 #include "src/coordinator/client.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/util.h"
-#include "src/query/fanout_content_limit.h"
+#include "src/query/fanout.h"
 #include "src/query/fanout_statistics.h"
 #include "src/query/search.h"
 #include "src/utils/cancel.h"
@@ -34,67 +32,76 @@ namespace valkey_search::query::fanout {
 namespace {
 
 using ::testing::_;
-using ::testing::ElementsAre;
 
-// Records the completion instead of replying to a client.
-class CapturingSearch : public UnitTestSearchParameters {
+// An FT.SEARCH-like command that records its completion, or its restart,
+// instead of replying to a client.
+class CapturingSearch : public UnitTestSearchParameters,
+                        public BoundedContentCapable {
  public:
-  explicit CapturingSearch(std::unique_ptr<SearchParameters> *sink)
-      : sink_(sink) {}
-  bool SupportsBoundedContent() const override { return true; }
+  CapturingSearch(std::unique_ptr<SearchParameters> *completed,
+                  std::unique_ptr<SearchParameters> *restarted)
+      : completed_(completed), restarted_(restarted) {}
+  const BoundedContentCapable *bounded_content() const override { return this; }
+  size_t ContentNeededEnd(const SearchResult &result) const override {
+    return result.GetSerializationRange(*this).end_index;
+  }
+  void RestartWithFullContent(
+      std::unique_ptr<SearchParameters> self) const override {
+    *restarted_ = std::move(self);
+  }
   void QueryCompleteMainThread(
       std::unique_ptr<SearchParameters> self) override {
-    *sink_ = std::move(self);
+    *completed_ = std::move(self);
   }
   void QueryCompleteBackground(
       std::unique_ptr<SearchParameters> self) override {
-    *sink_ = std::move(self);
+    *completed_ = std::move(self);
   }
 
  private:
-  std::unique_ptr<SearchParameters> *sink_;
+  std::unique_ptr<SearchParameters> *completed_;
+  std::unique_ptr<SearchParameters> *restarted_;
 };
 
-void AddResult(coordinator::SearchIndexPartitionResponse &response,
-               const std::string &key, float score, bool with_content,
-               float distance = 0.0f, uint64_t sequence_number = 0) {
-  auto *entry = response.add_neighbors();
-  entry->set_key(key);
-  entry->set_score(score);
-  entry->set_distance(distance);
-  entry->set_sequence_number(sequence_number);
-  if (with_content) {
-    auto *content = entry->add_attribute_contents();
-    content->set_identifier("f");
-    content->set_content(key);
-  } else {
-    entry->set_content_omitted(true);
+// Adds `count` results scored from `top` down, the first `with_content` of
+// them with content, as a shard bounded to that many would reply.
+coordinator::SearchIndexPartitionResponse ShardReply(const std::string &prefix,
+                                                     int count, float top,
+                                                     int with_content) {
+  coordinator::SearchIndexPartitionResponse response;
+  for (int i = 0; i < count; ++i) {
+    auto *entry = response.add_neighbors();
+    entry->set_key(prefix + std::to_string(i));
+    entry->set_score(top - i);
+    if (i < with_content) {
+      auto *content = entry->add_attribute_contents();
+      content->set_identifier("f");
+      content->set_content(entry->key());
+    } else {
+      entry->set_content_omitted(true);
+    }
   }
-}
-
-// The keys a fetch request asks for.
-std::vector<std::string> FetchKeys(const coordinator::FetchContentRequest &r) {
-  std::vector<std::string> keys;
-  for (const auto &candidate : r.candidates()) {
-    keys.push_back(candidate.key());
-  }
-  return keys;
-}
-
-std::vector<std::string> Keys(const SearchResult &result) {
-  std::vector<std::string> keys;
-  for (const auto &neighbor : result.neighbors) {
-    keys.emplace_back(neighbor.external_id->Str());
-  }
-  return keys;
+  response.set_total_count(count);
+  return response;
 }
 
 class BoundedContentFanoutTest : public ValkeySearchTest {
  protected:
   static constexpr int kShards = 2;
+  // K = 10 over two equal shards: each is bounded to content for 8.
+  static constexpr uint64_t kLimit = 10;
+  static constexpr int kBounded = 8;
 
   void SetUp() override {
     ValkeySearchTest::SetUp();
+    auto &enabled = const_cast<vmsdk::config::Boolean &>(
+        options::GetFanoutBoundedContent());
+    was_enabled_ = enabled.GetValue();
+    VMSDK_EXPECT_OK(enabled.SetValue(true));
+    auto &min_bytes = options::GetFanoutContentMinBytes();
+    default_min_bytes_ = min_bytes.GetValue();
+    // The test documents are tiny; bound them regardless of size.
+    VMSDK_EXPECT_OK(min_bytes.SetValue(0));
     for (int shard = 0; shard < kShards; ++shard) {
       vmsdk::cluster_map::NodeInfo node;
       node.socket_address.primary_endpoint = "10.0.0." + std::to_string(shard);
@@ -110,421 +117,193 @@ class BoundedContentFanoutTest : public ValkeySearchTest {
           .WillByDefault([this, shard](auto request, auto done) {
             searches_[shard].push_back({std::move(request), std::move(done)});
           });
-      ON_CALL(*clients_[shard], FetchContent(_, _))
-          .WillByDefault([this, shard](auto request, auto done) {
-            fetches_[shard].push_back({std::move(request), std::move(done)});
-          });
     }
   }
 
-  // LIMIT `offset` `count`, every shard bounded to `content_limit`.
-  void Start(uint64_t offset, uint64_t count, uint64_t content_limit,
-             bool partial_results = false) {
-    auto search = std::make_unique<CapturingSearch>(&completed_);
+  void TearDown() override {
+    // Their index schemas unsubscribe from the keyspace event manager as they
+    // are destroyed, so they must go before the fixture tears it down.
+    completed_.reset();
+    restarted_.reset();
+    for (auto &pending : searches_) {
+      pending.clear();
+    }
+    VMSDK_EXPECT_OK(
+        options::GetFanoutContentMinBytes().SetValue(default_min_bytes_));
+    VMSDK_EXPECT_OK(
+        const_cast<vmsdk::config::Boolean &>(options::GetFanoutBoundedContent())
+            .SetValue(was_enabled_));
+    ValkeySearchTest::TearDown();
+  }
+
+  std::unique_ptr<CapturingSearch> MakeSearch(uint64_t offset, uint64_t count,
+                                              bool partial_results = false) {
+    auto search = std::make_unique<CapturingSearch>(&completed_, &restarted_);
+    search->index_schema = CreateIndexSchema("bounded").value();
     search->limit = LimitParameter{offset, count};
     search->enable_partial_results = partial_results;
-    cancellation_token_ = search->cancellation_token;
-    BoundedContentPlan plan{offset + count,
-                            ShardLimits(kShards, content_limit)};
-    VMSDK_EXPECT_OK(PerformBoundedContentFanoutAsync(
-        targets_, &pool_, std::move(search), std::move(plan),
-        /*sampler=*/nullptr, /*thread_pool=*/nullptr));
+    return search;
   }
 
-  // KNN `k`, every shard bounded to `content_limit`.
-  void StartKnn(int k, uint64_t content_limit, uint64_t offset = 0) {
-    auto search = std::make_unique<CapturingSearch>(&completed_);
-    search->attribute_alias = "vec";
-    search->k = k;
-    search->limit = LimitParameter{offset, static_cast<uint64_t>(k)};
-    BoundedContentPlan plan{static_cast<uint64_t>(k),
-                            ShardLimits(kShards, content_limit)};
-    VMSDK_EXPECT_OK(PerformBoundedContentFanoutAsync(
-        targets_, &pool_, std::move(search), std::move(plan),
-        /*sampler=*/nullptr, /*thread_pool=*/nullptr));
+  void Start(std::unique_ptr<SearchParameters> search,
+             ContentBounding bounding = ContentBounding::kAllowed) {
+    VMSDK_EXPECT_OK(
+        PerformSearchFanoutAsync(nullptr, targets_, &pool_, std::move(search),
+                                 /*thread_pool=*/nullptr, bounding));
   }
 
-  template <typename Request>
-  struct Pending {
-    std::unique_ptr<Request> request;
-    coordinator::SearchIndexPartitionCallback done;
-  };
-
-  template <typename Request>
-  static void Reply(std::vector<Pending<Request>> &pending,
-                    coordinator::SearchIndexPartitionResponse response,
-                    grpc::Status status = grpc::Status::OK) {
-    ASSERT_FALSE(pending.empty());
-    auto call = std::move(pending.front());
-    pending.erase(pending.begin());
+  void Reply(int shard, coordinator::SearchIndexPartitionResponse response,
+             grpc::Status status = grpc::Status::OK) {
+    ASSERT_FALSE(searches_[shard].empty());
+    auto call = std::move(searches_[shard].front());
+    searches_[shard].erase(searches_[shard].begin());
     call.done(status, response);
   }
+
+  // Whether every neighbor the completed query replies with has content.
+  bool AllHaveContent() const {
+    for (const auto &neighbor : completed_->search_result.neighbors) {
+      if (!neighbor.attribute_contents.has_value()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  struct Pending {
+    std::unique_ptr<coordinator::SearchIndexPartitionRequest> request;
+    coordinator::SearchIndexPartitionCallback done;
+  };
 
   testing::NiceMock<coordinator::MockClientPool> pool_;
   std::shared_ptr<coordinator::MockClient> clients_[kShards];
   std::vector<vmsdk::cluster_map::NodeInfo> targets_;
-  std::vector<Pending<coordinator::SearchIndexPartitionRequest>>
-      searches_[kShards];
-  std::vector<Pending<coordinator::FetchContentRequest>> fetches_[kShards];
+  std::vector<Pending> searches_[kShards];
   std::unique_ptr<SearchParameters> completed_;
-  cancel::Token cancellation_token_;
+  std::unique_ptr<SearchParameters> restarted_;
+  bool was_enabled_{false};
+  long long default_min_bytes_{0};
 };
 
-TEST_F(BoundedContentFanoutTest, EvenDataCompletesInOneRound) {
-  Start(/*offset=*/0, /*count=*/2, /*content_limit=*/1);
+TEST_F(BoundedContentFanoutTest, CoveredWindowCompletesWithoutRestart) {
+  Start(MakeSearch(0, kLimit));
+  for (int shard = 0; shard < kShards; ++shard) {
+    ASSERT_EQ(searches_[shard].size(), 1u);
+    EXPECT_EQ(searches_[shard][0].request->limit().number(), kLimit);
+    EXPECT_EQ(searches_[shard][0].request->content_limit(), kBounded);
+  }
+  // The two shards interleave, so the top 10 are their first 5 each, all
+  // with content; their key-only tails are past the window.
+  Reply(0, ShardReply("a", kLimit, 100, kBounded));
+  Reply(1, ShardReply("b", kLimit, 99.5, kBounded));
+
+  EXPECT_EQ(restarted_, nullptr);
+  ASSERT_NE(completed_, nullptr);
+  EXPECT_TRUE(completed_->search_result.status.ok());
+  EXPECT_TRUE(AllHaveContent());
+  EXPECT_EQ(completed_->search_result.total_count, 2 * kLimit);
+}
+
+TEST_F(BoundedContentFanoutTest, WinnerWithoutContentRestarts) {
+  Start(MakeSearch(0, kLimit));
+  // All 10 winners are on shard a, and its last 2 came without content.
+  Reply(0, ShardReply("a", kLimit, 100, kBounded));
+  Reply(1, ShardReply("b", kLimit, 50, kBounded));
+
+  EXPECT_EQ(completed_, nullptr);
+  ASSERT_NE(restarted_, nullptr);
+  // Round 1's results are discarded, not carried into the restart.
+  EXPECT_TRUE(restarted_->search_result.neighbors.empty());
+}
+
+TEST_F(BoundedContentFanoutTest, ResultInsideTheOffsetMustHaveContentToo) {
+  // Shard a owns one slot, so it is bounded to content for its first result
+  // only. Its second ranks inside the offset of LIMIT 5 5, while the window
+  // itself is all shard b's, with content.
+  vmsdk::cluster_map::ShardInfo small, large;
+  small.owned_slots = {{0, 0}};
+  large.owned_slots = {{1, 16383}};
+  targets_[0].shard = &small;
+  targets_[1].shard = &large;
+  auto search = MakeSearch(5, 5);
+  // A coordinator runs in cluster mode, where the merge keeps the offset's
+  // results instead of trimming them (SearchResult::TrimResults).
+  ON_CALL(*kMockValkeyModule, GetContextFlags(_))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_CLUSTER));
+  Start(std::move(search));
   ASSERT_EQ(searches_[0].size(), 1u);
-  EXPECT_EQ(searches_[0][0].request->limit().number(), 2u);
-  EXPECT_EQ(searches_[0][0].request->content_limit(), 1u);
+  const int a_bounded = searches_[0][0].request->content_limit();
+  ASSERT_LT(a_bounded, 2);
+  Reply(0, ShardReply("a", 2, 100, a_bounded));
+  Reply(1, ShardReply("b", kLimit, 98, kLimit));
 
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, true);
-  AddResult(r0, "c", 1, false);  // Key-only, but ranks below the top 2.
-  r0.set_total_count(2);
-  AddResult(r1, "b", 8, true);
-  r1.set_total_count(1);
-  Reply(searches_[0], r0);
+  // Skipped by the offset, but it must still be valid to take up its place.
   EXPECT_EQ(completed_, nullptr);
-  Reply(searches_[1], r1);
-
-  EXPECT_TRUE(fetches_[0].empty());
-  EXPECT_TRUE(fetches_[1].empty());
-  ASSERT_NE(completed_, nullptr);
-  EXPECT_TRUE(completed_->search_result.status.ok());
-  // "c" is key-only past the window, so it is not kept as backfill.
-  EXPECT_THAT(Keys(completed_->search_result), ElementsAre("a", "b"));
-  EXPECT_EQ(completed_->search_result.total_count, 3u);
+  EXPECT_NE(restarted_, nullptr);
 }
 
-TEST_F(BoundedContentFanoutTest, SkewFetchesOnlyMissingWinnersFromTheirShard) {
-  Start(0, 2, 1);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, true);
-  AddResult(r0, "b", 8, false, /*distance=*/0.25f,  // Winner, no content.
-            /*sequence_number=*/42);
-  AddResult(r1, "x", 1, true);
-  Reply(searches_[0], r0);
-  Reply(searches_[1], r1);
+TEST_F(BoundedContentFanoutTest, OutOfTimeCompletesWithoutRestart) {
+  auto search = MakeSearch(0, kLimit, /*partial_results=*/true);
+  search->cancellation_token = cancel::MakeForTesting([] { return true; });
+  Start(std::move(search));
+  Reply(0, ShardReply("a", kLimit, 100, kBounded));
+  Reply(1, ShardReply("b", kLimit, 50, kBounded));
 
-  EXPECT_EQ(completed_, nullptr);
-  EXPECT_TRUE(fetches_[1].empty());
-  ASSERT_EQ(fetches_[0].size(), 1u);
-  const auto &fetch = *fetches_[0][0].request;
-  EXPECT_THAT(FetchKeys(fetch), ElementsAre("b"));
-  EXPECT_FALSE(fetch.query().has_content_limit());
-  // The shard keeps the carried score unless the document changed since the
-  // first round, which it tells by the carried sequence number.
-  EXPECT_EQ(fetch.candidates(0).score(), 8.0f);
-  EXPECT_EQ(fetch.candidates(0).distance(), 0.25f);
-  EXPECT_EQ(fetch.candidates(0).sequence_number(), 42u);
-  EXPECT_TRUE(fetch.candidates(0).content_omitted());
-
-  coordinator::SearchIndexPartitionResponse fetched;
-  AddResult(fetched, "b", 8, true);
-  Reply(fetches_[0], fetched);
-
+  // No time for a restart: a partial reply of the results with content, the
+  // key-only ones still counted, as they matched.
+  EXPECT_EQ(restarted_, nullptr);
   ASSERT_NE(completed_, nullptr);
-  EXPECT_TRUE(completed_->search_result.status.ok());
-  const auto &neighbors = completed_->search_result.neighbors;
-  ASSERT_GE(neighbors.size(), 2u);
-  EXPECT_EQ(neighbors[1].external_id->Str(), "b");
-  EXPECT_TRUE(neighbors[1].attribute_contents.has_value());
+  EXPECT_TRUE(AllHaveContent());
+  const auto range =
+      completed_->search_result.GetSerializationRange(*completed_);
+  EXPECT_EQ(range.end_index - range.start_index, kLimit);
+  EXPECT_EQ(completed_->search_result.total_count, 2 * kLimit);
 }
 
-// Regression: key-only candidates past the window are neither winners nor
-// usable backfill; left in, the reply path counted them as removed results.
-TEST_F(BoundedContentFanoutTest, KeyOnlyCandidatesPastTheWindowAreDropped) {
-  Start(0, 2, 1);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, true);
-  AddResult(r0, "b", 8, false);  // Winner: fetched.
-  AddResult(r0, "c", 7, false);  // Past the window: dropped, not fetched.
-  r0.set_total_count(3);
-  AddResult(r1, "x", 1, true);  // Past the window, with content: kept.
-  r1.set_total_count(1);
-  Reply(searches_[0], r0);
-  Reply(searches_[1], r1);
-  ASSERT_EQ(fetches_[0].size(), 1u);
-  EXPECT_THAT(FetchKeys(*fetches_[0][0].request), ElementsAre("b"));
-  coordinator::SearchIndexPartitionResponse fetched;
-  AddResult(fetched, "b", 8, true);
-  Reply(fetches_[0], fetched);
-
-  ASSERT_NE(completed_, nullptr);
-  EXPECT_THAT(Keys(completed_->search_result), ElementsAre("a", "b", "x"));
-  EXPECT_EQ(completed_->search_result.total_count, 4u);
-}
-
-TEST_F(BoundedContentFanoutTest, CandidatesInsideTheOffsetAreValidated) {
-  // LIMIT 1 1: "a" is skipped by the offset, but must still be valid to
-  // take up its place.
-  Start(/*offset=*/1, /*count=*/1, /*content_limit=*/1);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, false);
-  AddResult(r0, "b", 8, false);
-  r0.set_total_count(2);
-  AddResult(r1, "c", 7, true);
-  r1.set_total_count(1);
-  Reply(searches_[0], r0);
-  Reply(searches_[1], r1);
-  ASSERT_EQ(fetches_[0].size(), 1u);
-  EXPECT_THAT(FetchKeys(*fetches_[0][0].request), ElementsAre("a", "b"));
-
-  // "a" no longer matches: "b" is now the one the offset skips, and "c" is
-  // the reply.
-  coordinator::SearchIndexPartitionResponse fetched;
-  AddResult(fetched, "b", 8, true);
-  Reply(fetches_[0], fetched);
-  ASSERT_NE(completed_, nullptr);
-  EXPECT_THAT(Keys(completed_->search_result), ElementsAre("c"));
-  EXPECT_EQ(completed_->search_result.total_count, 2u);  // 3 less "a".
-}
-
-TEST_F(BoundedContentFanoutTest, WinnerThatNoLongerMatchesIsReplacedByTheNext) {
-  Start(0, 2, 1);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, true);
-  AddResult(r0, "b", 8, false);
-  AddResult(r0, "c", 7, false);
-  r0.set_total_count(3);
-  AddResult(r1, "x", 1, true);
-  r1.set_total_count(1);
-  Reply(searches_[0], r0);
-  Reply(searches_[1], r1);
-  ASSERT_EQ(fetches_[0].size(), 1u);
-  EXPECT_THAT(FetchKeys(*fetches_[0][0].request), ElementsAre("b"));
-  Reply(fetches_[0], {});  // "b" no longer matches.
-
-  // "c" moved into the window without content: a second fetch round.
-  EXPECT_EQ(completed_, nullptr);
-  ASSERT_EQ(fetches_[0].size(), 1u);
-  EXPECT_THAT(FetchKeys(*fetches_[0][0].request), ElementsAre("c"));
-  coordinator::SearchIndexPartitionResponse fetched;
-  AddResult(fetched, "c", 7, true);
-  Reply(fetches_[0], fetched);
-
-  ASSERT_NE(completed_, nullptr);
-  EXPECT_TRUE(completed_->search_result.status.ok());
-  EXPECT_THAT(Keys(completed_->search_result), ElementsAre("a", "c", "x"));
-  for (const auto &neighbor : completed_->search_result.neighbors) {
-    EXPECT_TRUE(neighbor.attribute_contents.has_value());
+TEST_F(BoundedContentFanoutTest, RestartedFanoutNeverBoundsContent) {
+  Start(MakeSearch(0, kLimit), ContentBounding::kDisabled);
+  for (int shard = 0; shard < kShards; ++shard) {
+    ASSERT_EQ(searches_[shard].size(), 1u);
+    EXPECT_FALSE(searches_[shard][0].request->has_content_limit());
   }
-  EXPECT_EQ(completed_->search_result.total_count, 3u);  // 4 less "b".
+  // Even replies lacking content complete it: it cannot restart again.
+  Reply(0, ShardReply("a", kLimit, 100, kBounded));
+  Reply(1, ShardReply("b", kLimit, 50, kBounded));
+  EXPECT_EQ(restarted_, nullptr);
+  EXPECT_NE(completed_, nullptr);
 }
 
-TEST_F(BoundedContentFanoutTest, RoundsEndWhenCandidatesRunOut) {
-  Start(0, 2, 1);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, true);
-  AddResult(r0, "b", 8, false);
-  AddResult(r0, "c", 7, false);
-  r0.set_total_count(3);
-  Reply(searches_[0], r0);
-  Reply(searches_[1], r1);
-  Reply(fetches_[0], {});  // "b" gone.
-  Reply(fetches_[0], {});  // "c" gone: nothing left to fetch.
+TEST_F(BoundedContentFanoutTest, FailedShardFailsWithoutRestart) {
+  Start(MakeSearch(0, kLimit));
+  Reply(0, ShardReply("a", kLimit, 100, kBounded));
+  Reply(1, {}, grpc::Status(grpc::StatusCode::UNAVAILABLE, "down"));
 
+  EXPECT_EQ(restarted_, nullptr);
   ASSERT_NE(completed_, nullptr);
-  EXPECT_TRUE(fetches_[0].empty());
-  EXPECT_THAT(Keys(completed_->search_result), ElementsAre("a"));
-  EXPECT_EQ(completed_->search_result.total_count, 1u);
-}
-
-TEST_F(BoundedContentFanoutTest, FailedFetchFailsWithoutPartialResults) {
-  Start(0, 2, 1);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, true);
-  AddResult(r0, "b", 8, false);
-  Reply(searches_[0], r0);
-  Reply(searches_[1], r1);
-  Reply(fetches_[0], {}, grpc::Status(grpc::StatusCode::UNAVAILABLE, "down"));
-
-  ASSERT_NE(completed_, nullptr);
-  EXPECT_EQ(completed_->search_result.status.code(),
-            absl::StatusCode::kUnavailable);
-}
-
-TEST_F(BoundedContentFanoutTest, FailedFetchMovesOnToOtherShardsUnderPartial) {
-  Start(0, 2, 1, /*partial_results=*/true);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, true);
-  AddResult(r0, "b", 8, false);
-  AddResult(r0, "c", 7, false);
-  r0.set_total_count(3);
-  AddResult(r1, "x", 5, true);
-  AddResult(r1, "y", 4, false);
-  r1.set_total_count(2);
-  Reply(searches_[0], r0);
-  Reply(searches_[1], r1);
-  ASSERT_EQ(fetches_[0].size(), 1u);
-  Reply(fetches_[0], {}, grpc::Status(grpc::StatusCode::UNAVAILABLE, "down"));
-
-  // Shard 0's key-only candidates cannot be resolved: "x" takes "b"'s place
-  // and has content, so no further round is needed.
-  ASSERT_NE(completed_, nullptr);
-  EXPECT_TRUE(fetches_[0].empty());
-  EXPECT_TRUE(fetches_[1].empty());
-  EXPECT_TRUE(completed_->search_result.status.ok());
-  EXPECT_THAT(Keys(completed_->search_result), ElementsAre("a", "x"));
-  EXPECT_EQ(completed_->search_result.total_count, 4u);  // 5 less "b".
-}
-
-TEST_F(BoundedContentFanoutTest,
-       TimeoutBetweenRoundsRepliesOnlyResolvedCandidates) {
-  Start(0, 2, 1, /*partial_results=*/true);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, true);
-  AddResult(r0, "b", 8, false);
-  r0.set_total_count(2);
-  AddResult(r1, "c", 7, true);
-  r1.set_total_count(1);
-  Reply(searches_[0], r0);
-  cancellation_token_->Cancel();  // The query times out before round 1 ends.
-  Reply(searches_[1], r1);
-
-  // No fetch round: "b" is left out of the partial reply, but it matched, so
-  // it is still counted.
-  EXPECT_TRUE(fetches_[0].empty());
-  ASSERT_NE(completed_, nullptr);
-  EXPECT_TRUE(completed_->search_result.status.ok());
-  EXPECT_THAT(Keys(completed_->search_result), ElementsAre("a", "c"));
-  for (const auto &neighbor : completed_->search_result.neighbors) {
-    EXPECT_TRUE(neighbor.attribute_contents.has_value());
-  }
-  EXPECT_EQ(completed_->search_result.total_count, 3u);
-}
-
-TEST_F(BoundedContentFanoutTest, FetchCarriesTheTimeLeftNotTheFullTimeout) {
-  Start(0, 2, 1);
-  const uint64_t timeout_ms = searches_[0][0].request->timeout_ms();
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, true);
-  AddResult(r0, "b", 8, false);
-  Reply(searches_[0], r0);
-  absl::SleepFor(absl::Milliseconds(100));
-  Reply(searches_[1], r1);
-
-  ASSERT_EQ(fetches_[0].size(), 1u);
-  const uint64_t fetch_timeout_ms =
-      fetches_[0][0].request->query().timeout_ms();
-  EXPECT_GT(fetch_timeout_ms, 0u);
-  EXPECT_LE(fetch_timeout_ms, timeout_ms - 100);
-}
-
-TEST_F(BoundedContentFanoutTest, RecomputedScoreReranksAndFetchesTheNext) {
-  Start(0, 2, 1);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "a", 9, true);
-  AddResult(r0, "b", 8, false);
-  AddResult(r0, "c", 7, false);
-  AddResult(r1, "x", 1, true);
-  Reply(searches_[0], r0);
-  Reply(searches_[1], r1);
-  ASSERT_THAT(FetchKeys(*fetches_[0][0].request), ElementsAre("b"));
-
-  // "b" changed and still matches, but now scores below "c".
-  coordinator::SearchIndexPartitionResponse fetched;
-  AddResult(fetched, "b", 0.5f, true);
-  Reply(fetches_[0], fetched);
-  EXPECT_EQ(completed_, nullptr);
-  ASSERT_EQ(fetches_[0].size(), 1u);
-  EXPECT_THAT(FetchKeys(*fetches_[0][0].request), ElementsAre("c"));
-
-  coordinator::SearchIndexPartitionResponse fetched_c;
-  AddResult(fetched_c, "c", 7, true);
-  Reply(fetches_[0], fetched_c);
-  ASSERT_NE(completed_, nullptr);
-  const auto &neighbors = completed_->search_result.neighbors;
-  ASSERT_GE(neighbors.size(), 2u);
-  EXPECT_EQ(neighbors[0].external_id->Str(), "a");
-  EXPECT_EQ(neighbors[1].external_id->Str(), "c");
-}
-
-TEST_F(BoundedContentFanoutTest, KnnReplacesADroppedWinnerWithTheNextNearest) {
-  StartKnn(/*k=*/2, /*content_limit=*/1);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "near", 0, true, /*distance=*/0.1f);
-  AddResult(r0, "mid", 0, false, /*distance=*/0.5f);
-  AddResult(r1, "far", 0, true, /*distance=*/0.9f);
-  Reply(searches_[0], r0);
-  Reply(searches_[1], r1);
-  ASSERT_THAT(FetchKeys(*fetches_[0][0].request), ElementsAre("mid"));
-
-  Reply(fetches_[0], {});  // "mid" no longer matches.
-  ASSERT_NE(completed_, nullptr);
-  EXPECT_THAT(Keys(completed_->search_result), ElementsAre("near", "far"));
-}
-
-TEST_F(BoundedContentFanoutTest, KnnWithAnOffsetFetchesNothingPastK) {
-  // KNN 2 LIMIT 1 2: the reply is "mid" alone. "far" is kept only to replace
-  // a winner that drops out, so it is not fetched while none does.
-  StartKnn(/*k=*/2, /*content_limit=*/1, /*offset=*/1);
-  coordinator::SearchIndexPartitionResponse r0, r1;
-  AddResult(r0, "near", 0, true, /*distance=*/0.1f);
-  AddResult(r0, "mid", 0, false, /*distance=*/0.5f);
-  AddResult(r1, "far", 0, false, /*distance=*/0.9f);
-  Reply(searches_[0], r0);
-  Reply(searches_[1], r1);
-  ASSERT_EQ(fetches_[0].size(), 1u);
-  EXPECT_THAT(FetchKeys(*fetches_[0][0].request), ElementsAre("mid"));
-  EXPECT_TRUE(fetches_[1].empty());
-
-  coordinator::SearchIndexPartitionResponse fetched;
-  AddResult(fetched, "mid", 0, true, /*distance=*/0.5f);
-  Reply(fetches_[0], fetched);
-  ASSERT_NE(completed_, nullptr);
-  EXPECT_THAT(Keys(completed_->search_result), ElementsAre("mid"));
+  EXPECT_FALSE(completed_->search_result.status.ok());
 }
 
 TEST_F(BoundedContentFanoutTest, PlanningSkipsBoundsBeyondTheResultsCap) {
-  auto &enabled =
-      const_cast<vmsdk::config::Boolean &>(options::GetFanoutBoundedContent());
-  const bool was_enabled = enabled.GetValue();
-  VMSDK_EXPECT_OK(enabled.SetValue(true));
-  auto &min_bytes = options::GetFanoutContentMinBytes();
-  const auto default_min_bytes = min_bytes.GetValue();
-  VMSDK_EXPECT_OK(min_bytes.SetValue(0));
-  CapturingSearch search(&completed_);
-  search.index_schema = CreateIndexSchema("cap").value();
-  search.limit = LimitParameter{0, 10};
-  EXPECT_TRUE(PlanBoundedContentFanout(search, targets_).plan.has_value());
-  search.limit = LimitParameter{
+  auto search = MakeSearch(0, kLimit);
+  EXPECT_TRUE(PlanBoundedContentFanout(*search, targets_).plan.has_value());
+  search->limit = LimitParameter{
       0, options::GetMaxNonVectorSearchResultsFetched().GetValue() + 1ull};
-  EXPECT_FALSE(PlanBoundedContentFanout(search, targets_).plan.has_value());
-  VMSDK_EXPECT_OK(min_bytes.SetValue(default_min_bytes));
-  VMSDK_EXPECT_OK(enabled.SetValue(was_enabled));
+  EXPECT_FALSE(PlanBoundedContentFanout(*search, targets_).plan.has_value());
 }
 
 TEST_F(BoundedContentFanoutTest, PlanningBoundsOnlyOnceContentIsSeenLarge) {
-  auto &enabled =
-      const_cast<vmsdk::config::Boolean &>(options::GetFanoutBoundedContent());
-  const bool was_enabled = enabled.GetValue();
-  VMSDK_EXPECT_OK(enabled.SetValue(true));
-  CapturingSearch search(&completed_);
-  search.index_schema = CreateIndexSchema("sized").value();
-  search.limit = LimitParameter{0, 10};
+  VMSDK_EXPECT_OK(
+      options::GetFanoutContentMinBytes().SetValue(default_min_bytes_));
+  auto search = MakeSearch(0, kLimit);
   // Content size not seen yet: single round, as without the setting.
-  EXPECT_FALSE(PlanBoundedContentFanout(search, targets_).plan.has_value());
+  EXPECT_FALSE(PlanBoundedContentFanout(*search, targets_).plan.has_value());
 
   auto &sizes =
-      FanoutStatistics::Instance().For(search.index_schema)->content_sizes();
-  sizes.Record(ProjectionKey(search),
-               options::GetFanoutContentMinBytes().GetValue() - 1);
-  EXPECT_FALSE(PlanBoundedContentFanout(search, targets_).plan.has_value());
-  sizes.Record(ProjectionKey(search), 1u << 20);
-  EXPECT_TRUE(PlanBoundedContentFanout(search, targets_).plan.has_value());
-  VMSDK_EXPECT_OK(enabled.SetValue(was_enabled));
-}
-
-TEST_F(BoundedContentFanoutTest, FailedSearchSkipsTheFetchRound) {
-  Start(0, 2, 1);
-  coordinator::SearchIndexPartitionResponse r1;
-  AddResult(r1, "b", 8, false);
-  Reply(searches_[0], {}, grpc::Status(grpc::StatusCode::UNAVAILABLE, "down"));
-  Reply(searches_[1], r1);
-
-  EXPECT_TRUE(fetches_[1].empty());
-  ASSERT_NE(completed_, nullptr);
-  EXPECT_FALSE(completed_->search_result.status.ok());
+      FanoutStatistics::Instance().For(search->index_schema)->content_sizes();
+  sizes.Record(ProjectionKey(*search), default_min_bytes_ - 1);
+  EXPECT_FALSE(PlanBoundedContentFanout(*search, targets_).plan.has_value());
+  sizes.Record(ProjectionKey(*search), 1u << 20);
+  EXPECT_TRUE(PlanBoundedContentFanout(*search, targets_).plan.has_value());
 }
 
 }  // namespace

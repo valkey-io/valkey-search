@@ -9,7 +9,7 @@ import struct
 
 import pytest
 from indexes import *
-from utils import IndexingTestHelper, run_in_thread
+from utils import IndexingTestHelper
 from ft_info_parser import FTInfoParser
 
 MAX_RETRIES = "4294967295"
@@ -140,8 +140,8 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
     # --- Bounded content fan-out (fanout-bounded-content) -------------------
     #
     # With 3 shards and K = 10 each shard returns content for 6 of its 10
-    # candidates; winners beyond that are fetched from their shard in a second
-    # round (FetchContent). Every reply must match the single-round fan-out.
+    # candidates; when a winner arrives without content the query is restarted
+    # once with full content. Every reply must match the single-round fan-out.
 
     def _bounded_set(self, value, clients=None, min_bytes=0):
         # The test documents are small: a content-size threshold of 0 bounds
@@ -209,10 +209,10 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
         for name, on_json in names.items():
             self._bounded_load(name, f"{name}:", on_json)
         self._bounded_set("no")
-        fetches_before = self._bounded_counter("bounded_content_fetch_requests")
+        restarts_before = self._bounded_counter("bounded_content_restarts")
         self._assert_bounded_matches_single_round(list(names), BOUNDED_QUERIES)
-        # The skewed layouts must have exercised the FetchContent round.
-        assert self._bounded_counter("bounded_content_fetch_requests") > fetches_before
+        # The skewed layouts must have exercised the restart.
+        assert self._bounded_counter("bounded_content_restarts") > restarts_before
 
     def test_bounded_content_uneven_slot_ownership(self):
         # Before loading: move 2000 empty slots from shard 2 to shard 0, so
@@ -263,8 +263,8 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
 
     def test_bounded_content_shard_without_content_limit(self):
         # A shard that predates content_limit returns content for every
-        # candidate and never marks any as omitted, so a coordinator never
-        # asks it for content again and the reply is unchanged. (Such a node
+        # candidate and never marks any as omitted, so its winners never need
+        # a restart and the reply is unchanged. (Such a node
         # would not coordinate a bounded query itself, so only the others
         # coordinate here.)
         keys = self._bounded_load("skew_hash", "skew_hash:")
@@ -275,109 +275,55 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
             "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
             "ForceIgnoreContentLimit", "yes") == b"OK"
         self._bounded_set("no")
-        fetches_before = self._bounded_counter("bounded_content_fetch_requests")
+        restarts_before = self._bounded_counter("bounded_content_restarts")
         self._assert_bounded_matches_single_round(["skew_hash"],
                                                   BOUNDED_QUERIES,
                                                   coordinators)
-        assert self._bounded_counter("bounded_content_fetch_requests") == fetches_before
+        assert self._bounded_counter("bounded_content_restarts") == restarts_before
 
-    def test_bounded_content_local_winners_fetched_in_process(self):
-        # The coordinator owns all the data: its winners past its content
-        # limit are fetched in its own process, as its search runs, never
-        # through an RPC to itself.
+    def test_bounded_content_restart_on_the_coordinators_own_winners(self):
+        # The coordinator owns all the data, so its own winners past its
+        # content limit are the ones missing: the restart covers its local
+        # shard too.
         keys = self._bounded_load("skew_hash", "skew_hash:")
         owner_index = self._bounded_owner(keys[0])
-        owner = self.get_all_primary_clients()[owner_index]
         coordinator = self.new_client_for_primary(owner_index)
         self._bounded_set("no")
         expected = bounded_rows(coordinator, "skew_hash", BOUNDED_QUERIES[0])
         self._bounded_set("yes")
-        rpcs = lambda: owner.info("SEARCH")["search_fetch_content_rpc_requests"]
-        rpcs_before = rpcs()
-        fetches_before = self._bounded_counter("bounded_content_fetch_requests")
+        restarts_before = self._bounded_counter("bounded_content_restarts")
         assert bounded_rows(coordinator, "skew_hash",
                             BOUNDED_QUERIES[0]) == expected
         assert self._bounded_counter(
-            "bounded_content_fetch_requests") > fetches_before
-        assert rpcs() == rpcs_before
+            "bounded_content_restarts") > restarts_before
 
-    def _bounded_skew_from_non_owner(self):
-        """Skewed data, and a coordinator that must fetch from its owner."""
+    def test_bounded_content_shard_failure(self):
+        # A shard that fails is handled as on the single-round path, in round
+        # 1 and in the restart alike.
         keys = self._bounded_load("skew_hash", "skew_hash:")
-        owner = self._bounded_owner(keys[0])
-        coordinator = (owner + 1) % self.CLUSTER_SIZE
-        self._bounded_set("no")
-        winners = bounded_rows(self.new_client_for_primary(coordinator),
-                               "skew_hash", BOUNDED_QUERIES[0])[1]
-        self._bounded_set("yes")
-        return (self.get_all_primary_clients()[owner],
-                self.new_client_for_primary(coordinator), winners)
-
-    def test_bounded_content_fetch_failure(self):
-        owner, coordinator, winners = self._bounded_skew_from_non_owner()
-        # Held set: gRPC retries UNAVAILABLE.
+        owner_index = self._bounded_owner(keys[0])
+        owner = self.get_all_primary_clients()[owner_index]
+        coordinator = self.new_client_for_primary(
+            (owner_index + 1) % self.CLUSTER_SIZE)
+        query = BOUNDED_QUERIES[0]
+        # The owner rejects every search partition it is sent.
         assert owner.execute_command(
             "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
-            "ForceRemoteFailCount", MAX_RETRIES) == b"OK"
+            "ForceServerQueueDepthExceeded", "yes") == b"OK"
         try:
-            query = BOUNDED_QUERIES[0]
+            self._bounded_set("no")
+            expected = bounded_rows(coordinator, "skew_hash",
+                                    query + ["SOMESHARDS"])
+            self._bounded_set("yes")
             with pytest.raises(ResponseError):
                 coordinator.execute_command(
                     "FT.SEARCH", "skew_hash", *query, "ALLSHARDS")
-            # Partial results: the winners that came with content, in order.
-            count, rows = bounded_rows(coordinator, "skew_hash",
-                                       query + ["SOMESHARDS"])
-            assert rows == winners[:len(rows)]
-            assert 0 < len(rows) < len(winners)
-            assert count == 90 - (len(winners) - len(rows))
+            assert bounded_rows(coordinator, "skew_hash",
+                                query + ["SOMESHARDS"]) == expected
         finally:
             owner.execute_command(
                 "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
-                "ForceRemoteFailCount", "0")
-
-    def test_bounded_content_fetch_consistency_failure(self):
-        owner, coordinator, winners = self._bounded_skew_from_non_owner()
-        assert owner.execute_command(
-            "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
-            "ForceFetchContentSlotMismatch", "yes") == b"OK"
-        query = BOUNDED_QUERIES[0]
-        with pytest.raises(ResponseError) as error:
-            coordinator.execute_command(
-                "FT.SEARCH", "skew_hash", *query, "SOMESHARDS", "CONSISTENT")
-        assert "consistency check failed" in str(error.value)
-        # Without consistency it is an ordinary shard failure.
-        _, rows = bounded_rows(coordinator, "skew_hash",
-                               query + ["SOMESHARDS", "INCONSISTENT"])
-        assert rows == winners[:len(rows)]
-
-    def test_bounded_content_mutation_between_rounds(self):
-        owner, coordinator, winners = self._bounded_skew_from_non_owner()
-        # The ranking a little past the window, before anything changes.
-        self._bounded_set("no")
-        ranking = bounded_rows(coordinator, "skew_hash",
-                               ["@body:hello", "LIMIT", "0", "12"])[1]
-        self._bounded_set("yes")
-        # Winners 7..10 are past the owner's content limit of 6: fetched.
-        deleted, changed = winners[6][0], winners[7][0]
-        owner.execute_command("FT._DEBUG PAUSEPOINT SET fetch_content")
-        thread, result, error = run_in_thread(
-            lambda: bounded_rows(coordinator, "skew_hash", BOUNDED_QUERIES[0]))
-        waiters.wait_for_true(lambda: owner.execute_command(
-            "FT._DEBUG PAUSEPOINT TEST fetch_content") > 0)
-        owner.execute_command("DEL", deleted)
-        owner.hset(changed, "body", "no longer matches")
-        IndexingTestHelper.wait_for_indexing_complete_on_node(owner, "skew_hash")
-        owner.execute_command("FT._DEBUG PAUSEPOINT RESET fetch_content")
-        thread.join()
-        assert error[0] is None
-        count, rows = result[0]
-        keys = [key for key, _ in rows]
-        assert deleted not in keys and changed not in keys
-        # The next candidates take their places, as they do when a document
-        # changes between a single-round search and its content fetch.
-        assert rows == [row for row in ranking
-                        if row[0] not in (deleted, changed)][:len(winners)]
-        assert count == 90 - 2
+                "ForceServerQueueDepthExceeded", "no")
 
     def test_bounded_content_bounds_only_large_content(self):
         """A query is bounded only once its results, for what it returns, are

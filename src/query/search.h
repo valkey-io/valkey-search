@@ -239,6 +239,23 @@ class SearchParametersInFlightGuard {
 };
 }  // namespace detail
 
+// Implemented by a command whose cluster fan-out may bound per-shard content
+// (valkey-search#1324): each shard then sends content for only its first E_i
+// results, and the command is re-run once with full content when the merged
+// results it needs are not all covered (query/content_bounded_fanout.h).
+class BoundedContentCapable {
+ public:
+  virtual ~BoundedContentCapable() = default;
+  // How many of `result`'s merged, ranked neighbors, from the first, must
+  // carry content for the reply.
+  virtual size_t ContentNeededEnd(const SearchResult &result) const = 0;
+  // Re-runs `self`'s fan-out, on the main thread, with full content from
+  // every shard, the current cluster topology and the time left, and
+  // completes it as usual. Never bounds content again.
+  virtual void RestartWithFullContent(
+      std::unique_ptr<SearchParameters> self) const = 0;
+};
+
 struct SearchParameters {
   mutable cancel::Token cancellation_token;
   virtual ~SearchParameters() = default;
@@ -355,11 +372,12 @@ struct SearchParameters {
     return sortby_parameter.has_value() || inkeys.has_value();
   }
 
-  // Whether a cluster fan-out of this search may bound per-shard content.
-  // Opt-in: only a command whose reply is the merged, score-ranked top results
-  // overrides this. Commands that post-process the full candidate set (e.g.
-  // FT.AGGREGATE) keep the default.
-  virtual bool SupportsBoundedContent() const { return false; }
+  // Non-null for a command whose cluster fan-out may bound per-shard content.
+  // Opt-in: commands that post-process the full candidate set keep the
+  // default.
+  virtual const BoundedContentCapable *bounded_content() const {
+    return nullptr;
+  }
 
   // True when the search needs no post-search processing: a NOCONTENT reply
   // where nothing (e.g. SORTBY) requires loading and reordering the full result

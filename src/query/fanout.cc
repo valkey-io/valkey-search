@@ -34,6 +34,7 @@
 #include "src/coordinator/util.h"
 #include "src/index_schema.h"
 #include "src/indexes/vector_base.h"
+#include "src/metrics.h"
 #include "src/query/content_bounded_fanout.h"
 #include "src/query/fanout_merge.h"
 #include "src/query/fanout_statistics.h"
@@ -105,6 +106,10 @@ struct SearchPartitionResultsTracker {
   // Records the remote replies' content sizes, if this query is sampled for
   // bounded content planning (fanout_statistics.h).
   std::shared_ptr<const ContentSizeSampler> content_sizes;
+  // Round 1 of a bounded content fan-out: the shards were bounded to content
+  // for their first results, and the merge settles whether to restart
+  // (content_bounded_fanout.h).
+  bool bounded_round_one{false};
 
   SearchPartitionResultsTracker(int outstanding_requests, int k,
                                 std::unique_ptr<SearchParameters> parameters)
@@ -185,6 +190,26 @@ struct SearchPartitionResultsTracker {
     }
   }
 
+  // Returns true when the query is to be restarted with full content.
+  bool SettleBoundedRoundOne() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+    auto &stats = Metrics::GetStats();
+    switch (FinishRoundOne(parameters->search_result,
+                           *parameters->bounded_content(),
+                           parameters->cancellation_token)) {
+      case RoundOneOutcome::kComplete:
+        return false;
+      case RoundOneOutcome::kTimedOut:
+        ++stats.bounded_content_restart_timeouts;
+        return false;
+      case RoundOneOutcome::kRestart:
+        ++stats.bounded_content_restarts;
+        // Its neighbors may refer into round 1's local search.
+        parameters->search_result = SearchResult();
+        return true;
+    }
+    return false;
+  }
+
   ~SearchPartitionResultsTracker() {
     // Use an optional lock so the silent-mode path can release it before
     // invoking the meta-tracker (which may run a heavy Finalize synchronously).
@@ -217,10 +242,22 @@ struct SearchPartitionResultsTracker {
       // neighbors based on the content if sorting is required.
       // SearchResult construction automatically applies trimming based on LIMIT
       // offset count IF the command allows it (ie - it does not require
-      // complete results).
-      parameters->search_result = SearchResult(
-          accumulated_total_count, std::move(neighbors), *parameters, true);
+      // complete results). A bounded round 1 keeps the offset: the results
+      // it skips must carry content too.
+      parameters->search_result =
+          SearchResult(accumulated_total_count, std::move(neighbors),
+                       *parameters, !bounded_round_one);
       status = absl::OkStatus();
+      if (bounded_round_one && SettleBoundedRoundOne()) {
+        // Restarted: the query completes from the restart, not from here.
+        auto self = std::move(parameters);
+        lock_holder.reset();
+        vmsdk::RunByMain([self = std::move(self)]() mutable {
+          const auto *command = self->bounded_content();
+          command->RestartWithFullContent(std::move(self));
+        });
+        return;
+      }
     }
     parameters->search_result.status = status;
     // Silent mode: hand this arm's merged result to the meta-tracker rather
@@ -347,20 +384,23 @@ absl::Status PerformSearchFanoutAsync(
     std::vector<vmsdk::cluster_map::NodeInfo> &search_targets,
     coordinator::ClientPool *coordinator_client_pool,
     std::unique_ptr<SearchParameters> parameters,
-    vmsdk::ThreadPool *thread_pool) {
+    vmsdk::ThreadPool *thread_pool, ContentBounding bounding) {
   // Queue depth admission check is in commands.cc (before BlockedClient
   // creation) so that returning an error doesn't crash the blocked client.
-  auto content = PlanBoundedContentFanout(*parameters, search_targets);
-  if (content.plan) {
-    return PerformBoundedContentFanoutAsync(
-        search_targets, coordinator_client_pool, std::move(parameters),
-        std::move(*content.plan), std::move(content.sampler), thread_pool);
-  }
+  auto content = bounding == ContentBounding::kAllowed
+                     ? PlanBoundedContentFanout(*parameters, search_targets)
+                     : FanoutContentDecision{};
   auto request = coordinator::ParametersToGRPCSearchRequest(*parameters);
   uint64_t index_size = parameters->index_schema->GetDbKeyInfoSize();
   uint32_t min_index_size =
       options::GetFanoutUniformityMinIndexSize().GetValue();
-  if (parameters->IsNonVectorQuery()) {
+  if (content.plan) {
+    // Bounded round 1: K candidates from every shard, content for the first
+    // E_i of them (set per target below).
+    ++Metrics::GetStats().bounded_content_queries;
+    request->mutable_limit()->set_first_index(0);
+    request->mutable_limit()->set_number(content.plan->candidate_limit);
+  } else if (parameters->IsNonVectorQuery()) {
     // For non-vector queries, we optimize network traffic by reducing the
     // per-shard fetch limit. Instead of fetching K from every shard, we
     // calculate a limit based on the distribution profile to cover (offset +
@@ -407,12 +447,23 @@ absl::Status PerformSearchFanoutAsync(
   auto tracker = std::make_shared<SearchPartitionResultsTracker>(
       search_targets.size(), parameters->k, std::move(parameters));
   tracker->content_sizes = std::move(content.sampler);
+  tracker->bounded_round_one = content.plan.has_value();
+  // The content limit for target `i`, when round 1 is bounded.
+  auto content_limit_of = [&](size_t i) -> std::optional<uint64_t> {
+    if (!content.plan) {
+      return std::nullopt;
+    }
+    return content.plan->content_limits[i];
+  };
+  std::optional<uint64_t> local_content_limit;
   bool has_local_target = false;
-  for (auto &node : search_targets) {
+  for (size_t i = 0; i < search_targets.size(); ++i) {
+    const auto &node = search_targets[i];
     if (node.is_local) {
       // Defer the local target enqueue, since it will own the parameters from
       // then on.
       has_local_target = true;
+      local_content_limit = content_limit_of(i);
       continue;
     }
     auto request_copy =
@@ -420,6 +471,9 @@ absl::Status PerformSearchFanoutAsync(
     request_copy->CopyFrom(*request);
     request_copy->set_slot_fingerprint(
         TargetSlotFingerprint(node, request->slot_fingerprint()));
+    if (auto limit = content_limit_of(i)) {
+      request_copy->set_content_limit(*limit);
+    }
 
     // At 30 requests, it takes ~600 micros to enqueue all the requests.
     // Putting this into the background thread pool will save us time on
@@ -442,6 +496,7 @@ absl::Status PerformSearchFanoutAsync(
     auto local_parameters = std::make_unique<LocalResponderSearch>();
     VMSDK_RETURN_IF_ERROR(coordinator::GRPCSearchRequestToParameters(
         *request, nullptr, local_parameters.get()));
+    local_parameters->content_limit = local_content_limit;
     local_parameters->tracker = tracker;
     VMSDK_RETURN_IF_ERROR(query::SearchAsync(std::move(local_parameters),
                                              thread_pool, SearchMode::kLocal))

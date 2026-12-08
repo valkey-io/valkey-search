@@ -136,7 +136,7 @@ bool FanoutContentPlanner::IsEligible(const SearchParameters &parameters) {
   // SORTBY / INKEYS order or filter on content the coordinator does not have
   // for a key-only candidate, so every candidate needs its content.
   return !parameters.no_content && !parameters.RequiresCompleteResults() &&
-         parameters.SupportsBoundedContent() &&
+         parameters.bounded_content() != nullptr &&
          !ShouldReturnNoResults(parameters) && CandidateLimit(parameters) > 0;
 }
 

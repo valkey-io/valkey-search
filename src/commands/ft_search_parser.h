@@ -40,8 +40,11 @@ struct SearchCommand : public QueryCommand {
     return sortby_parameter.has_value() || inkeys.has_value();
   }
 
-  // The FT.SEARCH reply is the merged top results' content and nothing else.
-  bool SupportsBoundedContent() const override { return true; }
+  // The FT.SEARCH reply is the merged top results' content and nothing else,
+  // so its fan-out may bound per-shard content.
+  const query::BoundedContentCapable *bounded_content() const override {
+    return this;
+  }
 
   query::SerializationRange GetSerializationRange() const;
 

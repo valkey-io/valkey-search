@@ -640,7 +640,7 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
   int sender_coordinator_port = sender_port + 20294;
   std::string sender_coordinator_addr =
       absl::StrCat(sender_ip, ":", sender_coordinator_port);
-  if (test_case.expect_get_cluster_node_info && !expect_failure) {
+  if (test_case.expect_get_cluster_node_info) {
     EXPECT_CALL(
         *kMockValkeyModule,
         GetClusterNodeInfo(&fake_ctx_, testing::StrEq(sender_id), testing::_,
@@ -662,7 +662,7 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
         .Times(0);
   }
 
-  if (test_case.expect_reconcile && !expect_failure) {
+  if (test_case.expect_reconcile) {
     auto mock_client = std::make_shared<MockClient>();
     EXPECT_CALL(*mock_client_pool_,
                 GetClient(testing::StrEq(sender_coordinator_addr)))
@@ -678,33 +678,27 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
         });
   }
 
-  if (!test_case.expected_callbacks.empty() && !expect_failure) {
+  if (!test_case.expected_callbacks.empty()) {
+    // A failed callback aborts reconciliation before FT.INTERNAL_UPDATE.
     EXPECT_CALL(*kMockValkeyModule,
                 Call(testing::_, testing::StrEq("FT.INTERNAL_UPDATE"),
                      testing::StrEq("!Kcbb"), testing::_, testing::_,
                      testing::_, testing::_, testing::_))
-        .Times(test_case.expected_callbacks.size());
+        .Times(expect_failure ? 0 : test_case.expected_callbacks.size());
   }
   std::string payload = proposed_metadata.version_header().SerializeAsString();
-
-  if (expect_failure) {
-    // Expect the process to crash when callback fails
-    VMSDK_ASSERT_DEATH(
-        {
-          test_metadata_manager_->HandleClusterMessage(
-              &fake_ctx_, sender_id.c_str(),
-              kMetadataBroadcastClusterMessageReceiverId,
-              reinterpret_cast<const unsigned char*>(payload.c_str()),
-              payload.length());
-        },
-        "");
-    return;
-  }
 
   test_metadata_manager_->HandleClusterMessage(
       &fake_ctx_, sender_id.c_str(), kMetadataBroadcastClusterMessageReceiverId,
       reinterpret_cast<const unsigned char*>(payload.c_str()),
       payload.length());
+
+  if (expect_failure) {
+    // A failed callback is logged and rejects the proposed metadata; the
+    // existing metadata must be left unchanged.
+    EXPECT_THAT(callbacks_tracker, testing::UnorderedElementsAreArray(
+                                       test_case.expected_callbacks));
+  }
 
   auto actual_metadata = test_metadata_manager_->GetGlobalMetadata();
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(

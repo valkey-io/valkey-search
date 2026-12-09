@@ -127,10 +127,10 @@ void SerializeNeighbors(SearchIndexPartitionResponse *response,
 // It is invoked exactly once -- here, or by EnqueueSearchRequest, never both.
 class RemoteResponderSearch : public query::SearchParameters {
  public:
-  SearchIndexPartitionResponse *response;
+  SearchIndexPartitionResponse *response{nullptr};
   std::shared_ptr<ArmCompletionCallback> on_done;
   std::unique_ptr<vmsdk::StopWatch> latency_sample;
-  size_t total_count;
+  size_t total_count{0};
   // True when this operation is one arm of a multi-arm (FT.HYBRID) request.
   // A multi-arm shard must answer every arm or none: if it reported one arm's
   // failure as an empty-but-OK result, that shard's documents would enter the
@@ -336,7 +336,7 @@ grpc::ServerUnaryReactor *Service::MultiSearchIndexPartition(
   // 3. Shared completion bookkeeping: held alive by each per-arm callback's
   //    shared_ptr capture; the reactor finishes when the last arm completes.
   struct Completion {
-    grpc::ServerUnaryReactor *reactor;
+    grpc::ServerUnaryReactor *reactor{nullptr};
     std::atomic<int> remaining;
     absl::Mutex mu;
     // First arm error, if any. A per-arm internal failure is a transport-level

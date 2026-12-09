@@ -308,7 +308,7 @@ class VectorRangePredicate : public Predicate {
  private:
   std::string alias_;
   vmsdk::UniqueValkeyString identifier_;
-  double radius_;
+  double radius_{0.0};
   std::string vector_param_name_;
   std::optional<std::string> score_as_;
   std::optional<double> epsilon_;

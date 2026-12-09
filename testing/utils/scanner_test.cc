@@ -580,15 +580,34 @@ TEST(ScannerPopDoubleTest, ParsesNumberAndStopsAtOperator) {
                                          {" -2.5e+3)", -2500.0, 8},
                                          {"0x1p+3+2", 8.0, 6},
                                          {"7_", 7.0, 1},
-                                         {"inf*2", HUGE_VAL, 3}}) {
+                                         {"inf*2", HUGE_VAL, 3},
+                                         {"+5", 5.0, 2},
+                                         {" \t\n3.5,", 3.5, 6},
+                                         {"-InFiNiTy", -HUGE_VAL, 9},
+                                         {"-0x1p3", -8.0, 6},
+                                         {"0x", 0.0, 1},
+                                         {"0xg", 0.0, 1},
+                                         {"1e", 1.0, 1},
+                                         {".5", 0.5, 2},
+                                         {"1e400", HUGE_VAL, 5},
+                                         {"-1e400", -HUGE_VAL, 6},
+                                         {"1e-400", 0.0, 6}}) {
     Scanner s(c.input);
     auto d = s.PopDouble();
     ASSERT_TRUE(d.has_value()) << c.input;
     EXPECT_EQ(*d, c.value) << c.input;
     EXPECT_EQ(s.GetPosition(), c.pos) << c.input;
   }
-  Scanner bad("abc");
-  EXPECT_FALSE(bad.PopDouble().has_value());
+  for (const char* in : {"abc", "", "   ", "+", "-", "+-5", "--5", "+ 5"}) {
+    Scanner bad(in);
+    EXPECT_FALSE(bad.PopDouble().has_value()) << in;
+    EXPECT_EQ(bad.GetPosition(), 0u) << in;
+  }
+  Scanner nan_scanner("nan+1");
+  auto n = nan_scanner.PopDouble();
+  ASSERT_TRUE(n.has_value());
+  EXPECT_TRUE(std::isnan(*n));
+  EXPECT_EQ(nan_scanner.GetPosition(), 3u);
 }
 
 // Each PopDouble call used to copy the whole remaining input, so a long

@@ -42,6 +42,7 @@
 #include "src/utils/string_interning.h"
 #include "vmsdk/src/blocked_client.h"
 #include "vmsdk/src/command_parser.h"
+#include "vmsdk/src/huge/flat_hash_map.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/module_config.h"
 #include "vmsdk/src/thread_pool.h"
@@ -100,8 +101,8 @@ class IndexSchema : public KeyspaceEventSubscription,
 
   // Transparent functors so GetDocumentScore() can probe with a borrowed key.
   using IndexKeyInfoMap =
-      absl::flat_hash_map<Key, IndexKeyInfo, InternedStringPtrHash,
-                          InternedStringPtrEq>;
+      vmsdk::HugeFlatHashMap<Key, IndexKeyInfo, InternedStringPtrHash,
+                             InternedStringPtrEq>;
 
   struct InfoIndexPartitionData {
     uint64_t num_docs;
@@ -203,35 +204,21 @@ class IndexSchema : public KeyspaceEventSubscription,
   inline bool HasScoreField() const { return score_field_.has_value(); }
   float GetDocumentScore(BorrowedInternedStringPtr key) const
       ABSL_SHARED_LOCKS_REQUIRED(time_sliced_mutex_) {
-    auto itr = index_key_info_.find(key);
-    if (itr == index_key_info_.end()) {
+    const auto &index_key_info = GetIndexKeyInfo();
+    auto itr = index_key_info.find(key);
+    if (itr == index_key_info.end()) {
       return score_;
     }
     return itr->second.document_score;
   }
-
-  uint32_t GetDocumentLength(BorrowedInternedStringPtr key) const
-      ABSL_SHARED_LOCKS_REQUIRED(time_sliced_mutex_) {
-    if (!text_index_schema_) {
-      return 0;
-    }
-    return text_index_schema_->GetKeyDocLen(key, false);
-  }
-
-  uint32_t GetDocumentNorm(const Key &key) const
-      ABSL_SHARED_LOCKS_REQUIRED(time_sliced_mutex_) {
-    if (!text_index_schema_) {
-      return 0;
-    }
-    return text_index_schema_->GetKeyNorm(key);
-  }
-
-  uint64_t GetTotalDocumentLength() const
-      ABSL_SHARED_LOCKS_REQUIRED(time_sliced_mutex_) {
-    if (!text_index_schema_) {
-      return 0;
-    }
-    return text_index_schema_->GetMetadata().total_doc_len.load();
+  // Main-thread read, which must not wait on the time-sliced mutex: every
+  // writer of index_key_info_ takes mutated_records_mutex_, so a short hold of
+  // it suffices.
+  float GetDocumentScoreLocked(BorrowedInternedStringPtr key) const
+      ABSL_LOCKS_EXCLUDED(mutated_records_mutex_) {
+    absl::MutexLock lock(&mutated_records_mutex_);
+    auto itr = index_key_info_.find(key);
+    return itr == index_key_info_.end() ? score_ : itr->second.document_score;
   }
 
   void CreateTextIndexSchema() {
@@ -246,13 +233,18 @@ class IndexSchema : public KeyspaceEventSubscription,
     // scoring hot path already holds time_sliced_mutex_ in read phase when this
     // runs, so reading index_key_info_ needs no extra lock.
     text_index_schema_->SetTotalDocsProvider(
-        [this]() -> uint32_t { return index_key_info_.size(); });
+        [this]() ABSL_NO_THREAD_SAFETY_ANALYSIS -> uint32_t {
+          return index_key_info_.size();
+        });
   }
   std::shared_ptr<indexes::text::TextIndexSchema> GetTextIndexSchema() const {
     return text_index_schema_;
   }
   inline uint64_t GetFingerprint() const { return fingerprint_; }
   inline uint32_t GetVersion() const { return version_; }
+  inline const std::optional<uint32_t> &GetQueryTimeoutMs() const {
+    return query_timeout_ms_;
+  }
 
   inline void SetFingerprint(uint64_t fingerprint) {
     fingerprint_ = fingerprint;
@@ -339,6 +331,15 @@ class IndexSchema : public KeyspaceEventSubscription,
       std::unique_ptr<query::SearchParameters> &&params)
       ABSL_LOCKS_EXCLUDED(mutated_records_mutex_);
 
+  // Blocks until the in-flight mutations of `neighbors` are indexed, or
+  // `deadline` passes (false). For queries that reply synchronously and so
+  // cannot be parked in the mutation queue by PerformKeyContentionCheck.
+  // While the writer pool is suspended for a fork, applies them on the
+  // calling thread instead, taking time_sliced_mutex_ as writer.
+  bool WaitForContendedKeys(const std::vector<indexes::Neighbor> &neighbors,
+                            absl::Time deadline)
+      ABSL_LOCKS_EXCLUDED(mutated_records_mutex_, time_sliced_mutex_);
+
   static absl::Status TextInfoCmd(ValkeyModuleCtx *ctx,
                                   vmsdk::ArgsIterator &itr);
   struct DbKeyInfo {
@@ -354,9 +355,10 @@ class IndexSchema : public KeyspaceEventSubscription,
   void PopulateIndexMutationSequenceNumbers(
       std::vector<indexes::Neighbor> &neighbors) const
       ABSL_SHARED_LOCKS_REQUIRED(time_sliced_mutex_) {
+    const auto &index_key_info = GetIndexKeyInfo();
     for (auto &n : neighbors) {
-      auto itr = index_key_info_.find(n.external_id);
-      CHECK(itr != index_key_info_.end())
+      auto itr = index_key_info.find(n.external_id);
+      CHECK(itr != index_key_info.end())
           << "Key not found: "
           << vmsdk::config::RedactIfNeeded(n.external_id->Str());
       n.sequence_number = itr->second.mutation_sequence_number_;
@@ -387,14 +389,28 @@ class IndexSchema : public KeyspaceEventSubscription,
 
   // Accessor for global key map (for negation queries)
   // REQUIRES: time_sliced_mutex_ held in read phase
-  const IndexKeyInfoMap &GetIndexKeyInfo() const
-      ABSL_SHARED_LOCKS_REQUIRED(time_sliced_mutex_) {
+  // index_key_info_ is written only in the write phase while holding
+  // mutated_records_mutex_, so holding either lock is enough to read it.
+  // Clang's analysis cannot express "either lock", so this is the one
+  // read-phase path exempt from it; callers are still checked for
+  // time_sliced_mutex_.
+  const IndexKeyInfoMap &GetIndexKeyInfo() const ABSL_SHARED_LOCKS_REQUIRED(
+      time_sliced_mutex_) ABSL_NO_THREAD_SAFETY_ANALYSIS {
     return index_key_info_;
   }
 
   // REQUIRES: time_sliced_mutex_ held in read phase
   size_t GetIndexKeyInfoSize() const
       ABSL_SHARED_LOCKS_REQUIRED(time_sliced_mutex_) {
+    return GetIndexKeyInfo().size();
+  }
+
+  // Main-thread read, which must not wait on the time-sliced mutex: every
+  // writer of index_key_info_ takes mutated_records_mutex_, so a short hold of
+  // it suffices.
+  size_t GetIndexKeyInfoSizeLocked() const
+      ABSL_LOCKS_EXCLUDED(mutated_records_mutex_) {
+    absl::MutexLock lock(&mutated_records_mutex_);
     return index_key_info_.size();
   }
 
@@ -514,6 +530,7 @@ class IndexSchema : public KeyspaceEventSubscription,
   uint64_t fingerprint_{0};
   uint32_t version_{0};
   bool skip_initial_scan_{false};
+  std::optional<uint32_t> query_timeout_ms_;
 
   std::string filter_expression_str_;
   std::unique_ptr<expr::Expression> compiled_filter_;
@@ -527,7 +544,7 @@ class IndexSchema : public KeyspaceEventSubscription,
   mutable absl::Mutex mutated_records_mutex_;
 
   MutationSequenceNumber schema_mutation_sequence_number_{0};
-  vmsdk::MainThreadAccessGuard<absl::flat_hash_map<Key, DbKeyInfo>>
+  vmsdk::MainThreadAccessGuard<vmsdk::HugeFlatHashMap<Key, DbKeyInfo>>
       db_key_info_;  // Mainthread.
 
   // For proper sequencing and thread-safety, we separate reads/writes into
@@ -667,6 +684,9 @@ class IndexSchema : public KeyspaceEventSubscription,
   FRIEND_TEST(IndexSchemaFriendTest, FlatConsistencyTest);
   FRIEND_TEST(IndexSchemaFriendTest, MutatedAttributes);
   FRIEND_TEST(IndexSchemaFriendTest, WeightedBuffer);
+  FRIEND_TEST(IndexSchemaFriendTest, WaitForContendedKeysWhileSuspended);
+  FRIEND_TEST(IndexSchemaFriendTest, WaitForContendedKeysUntilApplied);
+  FRIEND_TEST(IndexSchemaFriendTest, WaitForContendedKeysDeadlineWhileBlocked);
   FRIEND_TEST(IndexSchemaFriendTest, MutatedAttributesSanity);
   FRIEND_TEST(IndexSchemaFriendTest, InvalidDataDropsKey);
   FRIEND_TEST(IndexSchemaFriendTest,

@@ -195,10 +195,15 @@ class TestFTDropindexConsistency(ValkeySearchClusterTestCaseDebugMode):
             "search_coordinator_metadata_reconciliation_completed_count"]
 
         # Same pipeline, so the bus link to node1 is still down when
-        # FT.DROPINDEX broadcasts and node1 never hears of the drop. The
-        # short check timeout keeps the periodic resend from rescuing it.
+        # FT.DROPINDEX broadcasts and node1 never hears of the drop. Only
+        # the consistency check can then catch node1 up; the short check
+        # timeout makes a failure quick.
         node0.execute_command(
             "CONFIG", "SET", "search.ft-info-timeout-ms", "500")
+        for node in self.get_all_primary_clients():
+            assert node.execute_command(
+                "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
+                "SkipPeriodicMetadataBroadcast", "yes") == b"OK"
         pipe = node0.pipeline(transaction=False)
         pipe.execute_command("DEBUG", "CLUSTERLINK", "KILL", "to", node1_id)
         pipe.execute_command("FT.DROPINDEX", index_name)

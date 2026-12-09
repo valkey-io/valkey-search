@@ -197,10 +197,11 @@ class MetadataManager {
 
   // Fetches the sender's metadata if its header is newer than ours or
   // conflicts with it, unless the same header is already being fetched from
-  // that sender. skip_if_fetched is for check rounds, which resend one header
-  // many times: they also skip older headers, and refetch a header only after
-  // it failed (up to kMaxCheckFetchFailures times), or after a write pause
-  // deferred it and writes have resumed.
+  // that sender's current address. skip_if_fetched is for check rounds, which
+  // resend one header many times: they also skip older headers, and refetch a
+  // header only after fetching or applying it failed (up to
+  // kMaxCheckFetchFailures times), or after a write pause deferred it and
+  // writes have resumed.
   void FetchIfNewer(ValkeyModuleCtx *ctx, const std::string &sender_id,
                     const GlobalMetadataVersionHeader &header,
                     bool skip_if_fetched);
@@ -220,18 +221,25 @@ class MetadataManager {
   // FT.CREATE resends a header nobody holds every round; this keeps each to
   // one fetch. One small entry per node id ever seen.
   struct SenderFetch {
-    uint64_t version;
-    uint64_t fingerprint;
+    uint64_t version = 0;
+    uint64_t fingerprint = 0;
     bool in_flight = false;
     int failures = 0;
     // Fetched while writes were paused, so nothing was applied.
     bool deferred = false;
-    bool operator==(const SenderFetch &other) const {
+    // The record can be cleared or replaced while a fetch is running, so a
+    // reply updates it only if it still belongs to that fetch.
+    uint64_t attempt = 0;
+    // A peer that restarts at a new address keeps its node id, and a fetch to
+    // the old address can wait for the gRPC deadline.
+    std::string address;
+    bool SameHeader(const SenderFetch &other) const {
       return version == other.version && fingerprint == other.fingerprint;
     }
   };
   vmsdk::MainThreadAccessGuard<absl::flat_hash_map<std::string, SenderFetch>>
       sender_fetches_;
+  vmsdk::MainThreadAccessGuard<uint64_t> last_fetch_attempt_ = 0;
   // Each fetch already retries inside gRPC before it counts as failed. Past
   // this, check rounds stop fetching and the periodic broadcast retries.
   static constexpr int kMaxCheckFetchFailures = 3;

@@ -189,10 +189,15 @@ class TestFTCreateConsistency(ValkeySearchClusterTestCaseDebugMode):
             "search_coordinator_metadata_reconciliation_completed_count"]
 
         # Same pipeline, so the bus link to node1 is still down when
-        # FT.CREATE broadcasts and node1 never hears of the new index. The
-        # short check timeout keeps the periodic resend from rescuing it.
+        # FT.CREATE broadcasts and node1 never hears of the new index. Only
+        # the consistency check can then catch node1 up; the short check
+        # timeout makes a failure quick.
         node0.execute_command(
             "CONFIG", "SET", "search.ft-info-timeout-ms", "500")
+        for node in self.get_all_primary_clients():
+            assert node.execute_command(
+                "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
+                "SkipPeriodicMetadataBroadcast", "yes") == b"OK"
         pipe = node0.pipeline(transaction=False)
         pipe.execute_command("DEBUG", "CLUSTERLINK", "KILL", "to", node1_id)
         pipe.execute_command(
@@ -245,6 +250,11 @@ class TestFTCreateConsistency(ValkeySearchClusterTestCaseDebugMode):
             thread.start()
         for thread in threads:
             thread.join()
+        # Only a real race leaves a losing check resending a stale header.
+        assert len(results) == 1 and "OK" in str(next(iter(results.values())))
+        assert len(exceptions) == 1
+        assert "Unable to contact all cluster members" in str(
+            next(iter(exceptions.values())))
 
         # The losing node's check keeps resending a header that no longer
         # matches anyone's, every few milliseconds for the whole timeout.

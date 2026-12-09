@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -55,6 +56,9 @@ constexpr float kMetadataBroadcastJitterRatio = 0.5;
 CONTROLLED_BOOLEAN(PauseHandleClusterMessage, false);
 // Makes every metadata entry that would be validated fail validation.
 CONTROLLED_BOOLEAN(ForceMetadataValidationFailure, false);
+// Lets a test tell a peer caught up by a consistency check apart from one
+// caught up by the periodic broadcast.
+CONTROLLED_BOOLEAN(SkipPeriodicMetadataBroadcast, false);
 
 void DelayedClusterMessageTimerCallback(ValkeyModuleCtx *ctx, void *data) {
   auto *params = static_cast<
@@ -485,20 +489,41 @@ void MetadataManager::FetchIfNewer(ValkeyModuleCtx *ctx,
   if (header.top_level_version() < top_level_version) {
     return;
   }
+  std::optional<std::string> sender_address;
+  auto resolve_sender_address = [&]() {
+    if (sender_address) {
+      return true;
+    }
+    char node_ip[VALKEYMODULE_NODE_ID_LEN];
+    int node_port;
+    if (ValkeyModule_GetClusterNodeInfo(ctx, sender_id.c_str(), node_ip,
+                                        nullptr, &node_port,
+                                        nullptr) != VALKEYMODULE_OK) {
+      VMSDK_LOG_EVERY_N_SEC(WARNING, ctx, 1)
+          << "Failed to get cluster node info for node " << sender_id
+          << " with version " << header.top_level_version() << ", fingerprint "
+          << header.top_level_fingerprint();
+      return false;
+    }
+    sender_address =
+        FormatAddressWithPort(node_ip, GetCoordinatorPort(node_port));
+    return true;
+  };
   auto &sender_fetches = sender_fetches_.Get();
   auto fetch_it = sender_fetches.find(sender_id);
   SenderFetch fetch{.version = header.top_level_version(),
                     .fingerprint = header.top_level_fingerprint()};
   if (fetch_it != sender_fetches.end()) {
     const SenderFetch &last = fetch_it->second;
-    if (last.in_flight && last == fetch) {
+    if (last.in_flight && last.SameHeader(fetch)) {
+      if (!resolve_sender_address() || *sender_address == last.address) {
+        return;
+      }
+    } else if (skip_if_fetched && last.version > fetch.version) {
+      // A slow check round can carry a header older than one already
+      // fetched.
       return;
-    }
-    // A slow check round can carry a header older than one already fetched.
-    if (skip_if_fetched && last.version > fetch.version) {
-      return;
-    }
-    if (skip_if_fetched && last == fetch) {
+    } else if (skip_if_fetched && last.SameHeader(fetch)) {
       // A check resends its header every round. Fetch it again only after a
       // pause that kept it from being applied, or a few failures in a row.
       if (last.deferred) {
@@ -531,37 +556,29 @@ void MetadataManager::FetchIfNewer(ValkeyModuleCtx *ctx,
         << top_level_version << ", got " << header.top_level_version()
         << ". Retrieving full GlobalMetadata.";
   }
-  char node_ip[VALKEYMODULE_NODE_ID_LEN];
-  int node_port;
-  if (ValkeyModule_GetClusterNodeInfo(ctx, sender_id.c_str(), node_ip, nullptr,
-                                      &node_port, nullptr) != VALKEYMODULE_OK) {
-    VMSDK_LOG_EVERY_N_SEC(WARNING, ctx, 1)
-        << "Failed to get cluster node info for node " << sender_id
-        << " broadcasting "
-           "version "
-        << header.top_level_version() << ", fingerprint "
-        << header.top_level_fingerprint();
+  if (!resolve_sender_address()) {
     return;
   }
-  std::string address =
-      FormatAddressWithPort(node_ip, GetCoordinatorPort(node_port));
+  std::string address = *sender_address;
   // Recorded before the fetch starts, so a callback that runs early still
   // finds it.
   fetch.in_flight = true;
+  fetch.attempt = ++last_fetch_attempt_.Get();
+  fetch.address = address;
   sender_fetches[sender_id] = fetch;
   auto client = client_pool_.GetClient(address);
   // Capturing "this" should be okay since SchemaManager is program-scoped.
-  client->GetGlobalMetadata([address, this, sender_id, fetch](
+  client->GetGlobalMetadata([address, this, sender_id, attempt = fetch.attempt](
                                 grpc::Status s,
                                 GetGlobalMetadataResponse &response) mutable {
     if (!s.ok()) {
       VMSDK_LOG_EVERY_N_SEC(WARNING, detached_ctx_.get(), 1)
           << "Failed to get GlobalMetadata from " << address
           << ", Error code: " << s.error_code();
-      vmsdk::RunByMain([this, sender_id, fetch]() {
+      vmsdk::RunByMain([this, sender_id, attempt]() {
         auto &sender_fetches = sender_fetches_.Get();
         auto it = sender_fetches.find(sender_id);
-        if (it != sender_fetches.end() && it->second == fetch) {
+        if (it != sender_fetches.end() && it->second.attempt == attempt) {
           it->second.in_flight = false;
           ++it->second.failures;
         }
@@ -572,14 +589,14 @@ void MetadataManager::FetchIfNewer(ValkeyModuleCtx *ctx,
         [this, ctx = detached_ctx_.get(),
          schema = std::unique_ptr<GlobalMetadata>(response.release_metadata()),
          address = std::move(address), sender_id = std::move(sender_id),
-         fetch]() mutable {
+         attempt]() mutable {
           // Kept even if applying fails below, so a check that resends this
           // header doesn't fetch it again every round.
           bool deferred = false;
-          absl::Cleanup done = [this, &sender_id, &fetch, &deferred] {
+          absl::Cleanup done = [this, &sender_id, attempt, &deferred] {
             auto &sender_fetches = sender_fetches_.Get();
             auto it = sender_fetches.find(sender_id);
-            if (it != sender_fetches.end() && it->second == fetch) {
+            if (it != sender_fetches.end() && it->second.attempt == attempt) {
               it->second.in_flight = false;
               it->second.failures = 0;
               it->second.deferred = deferred;
@@ -858,6 +875,9 @@ void MetadataManagerSendMetadataBroadcast(ValkeyModuleCtx *ctx, void *data) {
                            GetIntervalWithJitter(kMetadataBroadcastIntervalMs,
                                                  kMetadataBroadcastJitterRatio),
                            &MetadataManagerSendMetadataBroadcast, nullptr);
+  if (SkipPeriodicMetadataBroadcast.GetValue()) {
+    return;
+  }
   MetadataManager::Instance().BroadcastMetadata(ctx);
 }
 

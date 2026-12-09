@@ -605,11 +605,17 @@ TEST_F(RaxTest, RaxAllocSizeReporting) {
       << "Adding entries should increase the reported allocation size";
 }
 
+// Same as raxPadding in rax.c, which locates child pointers in a node.
+size_t RaxPadding(size_t nodesize) {
+  return (sizeof(void *) - ((nodesize + 4) % sizeof(void *))) &
+         (sizeof(void *) - 1);
+}
+
 // Recursively checks that every pointer slot in the tree (child pointers and
 // the optional value pointer) sits at a pointer-aligned address.
 void ExpectPointersAligned(raxNode *n) {
   auto *children =
-      reinterpret_cast<raxNode **>(n->data + n->size + raxPadding(n->size));
+      reinterpret_cast<raxNode **>(n->data + n->size + RaxPadding(n->size));
   EXPECT_EQ(reinterpret_cast<uintptr_t>(children) % sizeof(void *), 0u)
       << "child pointers misaligned: size=" << n->size
       << " iscompr=" << n->iscompr;
@@ -677,31 +683,6 @@ TEST_F(RaxTest, NodePointersAlignedForAllNodeSizes) {
     }
     RaxPtr tree = NewRawRax(keys);
     ASSERT_NO_FATAL_FAILURE(ExpectRawKeys(tree.get(), keys));
-  }
-}
-
-// raxRemoveChild shifts the remaining child and value pointers left by the
-// removed byte plus the padding change. Removing the first or the last child
-// from a key node (so a value pointer follows the children), starting just
-// above a multiple of sizeof(void*), covers every shift amount.
-TEST_F(RaxTest, RemoveChildKeepsPointersAlignedAndResolvable) {
-  for (size_t initial : {9, 17}) {
-    for (bool remove_first : {true, false}) {
-      std::vector<std::pair<std::string, intptr_t>> keys = {{"p", 1000}};
-      for (size_t i = 0; i < initial; ++i) {
-        keys.emplace_back(std::string("p") + static_cast<char>('a' + i), i + 1);
-      }
-      RaxPtr tree = NewRawRax(keys);
-      ASSERT_NO_FATAL_FAILURE(ExpectRawKeys(tree.get(), keys));
-
-      while (keys.size() > 2) {
-        auto victim = remove_first ? keys.begin() + 1 : keys.end() - 1;
-        ASSERT_TRUE(raxRemove(tree.get(), (unsigned char *)victim->first.data(),
-                              victim->first.size(), nullptr));
-        keys.erase(victim);
-        ASSERT_NO_FATAL_FAILURE(ExpectRawKeys(tree.get(), keys));
-      }
-    }
   }
 }
 

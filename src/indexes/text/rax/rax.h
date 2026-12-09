@@ -161,12 +161,13 @@ extern "C" {
  */
 
 #define RAX_NODE_MAX_SIZE ((1 << 29) - 1)
-typedef struct raxNode {
+// typedef struct raxNode { - VLKY
+typedef struct __attribute__((packed)) raxNode { // SEARCH
+    uint64_t subtree_items; // SEARCH
     uint32_t iskey : 1;   /* Does this node contain a key? */
     uint32_t isnull : 1;  /* Associated value is NULL (don't store it). */
     uint32_t iscompr : 1; /* Node is compressed. */
     uint32_t size : 29;   /* Number of children, or compressed string len. */
-    uint64_t subtree_items; // SEARCH
     /* Data layout is as follows:
      *
      * If node is not compressed we have 'size' bytes, one for each children
@@ -196,28 +197,6 @@ typedef struct raxNode {
      */
     unsigned char data[];
 } raxNode;
-
-/* raxPadding() measures from offsetof(raxNode, data) while node allocation
- * uses sizeof(raxNode), so the two must agree. */
-#ifdef __cplusplus
-static_assert(offsetof(raxNode, data) % sizeof(void *) == 0,
-              "raxNode header must be pointer-aligned");
-static_assert(offsetof(raxNode, data) == sizeof(raxNode),
-              "raxNode must have no trailing padding before data");
-#else
-_Static_assert(offsetof(raxNode, data) % sizeof(void *) == 0,
-               "raxNode header must be pointer-aligned");
-_Static_assert(offsetof(raxNode, data) == sizeof(raxNode),
-               "raxNode must have no trailing padding before data");
-#endif
-
-/* Return the padding needed in the characters section of a node having size
- * 'nodesize'. The padding is needed to store the child pointers to aligned
- * addresses. */
-#define raxPadding(nodesize)                                     \
-  ((sizeof(void *) -                                             \
-    (((nodesize) + offsetof(raxNode, data)) % sizeof(void *))) & \
-   (sizeof(void *) - 1))
 
 typedef struct rax {
     raxNode *head;     /* Pointer to root node of tree */

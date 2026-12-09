@@ -145,6 +145,15 @@ static inline void raxStackFree(raxStack *ts) {
  * Radix tree implementation
  * --------------------------------------------------------------------------*/
 
+/* Return the padding needed in the characters section of a node having size
+ * 'nodesize'. The padding is needed to store the child pointers to aligned
+ * addresses. Note that we add 4 to the node size because the node has a four
+ * bytes header. */
+#define raxPadding(nodesize) ((sizeof(void *) - (((nodesize) + 4) % sizeof(void *))) & (sizeof(void *) - 1))
+_Static_assert(offsetof(raxNode, data) == sizeof(raxNode) && // SEARCH
+                   sizeof(raxNode) % sizeof(void *) == 4 % sizeof(void *), // SEARCH
+               "raxPadding assumes a header that is 4 mod pointer size"); // SEARCH
+
 /* Return the pointer to the last child pointer in a node. For the compressed
  * nodes this is the only child pointer. */
 #define raxNodeLastChildPtr(n)                                                  \
@@ -1017,10 +1026,10 @@ raxNode *raxRemoveChild(raxNode *parent, raxNode *child) {
     /* Compute the shift, that is the amount of bytes we should move our
      * child pointers to the left, since the removal of one edge character
      * and the corresponding padding change, may change the layout.
-     * The shift is the one byte removed plus the change in padding: this
-     * is sizeof(void*) when the old node's last word held one character
-     * byte plus padding (size % sizeof(void*) == 1), and 0 otherwise. */
-    size_t shift = 1 + raxPadding(parent->size) - raxPadding(parent->size - 1);
+     * We just check if in the old version of the node there was at the
+     * end just a single byte and all padding: in that case removing one char
+     * will remove a whole sizeof(void*) word. */
+    size_t shift = ((parent->size + 4) % sizeof(void *)) == 1 ? sizeof(void *) : 0;
 
     /* Move the children pointers before the deletion point. */
     if (shift) memmove(((char *)cp) - shift, cp, (parent->size - taillen - 1) * sizeof(raxNode **));

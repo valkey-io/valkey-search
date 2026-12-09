@@ -284,7 +284,16 @@ class Scanner {
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
     // std::from_chars needs no null terminator, so no copy is made.
     std::from_chars_result r{first, std::errc::invalid_argument};
-    if (last - first >= 3 && first[0] == '0' && (first[1] == 'x' || first[1] == 'X')) {
+    // Take the hex path only when "0x" is followed by a hex significand (a hex
+    // digit, or '.' then a hex digit). Otherwise from_chars would accept "-1",
+    // "inf" or "nan" after the prefix, which strtod does not (it stops at "0").
+    auto is_xdigit = [](char c) {
+      return std::isxdigit(static_cast<unsigned char>(c)) != 0;
+    };
+    if (last - first >= 3 && first[0] == '0' &&
+        (first[1] == 'x' || first[1] == 'X') &&
+        (is_xdigit(first[2]) ||
+         (first[2] == '.' && last - first >= 4 && is_xdigit(first[3])))) {
       r = std::from_chars(first + 2, last, d, std::chars_format::hex);
     }
     if (r.ec == std::errc::invalid_argument) {

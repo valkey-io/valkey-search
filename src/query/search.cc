@@ -1170,7 +1170,8 @@ static absl::Status ForEachVectorRangePredicate(
 // VectorHNSW::SearchRange and VectorFlat::SearchRange). Otherwise the predicate
 // tree is evaluated per key over the entries fetched for it.
 absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
-    const SearchParameters &parameters, QueryContext &query_ctx) {
+    const SearchParameters &parameters, QueryContext &query_ctx)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex()) {
   // The type check is not redundant with has_vector_range: a negated VR
   // query has has_vector_range == true but root->GetType() == kNegate.
   if (!parameters.inkeys.has_value() && parameters.has_vector_range &&

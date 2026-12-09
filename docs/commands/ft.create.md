@@ -117,43 +117,22 @@ See [Numeric Field Format](../topics/search-data-formats.md#numeric-fields) for 
   - `EF_CONSTRUCTION <number>` (optional): controls the number of vectors examined during index construction. Higher values for this parameter will improve recall ratio at the expense of longer index creation times. The default value is 200. The maximum is set by `search.max-vector-ef-construction`.
   - `EF_RUNTIME <number>` (optional): Controls HNSW search effort. Higher values can improve recall at the expense of longer query times. The default is 10. The maximum is set by `search.max-vector-ef-runtime`. A query can override the field value.
   - `DISTANCE_METRIC [L2 | IP | COSINE]` (required): Specifies the distance algorithm.
-- `SVS_VAMANA:` A graph index from Intel's [Scalable Vector Search](https://github.com/intel/ScalableVectorSearch) (SVS) library. Like `HNSW` it provides approximate answers, and it can also store the vectors compressed. It requires an x86_64 or aarch64 Linux build; on other platforms `FT.CREATE` with `SVS_VAMANA` returns an error.
+- `SVS_VAMANA:` A graph index from Intel's [Scalable Vector Search](https://github.com/intel/ScalableVectorSearch) (SVS) library. Like `HNSW` it provides approximate answers, and it can also store the vectors compressed. It requires an x86_64 or aarch64 Linux build; on other platforms `FT.CREATE` with `SVS_VAMANA` returns an error. See [SVS_VAMANA vector index](../topics/search-svs-vamana.md) for compression, tuning and behavior.
   - `DIM <number>` (required): Specifies the number of dimensions in a vector.
   - `TYPE [FLOAT32 | FLOAT16]` (required): Element data type. `BFLOAT16` is not supported.
   - `DISTANCE_METRIC [L2 | IP | COSINE]` (required): Specifies the distance algorithm.
-  - `INITIAL_CAP <size>` (optional): Expected number of vectors; the default is 10240. It sizes the blocks SVS allocates its data and graph in: the next power of two at or above `INITIAL_CAP` × `DIM` × the stored element size, from 64 KiB up to 16 MiB, so a small index doesn't reserve a large block. The index grows past this size as needed.
-  - `GRAPH_MAX_DEGREE <number>` (optional): Maximum number of outgoing edges for each node in the graph. Higher values improve recall at the cost of memory and indexing time. The default is 64 and the minimum is 2.
-  - `CONSTRUCTION_WINDOW_SIZE <number>` (optional): Number of candidates examined when inserting a vector. Higher values improve recall at the cost of indexing time. The default is 128. It must be at least `GRAPH_MAX_DEGREE`.
-  - `SEARCH_WINDOW_SIZE <number>` (optional): Number of candidates examined during a query. The default is 10. A query can override it with `EF_RUNTIME`. A query examines at least `K` candidates, so a larger `K` widens the window. Higher values increase query times, but improve query recall.
-  - `ALPHA <number>` (optional): Pruning parameter that decides which edges are kept when the graph is built. It must be at least 1.0 for `L2` and in (0, 1.0] for `IP` and `COSINE`; the defaults are 1.2 and 0.95. Moving it away from 1.0 keeps more long-range edges, which can improve recall at the cost of memory.
-  - `COMPRESSION [NONE | FP16 | SQ8]` (optional): How SVS stores the vectors. The default is `NONE`, which stores them in the declared `TYPE`. `FP16` stores `FLOAT32` vectors as 16-bit floats, halving their memory; scores then differ slightly from the exact ones, on the order of 1e-3 for normalized vectors. `SQ8` stores each element as an 8-bit integer, using one scale and offset for the whole index, set from the smallest and largest element of the vectors the index is built from (see `TRAINING_THRESHOLD`). Each element is then off by at most half a step, where a step is that range divided by 255, so scores differ slightly from the exact ones.
-  - `TRAINING_THRESHOLD <number>` (optional): Only for `COMPRESSION SQ8`; rejected with the other compressions. The number of vectors the index holds uncompressed before it converts to `SQ8`, so `SQ8` can set its range from all of them. The minimum is 64, the default 1024 and the maximum 1000000. The conversion keeps the graph and pauses writes and searches on the index while it runs: about 0.4 seconds for 1000000 vectors of 128 dimensions on one thread. It compresses the vectors on up to `search.svs-maintenance-threads` threads, one per 8192 vectors, so on a larger host the pause is shorter. Elements of vectors added after the conversion that fall outside the range are clamped to it, so the first vectors should be representative of the data.
-
-  The upper bounds of `GRAPH_MAX_DEGREE`, `CONSTRUCTION_WINDOW_SIZE` and `SEARCH_WINDOW_SIZE` are set by the configs `search.max-vector-m`, `search.max-vector-ef-construction` and `search.max-vector-ef-runtime`, which also bound `HNSW`'s `M`, `EF_CONSTRUCTION` and `EF_RUNTIME`.
-
-  Element storage for each `TYPE` and `COMPRESSION`:
-
-  | `TYPE`    | `COMPRESSION NONE` | `COMPRESSION FP16` | `COMPRESSION SQ8` |
-  | :-------- | :----------------- | :----------------- | :---------------- |
-  | `FLOAT32` | 4 bytes            | 2 bytes            | 1 byte            |
-  | `FLOAT16` | 2 bytes            | 2 bytes            | 1 byte            |
-
-See [SVS_VAMANA notes](#svs_vamana-notes) for behavior specific to this algorithm.
+  - `INITIAL_CAP <size>` (optional): Expected number of vectors, which sizes SVS's allocation blocks. The default is 10240; the index grows past it as needed. See [Tuning](../topics/search-svs-vamana.md#tuning).
+  - `GRAPH_MAX_DEGREE <number>` (optional): Maximum number of outgoing edges for each node in the graph. The range is 2 to 1024; the default is 64. See [Tuning](../topics/search-svs-vamana.md#tuning).
+  - `CONSTRUCTION_WINDOW_SIZE <number>` (optional): Number of candidates examined when inserting a vector. The range is `GRAPH_MAX_DEGREE` to 4096; the default is 128. See [Tuning](../topics/search-svs-vamana.md#tuning).
+  - `SEARCH_WINDOW_SIZE <number>` (optional): Number of candidates examined during a query. The range is 1 to 4096; the default is 10. A query can override it with `EF_RUNTIME`, within the same range. See [Tuning](../topics/search-svs-vamana.md#tuning).
+  - `ALPHA <number>` (optional): Pruning parameter for building the graph. The range is 1.0 to 2.0 for `L2` (default 1.2), and (0, 1.0] for `IP` and `COSINE` (default 0.95). See [Tuning](../topics/search-svs-vamana.md#tuning).
+  - `COMPRESSION [NONE | FP16 | SQ8]` (optional): Controls vector quantization. The default is `NONE`. See [Compression](../topics/search-svs-vamana.md#compression).
+  - `TRAINING_THRESHOLD <number>` (optional): Only for `COMPRESSION SQ8`. The range is 64 to 1000000; the default is 1024. See [SQ8 training and conversion](../topics/search-svs-vamana.md#sq8-training-and-conversion).
 
 See [Vector Field Format](../topics/search-data-formats.md#vector-fields) for more details and examples.
 
 The KNN search algorithm finds the vectors nearest to the query vector, which are the vectors with the smallest distance.
 For the distance formula of each metric, see [Vector Distance](../topics/search-scoring.md#vector-distance).
-
-### SVS_VAMANA notes
-
-- **Version:** `SVS_VAMANA` requires 1.3.0 or later. A module older than that refuses to load an RDB file with an `SVS_VAMANA` index.
-- **Memory:** SVS allocations count toward `used_memory`, `maxmemory` and INFO SEARCH `used_memory_bytes`. On Valkey 9.2 or later they are reported as `used_memory_module_external` in `INFO debug`, and allocations of 2 MiB or more try huge pages first. On earlier Valkey versions they are still counted, but huge pages aren't used.
-- **Building:** the index is built when the first vector is added, so an empty `SVS_VAMANA` field allocates no SVS memory. With `COMPRESSION SQ8` it starts uncompressed and converts to `SQ8` once it holds `TRAINING_THRESHOLD` vectors. An index saved before its conversion loads uncompressed, and converts once the keys have loaded if it holds `TRAINING_THRESHOLD` vectors by then, or on a later add.
-- **Filtered queries:** SVS applies a filter to batches of candidates after each graph traversal, rather than at every node it visits. A query with a filter can therefore return fewer than `K` results when few vectors match. For very selective filters the query planner evaluates the filter first and computes exact distances instead (see `HYBRID_POLICY` in [Search - query language](../topics/search-query.md)).
-- **Vectors:** a vector with a NaN or infinite component isn't indexed (one that replaces an indexed vector removes the key from the index), and a query vector with one is rejected when the query searches the graph. A query the planner answers exactly from a filter (filter-first, as `INKEYS` is by default) doesn't check it. With `COSINE`, a zero vector is indexed and scores 1.0 against any query; with `SQ8` it is stored quantized, so a graph search scores it close to 1.0 rather than exactly.
-- **Timeouts:** a running SVS search can't be interrupted, so a slow query keeps a search thread busy past `TIMEOUT` until SVS returns. The timeout itself is reported as for other indexes.
-- **Persistence:** the index is saved in the RDB file. If the file was written by a different version of the SVS library, or by a build that couldn't create the index's storage, the index is rebuilt from the keyspace when it loads, with a `warning` log line. The load fails if the saved index's dimension count, `GRAPH_MAX_DEGREE`, `CONSTRUCTION_WINDOW_SIZE`, `ALPHA`, `COMPRESSION` or `TYPE` differs from its definition; only the dimension count is checked for an index without storage. An index whose compression this build doesn't know still loads: it tracks its keys and runs searches the query planner answers exactly from a filter, fails the others with the reason, which `FT.INFO` also reports as `unavailable`, and is counted in `svs_unavailable_indexes`. Its saves keep its definition but not its vectors, so a build that can create it rebuilds it from the keyspace.
 
 ### Field options
 

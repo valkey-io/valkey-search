@@ -9,7 +9,7 @@ This document describes the data formats accepted by the search module for each 
 
 For both HASH and JSON index types, the incoming data for a tag field is a single UTF-8 string. A tag field can contain one or more tag values within a single string.
 
-With `search.emulate-release` below 1.3.0 (the default), a TAG value with malformed UTF-8 is indexed as raw bytes. With 1.3.0 or later it is rejected as invalid data (see [Invalid Values](#invalid-values)). See [COMPATIBILITY.md](../../COMPATIBILITY.md) (`tag_rejects_non_utf8`).
+With `search.emulate-release` below 1.3.0 (the default), a TAG value with malformed UTF-8 is indexed as raw bytes. With 1.3.0 or later it is rejected as invalid data (see [Invalid Values](#invalid-values)). See [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md) (`tag_rejects_non_utf8`).
 
 ## Tag Ingestion
 
@@ -322,7 +322,7 @@ A value that is rejected as invalid data (a malformed `NUMERIC` value, a wrong-s
 rejected update to an already-indexed field is not counted. With `search.emulate-release` below 1.3.0 (the default),
 only that field is treated as missing; the key is still indexed for its other
 fields. With 1.3.0 or later, the whole key is removed from the index, matching
-RediSearch. See [COMPATIBILITY.md](../../COMPATIBILITY.md) (`invalid_data_drops_key`).
+RediSearch. See [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md) (`invalid_data_drops_key`).
 
 # Text Fields
 

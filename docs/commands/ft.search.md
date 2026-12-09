@@ -22,7 +22,8 @@ FT.SEARCH <index> <query>
 ```
 
 - `<index>` (required): This index name you want to query.
-- `<query>` (required): The query string, see [Search - query language](../topics/search-query.md) for details, including KNN queries and the [`VECTOR_RANGE` matcher](../topics/search-query.md#vector-range-match).
+- `<query>` (required): The query string, see [Search - query language](../topics/search-query.md) for details, including KNN queries
+  and the [`VECTOR_RANGE` matcher](../topics/search-query.md#vector-range-match).
 - `ALLSHARDS` (Optional): If specified, the command is terminated with a timeout error if a valid response from all shards is not received within the timeout interval. This is the default when `search.enable-partial-results` is `no`; otherwise `SOMESHARDS` is the default.
 - `CONSISTENT` (Optional): If specified, the command is terminated with an error if the cluster is in an inconsistent state. This is the default when `search.enable-consistent-results` is `yes`; otherwise `INCONSISTENT` is the default.
 - `DIALECT 2` (optional): Specifies your dialect. The only supported dialect is 2, which is also the default.
@@ -31,7 +32,7 @@ FT.SEARCH <index> <query>
 - `LIMIT <offset> <count>` (optional): Lets you choose a portion of the result. The first `<offset>` keys are skipped and only a maximum of `<count>` keys are included. The default is LIMIT 0 10, which returns at most 10 keys.
 - `NOCONTENT` (optional): When present, only the resulting key names are returned, no key values are included.
 - `PARAMS <count> <name> <value> [<name> <value> ...]` (optional): `count` is the number of arguments, i.e., twice the number of name/value pairs. Parameters that the query does not use are ignored. See [Search - query language](../topics/search-query.md) for details.
-- `RETURN <count> <field> [AS <name>] <field> [AS <name>] ...` (optional): Specifies the fields you want to retrieve from your documents, along with any renaming for the returned values. `count` is the number of arguments that follow, including each `AS` and its name. For example, `RETURN 4 color AS c city` returns two fields. By default, all fields are returned unless the `NOCONTENT` option is set, in which case no fields are returned. If `count` is 0, it behaves the same as `NOCONTENT`. If `RETURN` is given more than once, only the last one applies when `search.emulate-release` is 1.3.0 or later; with the default setting (1.0.0), the fields of all the `RETURN` clauses are combined and any `RETURN 0` acts as `NOCONTENT`. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+- `RETURN <count> <field> [AS <name>] <field> [AS <name>] ...` (optional): Specifies the fields you want to retrieve from your documents, along with any renaming for the returned values. `count` is the number of arguments that follow, including each `AS` and its name. For example, `RETURN 4 color AS c city` returns two fields. By default, all fields are returned unless the `NOCONTENT` option is set, in which case no fields are returned. If `count` is 0, it behaves the same as `NOCONTENT`. If `RETURN` is given more than once, only the last one applies when `search.emulate-release` is 1.3.0 or later; with the default setting (1.0.0), the fields of all the `RETURN` clauses are combined and any `RETURN 0` acts as `NOCONTENT`. See [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md).
 - `INORDER` (optional): Indicates that proximity matching of text terms in the query must be in order.
 - `SLOP <slop>` (Optional): Specifies a slop value for proximity matching of text terms in the query.
 - `VERBATIM` (Optional): If specified, stemming is not applied to text terms in the query.
@@ -78,7 +79,7 @@ For a vector range query, the distance is included only if the query names it wi
 With `WITHSCORES`, the relevance score of each key, as a string, follows the key name. This also applies with `NOCONTENT`.
 With `WITHSORTKEYS` (ignored with `NOCONTENT`), the sort key follows the score. Then comes the array of name/value pairs, unless `NOCONTENT` was given.
 
-The format of the sort key depends on `search.emulate-release` (see [COMPATIBILITY.md](../../COMPATIBILITY.md)):
+The format of the sort key depends on `search.emulate-release` (see [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md)):
 
 - 1.3.0 or later: the value is prefixed with `#` for a numeric field or a vector distance, and with `$` for any other field. If the key has no value for the field, or there is no `SORTBY`, the sort key is nil.
 - Earlier versions, including the default setting of 1.0.0: the prefix is always `#`. If there is no value, the sort key is the string `#`.

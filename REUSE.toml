@@ -1,0 +1,10 @@
+version = 1
+
+# Files imported whole from valkey-io/valkey-doc. Copyright holder and license
+# from valkey-doc COPYRIGHT and LICENSE at 7c5512ae34b8c066db77e04058459c3603c958b5.
+# The other pages in docs/ were contributed here and stay under the repository LICENSE.
+[[annotations]]
+path = ["docs/topics/search-monitoring.md", "docs/nav.yml"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2009-2014, Salvatore Sanfilippo"
+SPDX-License-Identifier = "CC-BY-SA-4.0"

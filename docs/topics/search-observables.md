@@ -87,5 +87,5 @@ Valkey prefixes each field with `search_` and each section with `search_` in `IN
 
 The `compatibility_usage` metric is a comma-separated list of `label=count` pairs. Each count is how often a legacy, incompatible
 behavior was used because `search.emulate-release` is set below the release that fixed it. See
-[Compatibility Defects](../../COMPATIBILITY.md#compatibility-defects) for the full list of labels and what each one changes. The metric
+[Compatibility Defects](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md#compatibility-defects) for the full list of labels and what each one changes. The metric
 is always reported; a label appears in the list only after its legacy behavior is first used, and an absent label has a count of 0.

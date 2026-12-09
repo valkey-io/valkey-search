@@ -298,7 +298,7 @@ struct SearchParameters {
   indexes::scoring::ScorerType scorer{static_cast<indexes::scoring::ScorerType>(
       options::GetDefaultScorer().GetValue())};
   coordinator::IndexFingerprintVersion index_fingerprint_version;
-  uint64_t slot_fingerprint;
+  uint64_t slot_fingerprint{0};
   SearchResult search_result;
   // CPU time metric charged by ResolveContent; null for local searches.
   vmsdk::ShardedAtomic<uint64_t> *content_resolution_cpu_time_usec{nullptr};
@@ -398,7 +398,9 @@ struct SearchParameters {
 
   SearchParameters() = default;
   SearchParameters(uint64_t timeout_ms, cancel::Token token, uint32_t db_num)
-      : timeout_ms(timeout_ms), cancellation_token(token), db_num_(db_num) {}
+      : timeout_ms(timeout_ms),
+        cancellation_token(std::move(token)),
+        db_num_(db_num) {}
 
   SearchParameters(SearchParameters &&) = default;
 

@@ -184,7 +184,7 @@ TEST_F(FanoutCancellationTest, RemoteFailureCancelsOtherRemotesAndLocal) {
 
   EXPECT_TRUE(remote_a_token.stop_requested());
   EXPECT_TRUE(remote_b_token.stop_requested());
-  EXPECT_TRUE(local_token->IsCancelled());
+  EXPECT_TRUE(local_token.IsCancelled());
 }
 
 // Set up a failing local search and one pending remote.
@@ -235,7 +235,7 @@ TEST_F(FanoutCancellationTest,
   thread_pool_->JoinWorkers();
 
   EXPECT_FALSE(remote_token.stop_requested());
-  EXPECT_FALSE(fanout_token->IsCancelled());
+  EXPECT_FALSE(fanout_token.IsCancelled());
 
   coordinator::SearchIndexPartitionResponse response;
   pending_done(grpc::Status::OK, response);
@@ -269,7 +269,7 @@ TEST_F(FanoutCancellationTest,
   thread_pool_->JoinWorkers();
 
   EXPECT_TRUE(remote_token.stop_requested());
-  EXPECT_TRUE(fanout_token->IsCancelled());
+  EXPECT_TRUE(fanout_token.IsCancelled());
 }
 
 // Set up two remote targets with one failure and no local target.
@@ -424,7 +424,7 @@ TEST_F(FanoutCancellationTest,
   thread_pool_->JoinWorkers();
 
   EXPECT_FALSE(remote_token.stop_requested());
-  EXPECT_FALSE(fanout_token->IsCancelled());
+  EXPECT_FALSE(fanout_token.IsCancelled());
 
   coordinator::SearchIndexPartitionResponse response;
   pending_done(grpc::Status::OK, response);
@@ -452,7 +452,7 @@ TEST_F(FanoutCancellationTest,
                                          std::move(parameters),
                                          thread_pool_.get())
                     .ok());
-    query_token->Cancel();
+    query_token.Cancel();
 
     EXPECT_EQ(remote_token.stop_requested(), !enable_partial_results);
 

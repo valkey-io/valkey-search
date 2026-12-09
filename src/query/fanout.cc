@@ -135,7 +135,7 @@ struct SearchPartitionResultsTracker {
         token(parameters->cancellation_token),
         remote_stop_token(parameters->enable_partial_results
                               ? fanout_stop.get_token()
-                              : token->GetStopToken()),
+                              : token.GetStopToken()),
         parameters(std::move(parameters)) {}
 
   // Cancel all fanout work. Call this without holding mutex.
@@ -145,7 +145,7 @@ struct SearchPartitionResultsTracker {
       FanoutCancels.Increment(1);
     }
     fanout_stop.request_stop();
-    token->Cancel();
+    token.Cancel();
   }
 
   void HandleResponse(coordinator::SearchIndexPartitionResponse &response,
@@ -770,9 +770,8 @@ absl::Status PerformMultiSearchFanoutAsync(
     arm_requests.push_back(std::move(req));
   }
 
-  // Propagate the envelope's cancellation token to each arm (set by
-  // ExecuteCommand after parsing).
-  cancel::Token shared_token = parameters->cancellation_token;
+  // Each arm gets its own copy of the query's token.
+  const cancel::Token query_token = parameters->cancellation_token;
 
   // Move arms out and build the meta-tracker (keeps per_arm_results sized to
   // num_arms).
@@ -786,7 +785,7 @@ absl::Status PerformMultiSearchFanoutAsync(
   std::vector<std::shared_ptr<SearchPartitionResultsTracker>> per_arm_trackers;
   per_arm_trackers.reserve(num_arms);
   for (size_t i = 0; i < num_arms; ++i) {
-    arms[i]->cancellation_token = shared_token;
+    arms[i]->cancellation_token = query_token;
     int k = arms[i]->k;
     auto t = std::make_shared<SearchPartitionResultsTracker>(
         static_cast<int>(num_shards), k, std::move(arms[i]));

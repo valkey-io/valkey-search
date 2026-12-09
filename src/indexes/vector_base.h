@@ -67,7 +67,7 @@ constexpr size_t kRangeReserve = 128;
 class CancelCondition : public hnswlib::BaseCancellationFunctor {
  public:
   explicit CancelCondition(cancel::Token &token) : token_(token) {}
-  bool isCancelled() override { return token_->IsCancelled(); }
+  bool isCancelled() override { return token_.IsCancelled(); }
 
  private:
   cancel::Token &token_;
@@ -758,7 +758,7 @@ class VectorBase : public IndexBase {
   InternedStringPtr interned_attribute_identifier_;
   bool normalize_{false};
   data_model::AttributeDataType attribute_data_type_;
-  data_model::DistanceMetric distance_metric_;
+  data_model::DistanceMetric distance_metric_{};
   virtual float ComputeDistance(absl::string_view query,
                                 const VectorRecord &vector_record,
                                 float query_magnitude) const = 0;

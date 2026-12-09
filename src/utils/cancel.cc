@@ -7,7 +7,8 @@
 
 #include "src/utils/cancel.h"
 
-#include <atomic>
+#include <limits>
+#include <utility>
 
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/info.h"
@@ -26,60 +27,81 @@ static vmsdk::info_field::Integer Timeouts(
 TEST_COUNTER(gRPCCancels);
 TEST_COUNTER(ForceCancels);
 
-//
-// A Concrete implementation of Token that can be used to cancel
-// operations based on a timeout and optionally a gRPC server handle
-//
-struct TokenImpl : public Base {
-  TokenImpl(long long deadline_ms, grpc::CallbackServerContext *context)
-      : deadline_ms_(deadline_ms), context_(context) {}
+namespace {
 
-  void Cancel() override { stop_source_.request_stop(); }
-
-  bool IsCancelled() override {
-    // Throttle the expensive checks (clock syscall, gRPC read) to one in every
-    // TimeoutPollFrequency polls. count_ is a per-token member, so the throttle
-    // resets for each query. It is atomic because one token is polled by
-    // concurrent threads (the fanout local responder and its remote callbacks,
-    // and both FT.HYBRID arms); a plain int would race (#1427). Relaxed is
-    // enough: a lost increment only shifts a poll by one, and cancellation
-    // itself rides on stop_source_, read unconditionally below.
-    if (count_.fetch_add(1, std::memory_order_relaxed) + 1 >
-        TimeoutPollFrequency.GetValue()) {
-      count_.store(0, std::memory_order_relaxed);
-      if (!stop_source_.stop_requested()) {
-        if (ValkeyModule_Milliseconds() >= deadline_ms_) {
-          Cancel();
-          Timeouts.Increment(1);
-          VMSDK_LOG(DEBUG, nullptr)
-              << "CANCEL: Timeout reached, cancelling operation";
-        } else if (context_ && context_->IsCancelled()) {
-          Cancel();
-          gRPCCancels.Increment(1);
-          VMSDK_LOG(DEBUG, nullptr) << "CANCEL: gRPC context cancelled";
-        } else if (ForceTimeout.GetValue()) {
-          Cancel();
-          ForceCancels.Increment(1);
-          VMSDK_LOG(WARNING, nullptr) << "CANCEL: Timeout forced";
-        } else if (!vmsdk::IsMainThread()) {
-          PAUSEPOINT("Cancel");
-        }
-      }
-    }
-    return stop_source_.stop_requested();
+// Only the call that stops `stop` counts it and returns true.
+bool StopAndCount(std::stop_source &stop, vmsdk::info_field::Integer &counter) {
+  if (!stop.request_stop()) {
+    return false;
   }
+  counter.Increment(1);
+  return true;
+}
 
-  std::stop_token GetStopToken() override { return stop_source_.get_token(); }
+}  // namespace
 
-  std::stop_source stop_source_;
-  long long deadline_ms_;
-  grpc::CallbackServerContext *context_;
-  std::atomic<int> count_{0};
-};
+Token::Token() noexcept
+    : poll_frequency_(std::numeric_limits<size_t>::max()),
+      stop_(std::nostopstate),
+      deadline_ms_(std::numeric_limits<long long>::max()),
+      context_(nullptr) {}
+
+Token::Token(long long deadline_ms, grpc::CallbackServerContext *context,
+             size_t poll_frequency, std::function<bool()> check_for_testing)
+    : poll_frequency_(poll_frequency),
+      deadline_ms_(deadline_ms),
+      context_(context),
+      check_for_testing_(std::move(check_for_testing)) {}
+
+Token::Token(const Token &other)
+    : poll_frequency_(other.poll_frequency_),
+      stop_(other.stop_),
+      deadline_ms_(other.deadline_ms_),
+      context_(other.context_),
+      check_for_testing_(other.check_for_testing_) {}
+
+// Copy first, then move: a throwing copy leaves *this unchanged.
+Token &Token::operator=(const Token &other) {
+  Token copy(other);
+  *this = std::move(copy);
+  return *this;
+}
+
+bool Token::CheckSources() {
+  if (check_for_testing_) {
+    if (check_for_testing_()) {
+      stop_.request_stop();
+    }
+  } else if (!stop_.stop_requested()) {
+    if (ValkeyModule_Milliseconds() >= deadline_ms_) {
+      if (StopAndCount(stop_, Timeouts)) {
+        VMSDK_LOG(DEBUG, nullptr)
+            << "CANCEL: Timeout reached, cancelling operation";
+      }
+    } else if (context_ && context_->IsCancelled()) {
+      if (StopAndCount(stop_, gRPCCancels)) {
+        VMSDK_LOG(DEBUG, nullptr) << "CANCEL: gRPC context cancelled";
+      }
+    } else if (ForceTimeout.GetValue()) {
+      if (StopAndCount(stop_, ForceCancels)) {
+        VMSDK_LOG(WARNING, nullptr) << "CANCEL: Timeout forced";
+      }
+    } else if (!vmsdk::IsMainThread()) {
+      PAUSEPOINT("Cancel");
+    }
+  }
+  return stop_.stop_requested();
+}
 
 Token Make(long long timeout_ms, grpc::CallbackServerContext *context) {
   long long deadline_ms = timeout_ms + ValkeyModule_Milliseconds();
-  return std::make_shared<TokenImpl>(deadline_ms, context);
+  return Token(deadline_ms, context, TimeoutPollFrequency.GetValue(),
+               /*check_for_testing=*/nullptr);
+}
+
+Token MakeForTesting(std::function<bool()> check) {
+  return Token(std::numeric_limits<long long>::max(), nullptr,
+               /*poll_frequency=*/0, std::move(check));
 }
 
 }  // namespace cancel

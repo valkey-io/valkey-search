@@ -69,7 +69,7 @@ int Reply(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
   }
   // Check if operation was cancelled and partial results are disabled
   if (!parameters->enable_partial_results &&
-      parameters->cancellation_token->IsCancelled()) {
+      parameters->cancellation_token.IsCancelled()) {
     ++Metrics::GetStats().query_failed_requests_cnt;
     return ValkeyModule_ReplyWithError(ctx, query::kTimeoutMsg.data());
   }
@@ -265,7 +265,7 @@ absl::Status QueryCommand::ExecuteSyncLocal(ValkeyModuleCtx *ctx,
     ++Metrics::GetStats().query_failed_requests_cnt;
     return absl::OkStatus();
   }
-  if (!cmd->enable_partial_results && cmd->cancellation_token->IsCancelled()) {
+  if (!cmd->enable_partial_results && cmd->cancellation_token.IsCancelled()) {
     ValkeyModule_ReplyWithError(ctx, query::kTimeoutMsg.data());
     ++Metrics::GetStats().query_failed_requests_cnt;
     return absl::OkStatus();

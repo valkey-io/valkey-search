@@ -23,10 +23,13 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
@@ -194,6 +197,20 @@ std::optional<absl::string_view> ParseHashTag(absl::string_view s) {
     return std::nullopt;
   }
   return s.substr(start + 1, tag_size);
+}
+
+std::optional<uint32_t> ParseDbTag(absl::string_view name) {
+  auto end = name.find('}');
+  if (!absl::StartsWith(name, "{") || end == absl::string_view::npos) {
+    return std::nullopt;
+  }
+  auto tag = name.substr(1, end - 1);
+  int32_t db_num;
+  if (!absl::c_all_of(tag, absl::ascii_isdigit) ||
+      !absl::SimpleAtoi(tag, &db_num)) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(db_num);
 }
 
 //
@@ -457,7 +474,7 @@ std::string StringToHex(std::string_view s) {
 
 uint32_t Crc32(absl::string_view data, uint32_t crc) {
   static constexpr auto kTable = [] {
-    std::array<uint32_t, 256> table;
+    std::array<uint32_t, 256> table{};
     for (uint32_t i = 0; i < 256; ++i) {
       uint32_t c = i;
       for (int k = 0; k < 8; ++k) {

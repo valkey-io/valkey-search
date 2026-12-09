@@ -107,6 +107,28 @@ class TestHugeHashMapMigration(ValkeySearchTestCaseDebugMode):
             _advisory_migration(client, "yes")
             _config_set(client, "huge-hash-map-migrate-batch", "8")
 
+    def test_server_cron_drains_maps_after_reload(self):
+        """
+        Loading from RDB rebuilds the tables by inserting into them, so a load
+        leaves backgrounds behind too. The load replays every indexed key as a
+        mutation, which requests the migration, so server cron drains them
+        with no traffic after the load.
+        """
+        client: Valkey = self.server.get_new_client()
+        _advisory_migration(client, "no")
+        _config_set(client, "huge-hash-map-migrate-batch", "1")
+        try:
+            index = _create_and_ingest(client, "FLAT", KeyDataType.HASH)
+            client.execute_command("DEBUG", "RELOAD")
+            waiters.wait_for_equal(lambda: index.info(client).num_docs,
+                                   NUM_KEYS)
+            waiters.wait_for_equal(
+                lambda: index.info(client).mutation_queue_size, 0)
+            _expect_frozen_then_drained(client)
+        finally:
+            _advisory_migration(client, "yes")
+            _config_set(client, "huge-hash-map-migrate-batch", "8")
+
     def test_server_cron_drains_shrinking_maps(self):
         """
         Deleting keys until the tables shrink also leaves backgrounds, and

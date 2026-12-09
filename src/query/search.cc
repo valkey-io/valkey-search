@@ -1855,7 +1855,8 @@ absl::StatusOr<std::vector<indexes::BorrowedNeighbor>> DoSearchNonVector(
 
 absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
     const SearchParameters &parameters, SearchMode search_mode,
-    vmsdk::ReaderMutexLock &lock) {
+    vmsdk::ReaderMutexLock &lock)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex()) {
   VMSDK_ASSIGN_OR_RETURN(auto index, parameters.index_schema->GetIndex(
                                          parameters.attribute_alias));
   auto *vector_index = dynamic_cast<indexes::VectorBase *>(index.get());

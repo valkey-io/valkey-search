@@ -166,15 +166,12 @@ bool TryAddWordKeyIterator(
     absl::InlinedVector<indexes::text::Postings::KeyIterator,
                         indexes::text::kWordExpansionInlineCapacity>
         &key_iterators,
-    absl::InlinedVector<indexes::text::InvasivePtr<indexes::text::Postings>,
-                        indexes::text::kWordExpansionInlineCapacity> &postings,
     uint32_t *out_doc_count = nullptr) {
   auto word_iter = text_index->GetPrefix().GetWordIterator(word);
   if (!word_iter.Done() && word_iter.GetWord() == word) {
     auto target = word_iter.GetPostingsTarget();
     if (out_doc_count) *out_doc_count += target->GetKeyCount();
     key_iterators.emplace_back(target->GetKeyIterator());
-    postings.push_back(std::move(target));
     return true;
   }
   return false;
@@ -189,9 +186,6 @@ std::unique_ptr<indexes::text::TextIterator> TermPredicate::BuildTextIterator(
   absl::InlinedVector<indexes::text::Postings::KeyIterator,
                       indexes::text::kWordExpansionInlineCapacity>
       key_iterators;
-  absl::InlinedVector<indexes::text::InvasivePtr<indexes::text::Postings>,
-                      indexes::text::kWordExpansionInlineCapacity>
-      postings;
   absl::string_view text_string = GetTextString();
   bool found_original = false;
   uint64_t stem_field_mask =
@@ -205,10 +199,9 @@ std::unique_ptr<indexes::text::TextIterator> TermPredicate::BuildTextIterator(
   {
     auto word_iter = text_index->GetPrefix().GetWordIterator(text_string);
     if (!word_iter.Done() && word_iter.GetWord() == text_string) {
-      auto target = word_iter.GetPostingsTarget();
-      num_doc_contain_term = target->GetKeyCount();
-      key_iterators.emplace_back(target->GetKeyIterator());
-      postings.push_back(std::move(target));
+      auto postings = word_iter.GetPostingsTarget();
+      num_doc_contain_term = postings->GetKeyCount();
+      key_iterators.emplace_back(postings->GetKeyIterator());
       found_original = true;
     }
   }
@@ -220,7 +213,7 @@ std::unique_ptr<indexes::text::TextIterator> TermPredicate::BuildTextIterator(
     // leaf 2).
     if (stemmed != text_string) {
       has_root = TryAddWordKeyIterator(text_index.get(), stemmed, key_iterators,
-                                       postings, &root_num_doc_contain_term);
+                                       &root_num_doc_contain_term);
     }
     // Stem inflection group: variants should all exist from ingestion.
     if (const auto root =
@@ -232,8 +225,8 @@ std::unique_ptr<indexes::text::TextIterator> TermPredicate::BuildTextIterator(
       for (const auto &parent :
            absl::MakeConstSpan(root->parents)
                .first(std::min(root->parents.size(), max_words))) {
-        bool found = TryAddWordKeyIterator(text_index.get(), parent,
-                                           key_iterators, postings);
+        bool found =
+            TryAddWordKeyIterator(text_index.get(), parent, key_iterators);
         CHECK(found)
             << "Word in stem tree not found in index - ingestion issue";
       }
@@ -253,8 +246,7 @@ std::unique_ptr<indexes::text::TextIterator> TermPredicate::BuildTextIterator(
           .root_num_doc_contain_term = root_num_doc_contain_term,
           .has_root = has_root,
           .text_index_schema = GetTextIndexSchema().get(),
-          .scorer = GetScorer()},
-      std::move(postings));
+          .scorer = GetScorer()});
 }
 
 std::unique_ptr<indexes::text::TextIterator>
@@ -269,16 +261,12 @@ ExpansionPredicate::BuildTextIterator(
   // so the scored TermIterator contributes ONE term's own BM25 (never the sum).
   absl::InlinedVector<uint32_t, indexes::text::kWordExpansionInlineCapacity>
       per_term_dt;
-  absl::InlinedVector<indexes::text::InvasivePtr<indexes::text::Postings>,
-                      indexes::text::kWordExpansionInlineCapacity>
-      postings;
   ForEachMatch(
       *text_index,
       [&](absl::string_view,
-          const indexes::text::InvasivePtr<indexes::text::Postings> &target) {
-        per_term_dt.push_back(target->GetKeyCount());
-        key_iterators.emplace_back(target->GetKeyIterator());
-        postings.push_back(target);
+          const indexes::text::InvasivePtr<indexes::text::Postings> &postings) {
+        per_term_dt.push_back(postings->GetKeyCount());
+        key_iterators.emplace_back(postings->GetKeyIterator());
         return true;
       });
   return std::make_unique<indexes::text::TermIterator>(
@@ -288,8 +276,7 @@ ExpansionPredicate::BuildTextIterator(
           .leaf_weight = GetWeight() * or_weight_multiplier,
           .text_index_schema = GetTextIndexSchema().get(),
           .scorer = GetScorer(),
-          .per_term_dt = std::move(per_term_dt)},
-      std::move(postings));
+          .per_term_dt = std::move(per_term_dt)});
 }
 
 /*

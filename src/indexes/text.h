@@ -129,7 +129,8 @@ class Text : public IndexBase {
         const query::TextPredicate *predicate);
 
     // Factory method that creates the appropriate text iterator
-    // based on the text predicate's operation type.
+    // based on the text predicate's operation type. Call, use and destroy
+    // the result within the read phase that EvaluateFilterAsPrimary ran in.
     std::unique_ptr<EntriesFetcherIteratorBase> Begin() override;
 
     size_t size_;

@@ -23,11 +23,13 @@
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "src/attribute_data_type.h"
 #include "src/index_schema.h"
 #include "src/index_schema.pb.h"
 #include "src/indexes/index_base.h"
+#include "src/indexes/svs_limits.h"
 #include "src/indexes/text/language.h"
 #include "src/indexes/text/language_registry.h"
 #include "src/indexes/vector_base.h"
@@ -1042,17 +1044,18 @@ absl::Status SVSVamanaParameters::Verify() const {
         << kMaxSVSTrainingThreshold << ".";
   }
   // ALPHA sentinel (-1.0) means "use SVS's metric-specific default".
-  // Any user-supplied value must be finite and in SVS's range for the
-  // metric: alpha >= 1.0 for L2, 0 < alpha <= 1.0 for IP and COSINE.
+  // Any user-supplied value must be finite and in range for the metric:
+  // [1.0, kMaxSVSAlphaL2] for L2, (0, 1.0] for IP and COSINE.
   // Both tests compare bit patterns because -ffast-math folds
   // isnan/isfinite and lets NaN compare equal to the sentinel.
   const auto alpha_bits = std::bit_cast<uint32_t>(alpha);
   if (alpha_bits != std::bit_cast<uint32_t>(kDefaultSVSAlphaSentinel)) {
     const bool is_non_finite = (alpha_bits & 0x7F800000u) == 0x7F800000u;
     if (distance_metric == data_model::DISTANCE_METRIC_L2) {
-      if (is_non_finite || alpha < 1.0f) {
-        return absl::InvalidArgumentError(absl::StrCat(
-            kAlphaParam, " must be >= 1.0 for DISTANCE_METRIC L2."));
+      if (is_non_finite || alpha < 1.0f || alpha > indexes::kMaxSVSAlphaL2) {
+        return absl::InvalidArgumentError(
+            absl::StrFormat("%s must be in [1.0, %.1f] for DISTANCE_METRIC L2.",
+                            kAlphaParam, indexes::kMaxSVSAlphaL2));
       }
     } else if (is_non_finite || alpha <= 0.0f || alpha > 1.0f) {
       return absl::InvalidArgumentError(absl::StrCat(
@@ -1060,24 +1063,21 @@ absl::Status SVSVamanaParameters::Verify() const {
           " must be in (0, 1.0] for DISTANCE_METRIC IP and COSINE."));
     }
   }
-  const auto max_m_value = options::GetMaxM().GetValue();
-  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(graph_max_degree, 2, max_m_value))
+  VMSDK_RETURN_IF_ERROR(
+      vmsdk::VerifyRange(graph_max_degree, 2, indexes::kMaxSVSGraphMaxDegree))
       << kGraphMaxDegreeParam
-      << " must be an integer of at least 2 and cannot exceed " << max_m_value
-      << ".";
-  const auto max_ef_construction_value =
-      options::GetMaxEfConstruction().GetValue();
-  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(construction_window_size, 1,
-                                           max_ef_construction_value))
+      << " must be an integer of at least 2 and cannot exceed "
+      << indexes::kMaxSVSGraphMaxDegree << ".";
+  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(
+      construction_window_size, 1, indexes::kMaxSVSConstructionWindowSize))
       << kConstructionWindowSizeParam
       << " must be a positive integer greater than 0 and cannot exceed "
-      << max_ef_construction_value << ".";
-  const auto max_ef_runtime_value = options::GetMaxEfRuntime().GetValue();
-  VMSDK_RETURN_IF_ERROR(
-      vmsdk::VerifyRange(search_window_size, 1, max_ef_runtime_value))
+      << indexes::kMaxSVSConstructionWindowSize << ".";
+  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(search_window_size, 1,
+                                           indexes::kMaxSVSSearchWindowSize))
       << kSearchWindowSizeParam
       << " must be a positive integer greater than 0 and cannot exceed "
-      << max_ef_runtime_value << ".";
+      << indexes::kMaxSVSSearchWindowSize << ".";
   if (construction_window_size < graph_max_degree) {
     return absl::InvalidArgumentError(absl::StrCat(
         kConstructionWindowSizeParam, " (", construction_window_size,

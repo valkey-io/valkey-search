@@ -50,6 +50,7 @@
 #include "src/index_schema.pb.h"
 #include "src/indexes/index_base.h"
 #include "src/indexes/svs_index.pb.h"
+#include "src/indexes/svs_limits.h"
 #include "src/indexes/vector_base.h"
 #include "src/indexes/vector_flat.h"
 #include "src/metrics.h"
@@ -2317,6 +2318,36 @@ TEST_F(VectorSVSTest, Sq8RebuildFromKeyspaceConverts) {
   for (auto *record : records) {
     ValkeyModule_FreeString(nullptr, record);
   }
+}
+
+// A query's EF_RUNTIME override on an SVS_VAMANA field is bounded like the
+// field's SEARCH_WINDOW_SIZE, on the KNN and range paths alike.
+TEST_F(VectorSVSTest, SearchWindowOverrideIsBounded) {
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = DeterministicallyGenerateVectors(5, kDimensions, 1.0);
+  for (size_t i = 0; i < vectors.size(); ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  const auto query = VectorToStr(vectors[0]);
+  VMSDK_EXPECT_OK((*index)->Search(query, 3, CancelNever(), nullptr,
+                                   kMaxSVSSearchWindowSize));
+  EXPECT_TRUE(
+      absl::IsInvalidArgument((*index)
+                                  ->Search(query, 3, CancelNever(), nullptr,
+                                           kMaxSVSSearchWindowSize + 1)
+                                  .status()));
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      (*index)
+          ->SearchRange(
+              query,
+              {.radius = 1.0f, .ef_runtime = kMaxSVSSearchWindowSize + 1},
+              CancelNever())
+          .status()));
 }
 
 // -- Timeouts -----------------------------------------------------------------

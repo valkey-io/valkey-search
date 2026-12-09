@@ -110,7 +110,8 @@ target_link_libraries(tag PUBLIC ${INDEX_SCHEMA_PROTO_LIB})
 target_link_libraries(tag PUBLIC rax_lib)
 
 set(SRCS_VECTOR_SVS ${CMAKE_CURRENT_LIST_DIR}/vector_svs.cc
-                    ${CMAKE_CURRENT_LIST_DIR}/vector_svs.h)
+                    ${CMAKE_CURRENT_LIST_DIR}/vector_svs.h
+                    ${CMAKE_CURRENT_LIST_DIR}/svs_limits.h)
 
 valkey_search_add_static_library(vector_svs "${SRCS_VECTOR_SVS}")
 target_include_directories(vector_svs PUBLIC ${CMAKE_CURRENT_LIST_DIR})

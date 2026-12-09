@@ -61,6 +61,7 @@
 #include "highwayhash/highwayhash.h"
 #include "src/index_schema.pb.h"
 #include "src/indexes/svs_index.pb.h"
+#include "src/indexes/svs_limits.h"
 #include "src/indexes/svs_stream_adapter.h"
 #include "src/metrics.h"
 #include "vmsdk/src/utils.h"
@@ -1079,6 +1080,11 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
         absl::StrCat("SVS_VAMANA search: query vector blob size (",
                      query.size(), ") does not match index's expected size (",
                      dimensions_ * GetDataTypeSize(), ")."));
+  }
+  if (ef_runtime.has_value() && *ef_runtime > kMaxSVSSearchWindowSize) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("EF_RUNTIME for an SVS_VAMANA field cannot exceed ",
+                     kMaxSVSSearchWindowSize, "."));
   }
 
   // Validated before the early returns, so a non-finite query is rejected

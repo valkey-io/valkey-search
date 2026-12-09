@@ -1078,7 +1078,77 @@ INSTANTIATE_TEST_SUITE_P(
              .expected_error_message =
                  "Invalid field type for field `hash_field1`: Invalid range: "
                  "Value below minimum; GRAPH_MAX_DEGREE must be an integer of "
-                 "at least 2 and cannot exceed 2000000.",
+                 "at least 2 and cannot exceed 1024.",
+         },
+         {
+             .test_name = "svs_every_bound_at_its_maximum",
+             .success = true,
+             .command_str = "idx1 SChema hash_field1 vector SVS_VAMANA 14 "
+                            "TYPE FLOAT32 DIM 3 DISTANCE_METRIC L2 "
+                            "GRAPH_MAX_DEGREE 1024 CONSTRUCTION_WINDOW_SIZE "
+                            "4096 SEARCH_WINDOW_SIZE 4096 ALPHA 2.0",
+             .svs_parameters = {{
+                 {
+                     .dimensions = 3,
+                     .distance_metric = data_model::DISTANCE_METRIC_L2,
+                     .vector_data_type = data_model::VECTOR_DATA_TYPE_FLOAT32,
+                 },
+                 /* .graph_max_degree =*/1024,
+                 /* .construction_window_size =*/4096,
+                 /* .search_window_size =*/4096,
+                 /* .alpha =*/2.0f,
+                 /* .compression =*/data_model::SVS_COMPRESSION_NONE,
+                 /* .training_threshold =*/std::nullopt,
+             }},
+             .expected = {.index_schema_name = "idx1",
+                          .on_data_type = data_model::ATTRIBUTE_DATA_TYPE_HASH,
+                          .attributes = {{
+                              .identifier = "hash_field1",
+                              .attribute_alias = "hash_field1",
+                              .indexer_type = indexes::IndexerType::kSVS,
+                          }}},
+         },
+         {
+             .test_name = "svs_graph_max_degree_above_maximum",
+             .success = false,
+             .command_str = "idx1 SChema hash_field1 vector SVS_VAMANA 10 "
+                            "TYPE FLOAT32 DIM 3 DISTANCE_METRIC L2 "
+                            "GRAPH_MAX_DEGREE 1025 CONSTRUCTION_WINDOW_SIZE 2048",
+             .expected_error_message =
+                 "Invalid field type for field `hash_field1`: Invalid range: "
+                 "Value above maximum; GRAPH_MAX_DEGREE must be an integer of "
+                 "at least 2 and cannot exceed 1024.",
+         },
+         {
+             .test_name = "svs_construction_window_size_above_maximum",
+             .success = false,
+             .command_str = "idx1 SChema hash_field1 vector SVS_VAMANA 8 "
+                            "TYPE FLOAT32 DIM 3 DISTANCE_METRIC L2 "
+                            "CONSTRUCTION_WINDOW_SIZE 4097",
+             .expected_error_message =
+                 "Invalid field type for field `hash_field1`: Invalid range: "
+                 "Value above maximum; CONSTRUCTION_WINDOW_SIZE must be a "
+                 "positive integer greater than 0 and cannot exceed 4096.",
+         },
+         {
+             .test_name = "svs_search_window_size_above_maximum",
+             .success = false,
+             .command_str = "idx1 SChema hash_field1 vector SVS_VAMANA 8 "
+                            "TYPE FLOAT32 DIM 3 DISTANCE_METRIC L2 "
+                            "SEARCH_WINDOW_SIZE 4097",
+             .expected_error_message =
+                 "Invalid field type for field `hash_field1`: Invalid range: "
+                 "Value above maximum; SEARCH_WINDOW_SIZE must be a positive "
+                 "integer greater than 0 and cannot exceed 4096.",
+         },
+         {
+             .test_name = "svs_alpha_above_maximum_for_l2",
+             .success = false,
+             .command_str = "idx1 SChema hash_field1 vector SVS_VAMANA 8 "
+                            "TYPE FLOAT32 DIM 3 DISTANCE_METRIC L2 ALPHA 2.01",
+             .expected_error_message =
+                 "Invalid field type for field `hash_field1`: ALPHA must be "
+                 "in [1.0, 2.0] for DISTANCE_METRIC L2.",
          },
          {
              .test_name = "svs_alpha_negative_nan",
@@ -1097,7 +1167,7 @@ INSTANTIATE_TEST_SUITE_P(
                             "TYPE FLOAT32 DIM 3 DISTANCE_METRIC L2 ALPHA inf",
              .expected_error_message =
                  "Invalid field type for field `hash_field1`: ALPHA must be "
-                 ">= 1.0 for DISTANCE_METRIC L2.",
+                 "in [1.0, 2.0] for DISTANCE_METRIC L2.",
          },
          {
              .test_name = "svs_alpha_valid",

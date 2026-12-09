@@ -34,4 +34,12 @@ message SVSIndexHeader {
   // vectors. The payload then uses the uncompressed storage for the element
   // type, not build_config.compression.
   bool compression_pending = 7;
+
+  // A hash of each record's vector as SVS indexed it, for the ids in
+  // record_hash_ids (same order). At load, a key whose keyspace vector hashes
+  // differently changed after SVS indexed it (for example a change still
+  // queued when a BGSAVE forked), so its replayed change must reach SVS.
+  // Fields 8 and 9 are left for the deleted-slot header fields.
+  repeated uint64 record_hash_ids = 10;
+  repeated fixed64 record_hashes = 11;
 }

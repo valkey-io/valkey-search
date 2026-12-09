@@ -55,6 +55,9 @@
 #include <unistd.h>
 
 #include "absl/strings/str_cat.h"
+#include "highwayhash/arch_specific.h"
+#include "highwayhash/hh_types.h"
+#include "highwayhash/highwayhash.h"
 #include "src/index_schema.pb.h"
 #include "src/indexes/svs_index.pb.h"
 #include "src/indexes/svs_stream_adapter.h"
@@ -210,6 +213,18 @@ namespace {
 // counter, so INFO SEARCH used_memory_bytes includes it as it does the
 // malloc arena.
 constexpr size_t kSvsAllocatorHugePageSize = 2 * 1024 * 1024;
+
+// Hash of a record's vector bytes, saved in the RDB header and compared after
+// a load, so the key is fixed rather than seeded per process.
+constexpr highwayhash::HHKey kRecordHashKey{
+    0x5d4f1e0a7c3b9286, 0x1f8e2d7c6b5a4938, 0x2c4e6a8b0d1f3e5c,
+    0x7a9b1c3d5e7f9012};
+uint64_t RecordHash(const VectorRecord& record, size_t bytes) {
+  uint64_t hash;
+  highwayhash::HHStateT<HH_TARGET> state(kRecordHashKey);
+  highwayhash::HighwayHashT(&state, record.GetRawVector(), bytes, &hash);
+  return hash;
+}
 
 // SVS allocates data and graph in blocks of this size, reserved on the first
 // add. SVS's own default (0) is 2^30 bytes. The block is sized to hold
@@ -932,6 +947,13 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     }
     instance->compression_pending_.store(header.compression_pending(),
                                          std::memory_order_relaxed);
+    if (header.record_hash_ids_size() == header.record_hashes_size()) {
+      instance->saved_record_hashes_.reserve(header.record_hash_ids_size());
+      for (int i = 0; i < header.record_hash_ids_size(); ++i) {
+        instance->saved_record_hashes_.emplace(header.record_hash_ids(i),
+                                               header.record_hashes(i));
+      }
+    }
     const SVSBuildConfig storage_config = instance->StorageConfig();
     SvsRdbInputStream adapter(input);
     svs_stream_interface iface = adapter.AsInterface();
@@ -1304,6 +1326,7 @@ absl::Status VectorSVS<T>::RemoveRecordImpl(uint64_t internal_id) {
   {
     absl::MutexLock map_lock(&label_mutex_);
     label_to_record_.erase(internal_id);
+    stale_after_load_.erase(internal_id);
     if (deleted > 0) deleted_ids_.push_back(internal_id);
   }
   MaybeConsolidate();
@@ -1327,6 +1350,7 @@ absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
         CheckFiniteVector<T>(raw, static_cast<size_t>(dimensions_)));
     absl::MutexLock map_lock(&label_mutex_);
     label_to_record_[internal_id] = std::move(vector_record);
+    stale_after_load_.erase(internal_id);
     return absl::OkStatus();
   }
   std::vector<float> scratch;
@@ -1369,6 +1393,7 @@ absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
       {
         absl::MutexLock map_lock(&label_mutex_);
         label_to_record_[internal_id] = std::move(vector_record);
+        stale_after_load_.erase(internal_id);
       }
       replaced = true;
     }
@@ -1381,6 +1406,7 @@ absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
   VMSDK_RETURN_IF_ERROR(InsertVector(internal_id, fp32));
   absl::MutexLock map_lock(&label_mutex_);
   label_to_record_[internal_id] = std::move(vector_record);
+  stale_after_load_.erase(internal_id);
   return absl::OkStatus();
 #else
   (void)internal_id;
@@ -1767,6 +1793,16 @@ absl::Status VectorSVS<T>::SaveIndexImpl(
       compression_pending_.load(std::memory_order_relaxed));
   header.set_element_type(GetVectorDataType());
   header.set_dimensionality(static_cast<uint32_t>(dimensions_));
+  if (has_index && !unavailable) {
+    absl::ReaderMutexLock map_lock(&label_mutex_);
+    header.mutable_record_hash_ids()->Reserve(label_to_record_.size());
+    header.mutable_record_hashes()->Reserve(label_to_record_.size());
+    for (const auto& [id, record] : label_to_record_) {
+      if (!record) continue;
+      header.add_record_hash_ids(id);
+      header.add_record_hashes(RecordHash(record, GetVectorDataSize()));
+    }
+  }
   if (unavailable) {
     *header.mutable_build_config() = unavailable_settings_;
   } else {
@@ -1840,6 +1876,9 @@ VectorRecord& VectorSVS<T>::GetOrCreateVectorLockFree(uint64_t internal_id) {
 template <typename T>
 VectorRecord VectorSVS<T>::GetVector(uint64_t internal_id) const {
   absl::ReaderMutexLock lock(&label_mutex_);
+  if (stale_after_load_.contains(internal_id)) {
+    return VectorRecord();
+  }
   return GetVectorLockFree(internal_id);
 }
 
@@ -1858,6 +1897,27 @@ template <typename T>
 absl::Status VectorSVS<T>::OnTrackedKeysLoaded() {
 #if defined(__linux__) && defined(__x86_64__)
   absl::Cleanup convert = [this]() { MaybeConvert(); };
+  if (!saved_record_hashes_.empty()) {
+    size_t stale = 0;
+    {
+      absl::MutexLock map_lock(&label_mutex_);
+      for (const auto& [id, record] : label_to_record_) {
+        auto saved = saved_record_hashes_.find(id);
+        if (record && saved != saved_record_hashes_.end() &&
+            RecordHash(record, this->GetVectorDataSize()) != saved->second) {
+          stale_after_load_.insert(id);
+          ++stale;
+        }
+      }
+    }
+    saved_record_hashes_ = {};
+    if (stale > 0) {
+      VMSDK_LOG(NOTICE, nullptr)
+          << "SVS_VAMANA index " << this->attribute_identifier_ << ": " << stale
+          << " keys changed after the index was saved; their queued changes "
+             "will update SVS";
+    }
+  }
   if (!rebuild_from_keyspace_) {
     return absl::OkStatus();
   }

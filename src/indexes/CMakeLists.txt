@@ -124,6 +124,7 @@ target_link_libraries(vector_svs PUBLIC string_interning)
 target_link_libraries(vector_svs PUBLIC hnswlib_vmsdk)
 target_link_libraries(vector_svs PUBLIC vmsdklib)
 target_link_libraries(vector_svs PUBLIC valkey_module)
+target_link_libraries(vector_svs PRIVATE highwayhash)
 
 # The SVS submodule (third_party/svs) is compiled on x86_64 Linux only.
 # The SVS C API implementation sources compile with SVS's own strict

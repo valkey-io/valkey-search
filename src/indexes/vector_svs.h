@@ -18,6 +18,8 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -302,6 +304,14 @@ class VectorSVS : public VectorType<T>,
   mutable absl::Mutex label_mutex_ ABSL_ACQUIRED_AFTER(resize_mutex_);
   mutable absl::node_hash_map<uint64_t, VectorRecord> label_to_record_
       ABSL_GUARDED_BY(label_mutex_);
+  // Ids whose keyspace vector at load differs from the one SVS indexed before
+  // the save (a change still queued when a BGSAVE forked). GetVector reports
+  // no record for them, so the replayed change reaches SVS instead of looking
+  // unchanged. Cleared when the id's record is replaced or removed.
+  absl::flat_hash_set<uint64_t> stale_after_load_ ABSL_GUARDED_BY(label_mutex_);
+  // The saved vector hashes, by id, from LoadFromRDB until OnTrackedKeysLoaded
+  // compares them with the keyspace.
+  absl::flat_hash_map<uint64_t, uint64_t> saved_record_hashes_;
   // Ids deleted in SVS whose slots consolidation hasn't reclaimed yet, one
   // entry per deleted slot. Its size triggers consolidation; consolidation
   // and foreground saves (which consolidate) clear it. A delete racing a

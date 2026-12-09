@@ -281,6 +281,75 @@ TEST_P(VectorSVSCompressionTest, PopulatedRoundTrip) {
   }
 }
 
+// A change queued when a save forked: the RDB's SVS payload holds vector A
+// for a key whose keyspace value is already B. The load fills the key's
+// record from the keyspace (B), and replaying the queued change must still
+// update SVS's graph, not look unchanged against that record.
+TEST_P(VectorSVSCompressionTest, ReplayedChangeAfterLoadReachesSvs) {
+  const size_t kNumVectors = 20;
+  FakeSafeRDB rdb;
+  auto vectors =
+      DeterministicallyGenerateVectors(kNumVectors, kDimensions, 5.0);
+  auto proto = CreateSVSVectorIndexProto(
+      kDimensions, data_model::DISTANCE_METRIC_L2, GetParam());
+  auto index = VectorSVS<float>::Create(proto, attribute_identifier,
+                                        attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  VMSDK_EXPECT_OK((*index)->SaveIndex(RDBChunkOutputStream(&rdb)));
+  VMSDK_EXPECT_OK((*index)->SaveTrackedKeys(RDBChunkOutputStream(&rdb)));
+
+  // Key 0 changed after the save: far from every saved vector.
+  std::vector<float> changed = vectors[0];
+  changed[0] += 100.0f;
+  std::vector<ValkeyModuleString *> records(kNumVectors);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    const auto &v = i == 0 ? changed : vectors[i];
+    records[i] = ValkeyModule_CreateString(nullptr, (const char *)v.data(),
+                                           kDimensions * sizeof(float));
+  }
+  ExpectHashGetsForRecords(records);
+  auto loaded = VectorSVS<float>::LoadFromRDB(
+      &fake_ctx_, &hash_attribute_data_type_, proto, "attribute_identifier_2",
+      SupplementalContentChunkIter(&rdb), 0);
+  VMSDK_EXPECT_OK(loaded);
+  VMSDK_EXPECT_OK(
+      (*loaded)->LoadTrackedKeys(&fake_ctx_, &hash_attribute_data_type_,
+                                 SupplementalContentChunkIter(&rdb)));
+
+  // The replay, as the mutation queue applies it after the load.
+  auto replayed = testing_infra::ModifyVectorRecord(**loaded, IndexToKey(0),
+                                                    VectorToStr(changed));
+  VMSDK_EXPECT_OK(replayed);
+  EXPECT_EQ(*replayed, indexes::RecordResult::kAdded);
+
+  auto result = (*loaded)->Search(VectorToStr(changed), 1, CancelNever());
+  VMSDK_EXPECT_OK(result);
+  ASSERT_EQ(result->size(), 1u);
+  EXPECT_EQ((*result)[0].external_id, IndexToKey(0));
+  EXPECT_LT((*result)[0].distance, 1.0f);
+
+  // A key that didn't change is still recognized as unchanged: re-indexing it
+  // after the load doesn't re-add it to SVS.
+  auto unchanged = testing_infra::ModifyVectorRecord(**loaded, IndexToKey(1),
+                                                     VectorToStr(vectors[1]));
+  VMSDK_EXPECT_OK(unchanged);
+  EXPECT_EQ(*unchanged, indexes::RecordResult::kMissing);
+
+  // Once replayed, an identical write is recognized as unchanged again.
+  auto again = testing_infra::ModifyVectorRecord(**loaded, IndexToKey(0),
+                                                 VectorToStr(changed));
+  VMSDK_EXPECT_OK(again);
+  EXPECT_EQ(*again, indexes::RecordResult::kMissing);
+
+  for (auto *record : records) {
+    ValkeyModule_FreeString(nullptr, record);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     CompressionModes, VectorSVSCompressionTest,
     testing::Values(data_model::SVS_COMPRESSION_NONE,

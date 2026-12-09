@@ -1170,9 +1170,8 @@ absl::StatusOr<RangeResult> VectorSVS<T>::SearchRange(
   if (this->normalize_ && radius >= 2.0f) {
     return exact_scan(RangeFallback::kCosineFullRadius);
   }
-  VMSDK_ASSIGN_OR_RETURN(
-      auto knn,
-      SearchKnn(query, max_candidates, range.filter, range.ef_runtime));
+  VMSDK_ASSIGN_OR_RETURN(auto knn, SearchKnn(query, max_candidates,
+                                             range.filter, range.ef_runtime));
   // As in Search: check the deadline now that SVS has returned. A timed-out
   // query keeps the candidates SVS found and skips the exhaustive scan; the
   // caller reports the timeout unless partial results are enabled.

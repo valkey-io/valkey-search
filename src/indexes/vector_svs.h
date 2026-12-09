@@ -173,10 +173,10 @@ class VectorSVS : public VectorType<T>,
   // Rejects vectors with non-finite components: SVS's graph search stalls on
   // NaN distances.
   bool IsValidVectorData(absl::string_view record) const override;
-  absl::StatusOr<RangeResult> SearchRange(
-      absl::string_view query, const RangeQuery &range,
-      cancel::Token &cancellation_token) override
-      ABSL_NO_THREAD_SAFETY_ANALYSIS;
+  absl::StatusOr<RangeResult> SearchRange(absl::string_view query,
+                                          const RangeQuery &range,
+                                          cancel::Token &cancellation_token)
+      override ABSL_NO_THREAD_SAFETY_ANALYSIS;
 
  protected:
   absl::Status AddRecordImpl(uint64_t internal_id,

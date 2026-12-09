@@ -2443,9 +2443,8 @@ TEST_P(VectorSVSMetricTest, SearchRangeKeepsDocsWithinRadius) {
   EXPECT_EQ(scan.fallback, RangeFallback::kShellFilled);
 
   auto [capped_docs, capped] = docs_within(1);
-  EXPECT_THAT(capped_docs,
-              testing::ElementsAre(testing::AnyOf(testing::Eq(1u),
-                                                  testing::Eq(2u))));
+  EXPECT_THAT(capped_docs, testing::ElementsAre(testing::AnyOf(
+                               testing::Eq(1u), testing::Eq(2u))));
   EXPECT_TRUE(capped.truncated);
   EXPECT_EQ(capped.fallback, RangeFallback::kShellFilled);
 }
@@ -2845,8 +2844,8 @@ TEST_P(VectorSVSL2CosineTest, SearchRangeChecksDeadlineAfterSvs) {
   VMSDK_EXPECT_OK(fetch_cap.SetValue(1));
 
   cancel::Token token = DeadlinePassedToken();
-  auto result = (*index)->SearchRange(VectorToStr(vectors[0]),
-                                      {.radius = 0.001f}, token);
+  auto result =
+      (*index)->SearchRange(VectorToStr(vectors[0]), {.radius = 0.001f}, token);
   VMSDK_EXPECT_OK(result);
   EXPECT_TRUE(token.IsCancelled());
   EXPECT_EQ(result->fallback, RangeFallback::kNone);

@@ -416,7 +416,8 @@ class TestSvsSaveRestoreNotice(ValkeySearchTestCaseDebugMode):
         _populate(client, num_vectors)
         waiters.wait_for_equal(
             lambda: _v_index(client, index)["size"], num_vectors, timeout=30)
-        notice = (f"SVS index loaded: attribute=v, "
+        # The field name is user data, so the default log redacts it.
+        notice = (f"SVS index loaded: attribute=*redacted*, "
                   f"num_elements={num_vectors}, "
                   f"compression=SVS_COMPRESSION_NONE")
         assert not self.rg.primary.does_logfile_contains(notice)

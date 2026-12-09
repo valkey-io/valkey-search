@@ -45,6 +45,7 @@
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/memory_allocation.h"
+#include "vmsdk/src/module_config.h"
 #include "vmsdk/src/status/status_macros.h"
 #include "vmsdk/src/thread_pool.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
@@ -477,7 +478,8 @@ void SvsLogCallback(void* self, svs_log_level_t level, const char* msg) {
                                 : level == SVS_LOG_LEVEL_INFO ? VERBOSE
                                                               : WARNING;
   VMSDK_LOG(valkey_level, nullptr)
-      << "SVS[" << static_cast<const char*>(self) << "] " << msg;
+      << "SVS[" << vmsdk::config::RedactIfNeeded(static_cast<const char*>(self))
+      << "] " << msg;
 }
 
 svs_logging_ops_t kSvsLogOps = SVS_INIT_LOGGING_OPS(SvsLogCallback);
@@ -817,7 +819,8 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::Create(
     instance->unavailable_settings_ = svs_proto;
     ++Metrics::GetStats().svs_unavailable_indexes;
     VMSDK_LOG(WARNING, nullptr)
-        << "SVS_VAMANA index " << attribute_identifier << ": "
+        << "SVS_VAMANA index "
+        << vmsdk::config::RedactIfNeeded(attribute_identifier) << ": "
         << instance->unavailable_
         << ". It tracks its keys; searches that need its storage fail, exact "
            "(pre-filtered) searches still run, and a build that supports it "
@@ -914,12 +917,14 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     if (svs_version_mismatch) {
       if (header.svs_version() == kSvsVersionWithoutPayload) {
         VMSDK_LOG(WARNING, nullptr)
-            << "SVS_VAMANA index " << attribute_identifier
+            << "SVS_VAMANA index "
+            << vmsdk::config::RedactIfNeeded(attribute_identifier)
             << " was saved by a build that could not create its storage. "
                "Rebuilding it from the keyspace.";
       } else {
         VMSDK_LOG(WARNING, nullptr)
-            << "SVS_VAMANA index " << attribute_identifier
+            << "SVS_VAMANA index "
+            << vmsdk::config::RedactIfNeeded(attribute_identifier)
             << " was saved with SVS version " << header.svs_version()
             << "; this build is SVS version " << current_svs_version
             << ". Rebuilding it from the keyspace.";
@@ -1022,7 +1027,8 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
       }
     }
     VMSDK_LOG(NOTICE, nullptr)
-        << "SVS index loaded: attribute=" << attribute_identifier
+        << "SVS index loaded: attribute="
+        << vmsdk::config::RedactIfNeeded(attribute_identifier)
         << ", num_elements=" << num_elements << ", compression="
         << data_model::SVSCompressionType_Name(
                (*result)->build_config_.compression)
@@ -1573,7 +1579,8 @@ bool VectorSVS<T>::ConsolidatePass() {
         deleted_ids_.begin() + std::min(before, deleted_ids_.size()));
   }
   VMSDK_LOG(VERBOSE, nullptr)
-      << "SVS index consolidated: attribute=" << this->attribute_identifier_
+      << "SVS index consolidated: attribute="
+      << vmsdk::config::RedactIfNeeded(this->attribute_identifier_)
       << ", deleted=" << before
       << ", consolidate_ms=" << absl::ToInt64Milliseconds(consolidated - start)
       << ", compact_ms="
@@ -1914,7 +1921,9 @@ absl::Status VectorSVS<T>::OnTrackedKeysLoaded() {
     saved_record_hashes_ = {};
     if (stale > 0) {
       VMSDK_LOG(NOTICE, nullptr)
-          << "SVS_VAMANA index " << this->attribute_identifier_ << ": " << stale
+          << "SVS_VAMANA index "
+          << vmsdk::config::RedactIfNeeded(this->attribute_identifier_) << ": "
+          << stale
           << " keys changed after the index was saved; their queued changes "
              "will update SVS";
     }

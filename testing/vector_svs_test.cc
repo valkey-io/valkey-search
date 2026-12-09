@@ -62,6 +62,7 @@
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/managed_pointers.h"
+#include "vmsdk/src/module_config.h"
 #include "vmsdk/src/testing_infra/module.h"
 #include "vmsdk/src/testing_infra/utils.h"
 
@@ -2743,9 +2744,24 @@ TEST_P(VectorSVSL2CosineTest, SvsErrorsKeepTheirCode) {
   EXPECT_TRUE(absl::IsInternal(duplicate)) << duplicate;
 }
 
+// Field names are user data: SVS log lines carry them only while
+// search.hide-user-data-from-log is off. It is a Dev config, so this turns on
+// debug mode to set it, and restores both when the returned cleanup runs.
+auto HideUserDataInLogs(bool hide) {
+  auto &config = vmsdk::config::GetHideUserDataFromLog();
+  const bool saved = config.GetValue();
+  SetDebugMode(true);
+  VMSDK_EXPECT_OK(config.SetValue(hide));
+  return absl::Cleanup([&config, saved] {
+    VMSDK_EXPECT_OK(config.SetValue(saved));
+    SetDebugMode(false);
+  });
+}
+
 // A load logs one NOTICE with the vector count, compression and time; an
 // empty index reports 0 vectors.
 TEST_P(VectorSVSL2CosineTest, LoadFromRdbLogsNotice) {
+  auto show_user_data = HideUserDataInLogs(false);
   constexpr size_t kNumVectors = 5;
   auto proto = CreateSVSVectorIndexProto(kDimensions, GetParam(),
                                          data_model::SVS_COMPRESSION_NONE);
@@ -2813,6 +2829,7 @@ class VectorSVSLogTest : public VectorSVSTest,
 // converts at the training threshold; the converted index keeps the tag.
 TEST_P(VectorSVSLogTest, BuildLogsThroughValkeyLog) {
   const auto &param = GetParam();
+  auto show_user_data = HideUserDataInLogs(false);
   VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "debug"));
   absl::Cleanup restore_level = [] {
     VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "notice"));
@@ -2841,6 +2858,31 @@ TEST_P(VectorSVSLogTest, BuildLogsThroughValkeyLog) {
       **index, IndexToKey(kThreshold), VectorToStr(vectors[kThreshold])));
 }
 
+// With search.hide-user-data-from-log on (the default), SVS lines carry
+// *redacted* instead of the field name.
+TEST_F(VectorSVSTest, LogsRedactTheFieldName) {
+  auto hide_user_data = HideUserDataInLogs(true);
+  VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "debug"));
+  absl::Cleanup restore_level = [] {
+    VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "notice"));
+  };
+  EXPECT_CALL(*kMockValkeyModule, Log(testing::_, testing::_, testing::_))
+      .Times(testing::AnyNumber());
+  EXPECT_CALL(*kMockValkeyModule,
+              Log(testing::_, testing::_,
+                  testing::HasSubstr(std::string(attribute_identifier))))
+      .Times(0);
+  ExpectSvsLogsTagged(vmsdk::config::kRedactedString);
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = RandomVectors(1, kDimensions);
+  VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(0),
+                                                 VectorToStr(vectors[0])));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Metrics, VectorSVSLogTest,
     testing::Values(LogCase{"L2_NONE", data_model::DISTANCE_METRIC_L2,
@@ -2862,6 +2904,7 @@ INSTANTIATE_TEST_SUITE_P(
 // A restored index logs with its own tag: SVS stream loads use the builder's
 // logger.
 TEST_P(VectorSVSL2CosineTest, RestoredIndexLogsWithItsTag) {
+  auto show_user_data = HideUserDataInLogs(false);
   VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "debug"));
   absl::Cleanup restore_level = [] {
     VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "notice"));

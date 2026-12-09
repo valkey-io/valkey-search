@@ -15,6 +15,7 @@ from valkey_search_test_case import ValkeySearchTestCaseBase
 from valkeytestframework.conftest import resource_port_tracker
 from ft_info_parser import FTInfoParser
 from indexes import Index, Vector
+from utils import SVS_VAMANA_PARAM
 
 
 DIM = 4
@@ -27,7 +28,7 @@ def _make_index(name: str, algo: str, data_type: str) -> Index:
 
 class TestFTInfoVectorDataType(ValkeySearchTestCaseBase):
 
-    @pytest.mark.parametrize("algo", ["HNSW", "FLAT", "SVS_VAMANA"])
+    @pytest.mark.parametrize("algo", ["HNSW", "FLAT", SVS_VAMANA_PARAM])
     @pytest.mark.parametrize("data_type", ["FLOAT32", "FLOAT16", "BFLOAT16"])
     def test_ft_info_reports_data_type(self, algo: str, data_type: str):
         if algo == "SVS_VAMANA" and data_type == "BFLOAT16":

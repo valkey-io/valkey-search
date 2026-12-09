@@ -23,6 +23,9 @@ from valkey_search_test_case import (
     ValkeySearchTestCaseDebugMode,
 )
 from valkeytestframework.conftest import resource_port_tracker
+from utils import requires_svs
+
+pytestmark = requires_svs
 
 
 DIM = 4

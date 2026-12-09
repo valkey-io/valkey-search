@@ -15,8 +15,8 @@ MODULE_SO=$1
 [ -f "${MODULE_SO}" ] || { echo "check_svs_link: ${MODULE_SO} not found" >&2; exit 1; }
 command -v readelf nm >/dev/null || { echo "check_svs_link: readelf/nm required" >&2; exit 1; }
 case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) ;;
-    *) echo "check_svs_link: skipped (SVS builds on x86_64 Linux only)"; exit 0 ;;
+    Linux-x86_64|Linux-aarch64) ;;
+    *) echo "check_svs_link: skipped (SVS builds on x86_64 and aarch64 Linux only)"; exit 0 ;;
 esac
 
 if readelf -d "${MODULE_SO}" | grep -q 'gomp'; then

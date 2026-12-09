@@ -23,6 +23,9 @@ from valkey.client import Valkey
 from ft_info_parser import FTInfoParser
 from valkey_search_test_case import ValkeySearchTestCaseDebugMode
 from valkeytestframework.conftest import resource_port_tracker
+from utils import requires_svs
+
+pytestmark = requires_svs
 from util import waiters
 
 

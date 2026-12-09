@@ -30,6 +30,7 @@ from valkey import Valkey
 from valkey_search_test_case import (ValkeySearchTestCaseBase,
                                      ValkeySearchTestCaseDebugMode)
 from valkeytestframework.conftest import resource_port_tracker
+from utils import SVS_VAMANA_PARAM
 from indexes import (
     Index,
     Vector,
@@ -45,7 +46,7 @@ from indexes import (
 
 
 DATA_TYPES = ["FLOAT32", "FLOAT16", "BFLOAT16"]
-ALGORITHMS = ["HNSW", "FLAT", "SVS_VAMANA"]
+ALGORITHMS = ["HNSW", "FLAT", SVS_VAMANA_PARAM]
 KEY_KINDS = [KeyDataType.HASH, KeyDataType.JSON]
 
 # Engine's default --max-vector-dimensions ceiling (src/commands/ft_create_parser.cc).

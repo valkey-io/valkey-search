@@ -7,7 +7,7 @@
 
 // Tests for the SVS_VAMANA threading model: the sequential threadpool vtable,
 // the create-failure counter, the FINE_GRAIN build and concurrent writers.
-// Built only where the SVS C API is (x86_64 Linux).
+// Built only where the SVS C API is (x86_64 and aarch64 Linux).
 
 #include <atomic>
 #include <cstddef>

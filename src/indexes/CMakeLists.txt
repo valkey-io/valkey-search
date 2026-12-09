@@ -126,19 +126,19 @@ target_link_libraries(vector_svs PUBLIC vmsdklib)
 target_link_libraries(vector_svs PUBLIC valkey_module)
 target_link_libraries(vector_svs PRIVATE highwayhash)
 
-# The SVS submodule (third_party/svs) is compiled on x86_64 Linux only.
+# The SVS submodule (third_party/svs) is compiled on x86_64 and aarch64 Linux only.
 # The SVS C API implementation sources compile with SVS's own strict
 # warnings-as-errors flags (via svs_compile_options), which would cascade
 # to vector_svs.cc's compile line if the two were mixed. Keep them in a
 # dedicated static library so those flags stay scoped, and have vector_svs
 # link it. On other platforms vector_svs.cc compiles as a stub whose
 # factories return absl::UnimplementedError; arch is detected in the
-# source via __linux__ && __x86_64__ rather than a project flag.
+# source via __linux__ && (__x86_64__ || __aarch64__) rather than a project flag.
 #
 # Built without OpenMP: threading comes from the module through the C API's
 # threadpool vtable, so libgomp must not enter DT_NEEDED (ci/check_svs_link.sh).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
-   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")
     set(SVS_C_API_DIR "${CMAKE_SOURCE_DIR}/third_party/svs/bindings/c")
     set(SRCS_SVS_C_API
         ${SVS_C_API_DIR}/src/error.cpp

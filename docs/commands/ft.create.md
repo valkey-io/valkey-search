@@ -117,7 +117,7 @@ See [Numeric Field Format](../topics/search-data-formats.md#numeric-fields) for 
   - `EF_CONSTRUCTION <number>` (optional): controls the number of vectors examined during index construction. Higher values for this parameter will improve recall ratio at the expense of longer index creation times. The default value is 200. The maximum is set by `search.max-vector-ef-construction`.
   - `EF_RUNTIME <number>` (optional): Controls HNSW search effort. Higher values can improve recall at the expense of longer query times. The default is 10. The maximum is set by `search.max-vector-ef-runtime`. A query can override the field value.
   - `DISTANCE_METRIC [L2 | IP | COSINE]` (required): Specifies the distance algorithm.
-- `SVS_VAMANA:` A graph index from Intel's [Scalable Vector Search](https://github.com/intel/ScalableVectorSearch) (SVS) library. Like `HNSW` it provides approximate answers, and it can also store the vectors compressed. It requires an x86_64 Linux build; on other platforms `FT.CREATE` with `SVS_VAMANA` returns an error.
+- `SVS_VAMANA:` A graph index from Intel's [Scalable Vector Search](https://github.com/intel/ScalableVectorSearch) (SVS) library. Like `HNSW` it provides approximate answers, and it can also store the vectors compressed. It requires an x86_64 or aarch64 Linux build; on other platforms `FT.CREATE` with `SVS_VAMANA` returns an error.
   - `DIM <number>` (required): Specifies the number of dimensions in a vector.
   - `TYPE [FLOAT32 | FLOAT16]` (required): Element data type. `BFLOAT16` is not supported.
   - `DISTANCE_METRIC [L2 | IP | COSINE]` (required): Specifies the distance algorithm.

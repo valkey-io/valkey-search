@@ -47,7 +47,7 @@ struct svs_threadpool_interface;
 
 namespace valkey_search::indexes {
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 // Threadpool vtable installed on every SVS builder: parallel_for runs on the
 // calling thread, or across SvsMaintenanceThreads' width inside background
 // maintenance. Exposed for the unit tests.
@@ -217,7 +217,7 @@ class VectorSVS : public VectorType<T>,
   VectorSVS(int dimensions, absl::string_view attribute_identifier,
             data_model::AttributeDataType attribute_data_type, int db_num);
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   // Up to `count` nearest neighbors of `query` as (distance, label), shared by
   // Search and SearchRange. `filter` may be null and is not consumed.
   absl::StatusOr<std::priority_queue<std::pair<float, hnswlib::labeltype>>>

@@ -36,6 +36,7 @@ from valkey import Valkey
 
 from valkey_search_test_case import ValkeySearchTestCaseDebugMode
 from valkeytestframework.conftest import resource_port_tracker
+from utils import SVS_VAMANA_PARAM
 from indexes import (
     Index,
     Vector,
@@ -48,7 +49,7 @@ from util import waiters
 
 
 DATA_TYPES = ["FLOAT32", "FLOAT16", "BFLOAT16"]
-ALGORITHMS = ["HNSW", "FLAT", "SVS_VAMANA"]
+ALGORITHMS = ["HNSW", "FLAT", SVS_VAMANA_PARAM]
 
 
 def _skip_unsupported(algorithm: str, data_type: str):

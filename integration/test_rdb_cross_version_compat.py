@@ -25,6 +25,7 @@ from indexes import Index, Text, Vector
 from utils import (
     IndexingTestHelper,
     cleanup_module_binary,
+    requires_svs,
     skip_if_san_build,
     start_server_with_old_module,
 )
@@ -93,7 +94,7 @@ CURRENT_RDB_ON_OLD_MODULE_CASES = [
     ),
     pytest.param(
         "1.2.0", _create_svs_vamana_index, "reject",
-        id="svs_vamana_rdb_rejected_by_v1.2",
+        id="svs_vamana_rdb_rejected_by_v1.2", marks=requires_svs,
     ),
 ]
 

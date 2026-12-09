@@ -7,6 +7,8 @@ import os
 import platform
 import shutil
 import threading
+
+import pytest
 from typing import Dict, Any, Optional
 from valkey.client import Valkey
 from valkey import ResponseError
@@ -190,6 +192,16 @@ def cleanup_module_binary(module_path):
     """Remove an extracted module binary."""
     if module_path and os.path.exists(module_path):
         os.remove(module_path)
+
+
+# SVS_VAMANA is built on x86_64 and aarch64 Linux only (src/indexes/CMakeLists.txt);
+# elsewhere FT.CREATE with it returns an error, so its tests are skipped.
+SVS_AVAILABLE = platform.system() == "Linux" and platform.machine() in (
+    "x86_64", "amd64", "aarch64", "arm64")
+requires_svs = pytest.mark.skipif(
+    not SVS_AVAILABLE, reason="SVS_VAMANA is not built on this platform")
+# For algorithm parameter lists that include SVS_VAMANA.
+SVS_VAMANA_PARAM = pytest.param("SVS_VAMANA", marks=requires_svs)
 
 
 def skip_if_san_build():

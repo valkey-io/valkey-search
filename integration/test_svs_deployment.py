@@ -8,6 +8,9 @@ import struct
 import pytest
 from valkey import Valkey
 from valkeytestframework.conftest import resource_port_tracker
+from utils import requires_svs
+
+pytestmark = requires_svs
 from valkeytestframework.util import waiters
 
 from ft_info_parser import FTInfoParser

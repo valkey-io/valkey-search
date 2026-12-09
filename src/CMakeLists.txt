@@ -114,12 +114,12 @@ if(UNIX AND NOT APPLE AND NOT SAN_BUILD)
     COMMENT "Verifying static-init deferral and allocator usage")
 endif()
 
-# SVS is built on x86_64 Linux only (src/indexes/CMakeLists.txt); gate its
+# SVS is built on x86_64 and aarch64 Linux only (src/indexes/CMakeLists.txt); gate its
 # linkage there under the same condition. Sanitizer builds are skipped: they
 # don't link with --exclude-libs (above), so archive symbols, svs_* included,
 # are exported there by design.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT SAN_BUILD
-   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")
   add_custom_command(
     TARGET libsearch
     POST_BUILD

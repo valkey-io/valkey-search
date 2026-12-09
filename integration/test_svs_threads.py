@@ -13,6 +13,9 @@ from ft_info_parser import FTInfoParser
 from utils import server_threads
 from valkey_search_test_case import ValkeySearchTestCaseBase
 from valkeytestframework.conftest import resource_port_tracker
+from utils import requires_svs
+
+pytestmark = requires_svs
 
 
 DIM = 4

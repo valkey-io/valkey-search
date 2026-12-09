@@ -49,7 +49,7 @@
 #include "vmsdk/src/thread_pool.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include <svs/c/svs_c.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -69,7 +69,8 @@ namespace valkey_search::indexes {
 
 namespace {
 constexpr absl::string_view kUnavailableMsg =
-    "SVS_VAMANA is not available on this build (requires x86_64 Linux).";
+    "SVS_VAMANA is not available on this build (requires x86_64 or aarch64 "
+    "Linux).";
 
 // The alpha SVS builds with: ALPHA when given, otherwise SVS's per-metric
 // default (svs::VAMANA_ALPHA_MINIMIZE_DEFAULT for L2,
@@ -94,7 +95,7 @@ void FillSvsVamanaProto(const SVSBuildConfig& config,
 }
 }  // namespace
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 
 namespace {
 
@@ -727,7 +728,7 @@ bool BuildConfigMatches(const SVSBuildConfig& expected,
 
 }  // namespace
 
-#endif  // __linux__ && __x86_64__
+#endif  // __linux__ && (__x86_64__ || __aarch64__)
 
 ABSL_CONST_INIT absl::Mutex SvsMaintenance::mutex_(absl::kConstInit);
 int SvsMaintenance::running_ = 0;
@@ -758,7 +759,7 @@ bool SvsMaintenance::Stopped() {
 }
 
 void InitSvsLogging() {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   // Covers SVS work without a per-index logger.
   if (svs_logger_h l = MakeSvsLogger("global")) {
     svs_set_default_logger(l, nullptr);
@@ -776,7 +777,7 @@ VectorSVS<T>::VectorSVS(int dimensions, absl::string_view attribute_identifier,
 
 template <typename T>
 VectorSVS<T>::~VectorSVS() {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   if (!unavailable_.empty()) {
     --Metrics::GetStats().svs_unavailable_indexes;
   }
@@ -792,7 +793,7 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::Create(
     const data_model::VectorIndex& vector_index_proto,
     absl::string_view attribute_identifier,
     data_model::AttributeDataType attribute_data_type, int db_num) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   if (!ToSvsDistanceMetric(vector_index_proto.distance_metric()).has_value()) {
     return absl::InvalidArgumentError(
         "SVS_VAMANA: unsupported DISTANCE_METRIC");
@@ -858,7 +859,7 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     const data_model::VectorIndex& vector_index_proto,
     absl::string_view attribute_identifier, SupplementalContentChunkIter&& iter,
     int db_num, TrackedKeys* /*key_labels*/) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   const absl::Time load_start = absl::Now();
   RDBChunkInputStream input(std::move(iter));
   // On success the terminator invariant already leaves input drained; on
@@ -1040,7 +1041,7 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
 
 template <typename T>
 bool VectorSVS<T>::IsValidVectorData(absl::string_view record) const {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   return CheckFiniteVector<T>(reinterpret_cast<const T*>(record.data()),
                               record.size() / sizeof(T))
       .ok();
@@ -1055,7 +1056,7 @@ size_t VectorSVS<T>::GetCapacity() const {
   return build_config_.initial_cap;
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 template <typename T>
 absl::StatusOr<std::priority_queue<std::pair<float, hnswlib::labeltype>>>
 VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
@@ -1136,7 +1137,7 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::Search(
     absl::string_view query, uint64_t count, cancel::Token& cancellation_token,
     std::unique_ptr<hnswlib::BaseFilterFunctor> filter,
     std::optional<size_t> ef_runtime, bool enable_partial_results) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   VMSDK_ASSIGN_OR_RETURN(auto knn,
                          SearchKnn(query, count, filter.get(), ef_runtime));
   // SVS can't be cancelled mid-search and polls the token too rarely for its
@@ -1165,7 +1166,7 @@ template <typename T>
 absl::StatusOr<RangeResult> VectorSVS<T>::SearchRange(
     absl::string_view query, const RangeQuery& range,
     cancel::Token& cancellation_token) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   VMSDK_ASSIGN_OR_RETURN(const float radius,
                          this->ValidateRangeSearchInputs(query, range));
   // As in SearchKnn, checked before the exact-scan shortcuts below.
@@ -1238,7 +1239,7 @@ absl::StatusOr<RangeResult> VectorSVS<T>::SearchRange(
 template <typename T>
 absl::Status VectorSVS<T>::AddRecordImpl(uint64_t internal_id,
                                          VectorRecord&& vector_record) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   const T* raw = reinterpret_cast<const T*>(vector_record.GetRawVector());
   if (!unavailable_.empty()) {
     // No storage: only track the record, without preparing SVS input.
@@ -1291,7 +1292,7 @@ absl::Status VectorSVS<T>::AddRecordImpl(uint64_t internal_id,
 
 template <typename T>
 absl::Status VectorSVS<T>::RemoveRecordImpl(uint64_t internal_id) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   {
     absl::ReaderMutexLock map_lock(&label_mutex_);
     if (!label_to_record_.contains(internal_id)) {
@@ -1340,7 +1341,7 @@ absl::Status VectorSVS<T>::RemoveRecordImpl(uint64_t internal_id) {
 template <typename T>
 absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
                                             VectorRecord&& vector_record) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   // No replace primitive in the C API and add_points rejects a duplicate id,
   // so modify is delete then add; the gap is invisible to search (phase gate).
   const T* raw = reinterpret_cast<const T*>(vector_record.GetRawVector());
@@ -1415,7 +1416,7 @@ absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
 #endif
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 template <typename T>
 absl::Status VectorSVS<T>::InsertVector(uint64_t internal_id,
                                         const float* fp32) {
@@ -1682,7 +1683,7 @@ absl::Status VectorSVS<T>::AddPoint(uint64_t internal_id, const float* fp32) {
   }
   return absl::OkStatus();
 }
-#endif  // __linux__ && __x86_64__
+#endif  // __linux__ && (__x86_64__ || __aarch64__)
 
 template <typename T>
 void VectorSVS<T>::ToProtoImpl(
@@ -1741,7 +1742,7 @@ int VectorSVS<T>::RespondWithInfoImpl(ValkeyModuleCtx* ctx) const {
   // Bytes SVS holds for the index's graph, data and metadata; 0 before the
   // first add.
   size_t memory_bytes = 0;
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   memory_bytes = MemoryBytesForInfo();
 #endif
   ValkeyModule_ReplyWithSimpleString(ctx, "memory_bytes");
@@ -1759,7 +1760,7 @@ int VectorSVS<T>::RespondWithInfoImpl(ValkeyModuleCtx* ctx) const {
 template <typename T>
 absl::Status VectorSVS<T>::SaveIndexImpl(
     RDBChunkOutputStream chunked_out) const {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   // Writer, not reader: svs_index_save_stream consolidates and compacts the
   // live index before serializing, so a foreground save must exclude
   // searches. Safe in the fork child, where suspended pools hold no locks.
@@ -1895,7 +1896,7 @@ std::optional<hnswlib::tableint> VectorSVS<T>::GetAlgoIdLockFree(
 
 template <typename T>
 absl::Status VectorSVS<T>::OnTrackedKeysLoaded() {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   absl::Cleanup convert = [this]() { MaybeConvert(); };
   if (!saved_record_hashes_.empty()) {
     size_t stale = 0;

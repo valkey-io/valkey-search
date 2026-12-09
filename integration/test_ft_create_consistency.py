@@ -239,18 +239,30 @@ class TestFTCreateConsistency(ValkeySearchClusterTestCaseDebugMode):
         before = sum(node.info("SEARCH")[key] for node in nodes)
         results = {}
         exceptions = {}
-        barrier = threading.Barrier(2)
+        # Holding back metadata messages lets both nodes create their own
+        # index1 before either hears of the other's, so the race always
+        # happens instead of depending on thread timing.
+        for node in nodes:
+            node.execute_command(
+                "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
+                "PauseHandleClusterMessage", "yes")
         threads = [
             threading.Thread(
                 target=create_index_on_node,
-                args=(nodes[i], i, "index1", results, exceptions, barrier))
+                args=(nodes[i], i, "index1", results, exceptions, None))
             for i in (0, 1)
         ]
         for thread in threads:
             thread.start()
+        waiters.wait_for_true(
+            lambda: all(b"index1" in nodes[i].execute_command("FT._LIST")
+                        for i in (0, 1)))
+        for node in nodes:
+            node.execute_command(
+                "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
+                "PauseHandleClusterMessage", "no")
         for thread in threads:
             thread.join()
-        # Only a real race leaves a losing check resending a stale header.
         assert len(results) == 1 and "OK" in str(next(iter(results.values())))
         assert len(exceptions) == 1
         assert "Unable to contact all cluster members" in str(

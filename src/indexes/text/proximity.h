@@ -107,7 +107,7 @@ class ProximityIterator : public TextIterator {
 
   struct ViolationInfo {
     // Iterator index to advance
-    size_t iter_idx;
+    size_t iter_idx{0};
     // Optional target position if seeking is needed
     std::optional<Position> seek_target;
   };

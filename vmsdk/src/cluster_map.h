@@ -147,12 +147,12 @@ class ClusterMap {
       slot_to_shard_map_;
 
   // Cluster-level fingerprint (hash of all shard fingerprints)
-  uint64_t cluster_slots_fingerprint_;
+  uint64_t cluster_slots_fingerprint_{0};
 
-  bool is_consistent_;
+  bool is_consistent_{false};
 
   // Cached pointer to the current node's shard
-  const ShardInfo* current_node_shard_;
+  const ShardInfo* current_node_shard_{nullptr};
 
   // Pre-computed target lists
   std::vector<NodeInfo> primary_targets_;

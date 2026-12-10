@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -1348,32 +1349,41 @@ TEST_F(ValkeySearchTest, QueueDepthExcludesQueuedShardReplies) {
     argv.push_back(
         ValkeyModule_CreateString(&fake_ctx_, arg.data(), arg.size()));
   }
+  // Runs on every exit, including an ASSERT failure below.
+  absl::Cleanup cleanup = [&] {
+    for (auto *arg : argv) {
+      TestValkeyModule_FreeString(&fake_ctx_, arg);
+    }
+    VMSDK_EXPECT_OK(options::GetMaxQueryQueueDepth().SetValue(
+        options::GetMaxQueryQueueDepth().GetDefaultValue()));
+  };
 
   vmsdk::CreateCommand<FTSearchCmd>(&fake_ctx_, argv.data(), argv.size());
   EXPECT_THAT(fake_ctx_.reply_capture.GetReply(),
               testing::HasSubstr(query::kQueueDepthMsg));
 
-  absl::Notification done;
-  void *private_data = nullptr;
+  // Shared with the callback, so a search finishing after a timeout below
+  // never touches this test's stack.
+  struct Completion {
+    absl::Notification done;
+    void *private_data = nullptr;
+  };
+  auto completion = std::make_shared<Completion>();
   EXPECT_CALL(*kMockValkeyModule, BlockClient)
       .WillOnce(testing::Return((ValkeyModuleBlockedClient *)1));
   EXPECT_CALL(*kMockValkeyModule, UnblockClient)
-      .WillOnce([&](ValkeyModuleBlockedClient *, void *data) {
-        private_data = data;
-        done.Notify();
+      .WillOnce([completion](ValkeyModuleBlockedClient *, void *data) {
+        completion->private_data = data;
+        completion->done.Notify();
         return VALKEYMODULE_OK;
       });
   vmsdk::CreateCommand<FTSearchCmd>(&fake_ctx_, argv.data(), argv.size());
   EXPECT_EQ(pool->QueueSize(), 3u);  // Admitted: the search was queued.
 
   VMSDK_EXPECT_OK(pool->ResumeWorkers());
-  ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
-  async::Free(&fake_ctx_, private_data);
-  for (auto *arg : argv) {
-    TestValkeyModule_FreeString(&fake_ctx_, arg);
-  }
-  VMSDK_EXPECT_OK(options::GetMaxQueryQueueDepth().SetValue(
-      options::GetMaxQueryQueueDepth().GetDefaultValue()));
+  ASSERT_TRUE(
+      completion->done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  async::Free(&fake_ctx_, completion->private_data);
 }
 
 // Struct to hold parameters for max limit tests

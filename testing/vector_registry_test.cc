@@ -1245,8 +1245,7 @@ TEST_F(VectorRegistryTest, ServerCronDrainsEveryDbsBackground) {
          TrackedKeysNeedsMigration(registry, 0) ||
          TrackedKeysNeedsMigration(registry, 1)) {
     ASSERT_LT(ticks++, 100000);
-    registry.OnServerCronCallback(nullptr, ValkeyModuleEvent_CronLoop, 0,
-                                  nullptr);
+    registry.MigrateSome(vmsdk::HugeMapCronMigrateBatch(0));
   }
   EXPECT_GT(ticks, 1);
   EXPECT_EQ(registry.GetStats().entry_cnt, entries);

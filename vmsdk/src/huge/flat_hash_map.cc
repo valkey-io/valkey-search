@@ -7,6 +7,7 @@
 
 #include "vmsdk/src/huge/flat_hash_map.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/module_config.h"
+#include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace vmsdk {
 
@@ -22,6 +24,8 @@ namespace {
 constexpr long long kDefaultMigrateBatch = 8;
 constexpr long long kDefaultStartJitterPercent = 10;
 constexpr long long kDefaultCronMigrateBatch = 4096;
+constexpr long long kDefaultCronMigrateBatchOnPressure =
+    4 * kDefaultCronMigrateBatch;
 
 /// Register the "huge-hash-map-migrate-batch" config: the minimum number of
 /// entries a vmsdk::HugeFlatHashMap migrates per insertion or erase.
@@ -57,9 +61,14 @@ auto cron_migrate_batch =
                           1,                                   // min
                           1 << 20)                             // max
         .Dev()
-        .WithModifyCallback([](long long value) {
-          internal::g_huge_map_cron_migrate_batch = value;
-        })
+        .Build();
+
+// Under memory pressure, move at least this many entries per table per tick
+// when available, so the old allocation can be released sooner.
+auto cron_migrate_batch_on_pressure =
+    config::NumberBuilder("huge-hash-map-cron-migrate-batch-on-pressure",
+                          kDefaultCronMigrateBatchOnPressure, 1, 1 << 20)
+        .Dev()
         .Build();
 
 // When off, server cron runs no MigrateSome(); each mutation's own migration
@@ -85,7 +94,6 @@ namespace internal {
 
 size_t g_huge_map_migrate_batch = kDefaultMigrateBatch;
 size_t g_huge_map_start_jitter_percent = kDefaultStartJitterPercent;
-size_t g_huge_map_cron_migrate_batch = kDefaultCronMigrateBatch;
 
 size_t HugeMapEarlyStart(size_t growth) {
   constexpr double kGoldenRatioFraction = 0.6180339887498949;
@@ -119,6 +127,15 @@ config::Number &GetHugeFlatHashMapStartJitterPercent() {
 
 config::Number &GetHugeFlatHashMapCronMigrateBatch() {
   return dynamic_cast<config::Number &>(*cron_migrate_batch);
+}
+
+size_t HugeMapCronMigrateBatch(int context_flags) {
+  const auto batch = cron_migrate_batch->GetValue();
+  if (context_flags &
+      (VALKEYMODULE_CTX_FLAGS_OOM_WARNING | VALKEYMODULE_CTX_FLAGS_OOM)) {
+    return std::max(batch, cron_migrate_batch_on_pressure->GetValue());
+  }
+  return batch;
 }
 
 bool HugeMapAdvisoryMigrationEnabled() {

@@ -134,7 +134,7 @@ For the distance formula of each metric, see [Vector Distance](../topics/search-
 
 ### Field options
 
-`SORTABLE` (optional): This parameter is not required. Any field other than `SPARSE` may be used with `SORTBY` whether or not it is declared `SORTABLE`. It is recorded on the attribute and reported by [`FT.INFO`](ft.info.md), but does not otherwise affect indexing or query behavior. `SORTABLE` on a `VECTOR` field is accepted but has no effect and is not reported.
+`SORTABLE` (optional): This parameter is not required. The schema rejects `SORTABLE` on `SPARSE` fields. `FT.SEARCH` still accepts `SORTBY` on a sparse alias and compares the raw HASH bytes. To order by distance, sort by the KNN score alias instead. Other fields may also be used with `SORTBY` without declaring `SORTABLE`. It is recorded on the attribute and reported by [`FT.INFO`](ft.info.md), but does not otherwise affect indexing or query behavior. `SORTABLE` on a `VECTOR` field is accepted but has no effect and is not reported.
 
 - `UNF` (optional): Only valid immediately after `SORTABLE`. In RediSearch this keeps the sort value of a `SORTABLE` field in its original form instead of converting it to lowercase. `SORTBY` never converts the sort value to lowercase, so this has no effect beyond being reported by [`FT.INFO`](ft.info.md). It is accepted wherever `SORTABLE` is allowed and reported by `FT.INFO` only for `TAG` and `TEXT`.
 

@@ -13,12 +13,16 @@
 #include <string>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/random/mock_distributions.h"
 #include "absl/random/mocking_bit_gen.h"
+#include "absl/strings/string_view.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/index_schema.h"
+#include "src/query/predicate.h"
 #include "src/query/search.h"
 #include "testing/common.h"
 #include "vmsdk/src/managed_pointers.h"
@@ -66,6 +70,51 @@ TEST_F(FanoutStatisticsTest, ProjectionKeyFollowsTheReturnList) {
             ProjectionKey(Returning({"a", "b"})));
 }
 
+std::unique_ptr<Predicate> Numeric(absl::string_view field, double start,
+                                   double end) {
+  return std::make_unique<NumericPredicate>(nullptr, field, field, start, true,
+                                            end, true);
+}
+
+std::unique_ptr<Predicate> Tag(absl::string_view field, absl::string_view tag) {
+  const absl::flat_hash_set<absl::string_view> tags{tag};
+  return std::make_unique<TagPredicate>(nullptr, field, field, tag, tags);
+}
+
+std::unique_ptr<Predicate> Composed(LogicalOperator op,
+                                    std::unique_ptr<Predicate> a,
+                                    std::unique_ptr<Predicate> b) {
+  std::vector<std::unique_ptr<Predicate>> children;
+  children.push_back(std::move(a));
+  children.push_back(std::move(b));
+  return std::make_unique<ComposedPredicate>(op, std::move(children));
+}
+
+uint64_t ShapeOf(std::unique_ptr<Predicate> root,
+                 absl::string_view vector_field = "") {
+  UnitTestSearchParameters parameters;
+  parameters.filter_parse_results.root_predicate = std::move(root);
+  parameters.attribute_alias = std::string(vector_field);
+  return QueryShapeKey(parameters);
+}
+
+TEST_F(FanoutStatisticsTest, QueryShapeLeavesOutValuesButNotStructure) {
+  // The values differ, the shape does not.
+  EXPECT_EQ(ShapeOf(Numeric("price", 1, 10)),
+            ShapeOf(Numeric("price", 100, 500)));
+  EXPECT_EQ(ShapeOf(Tag("color", "red")), ShapeOf(Tag("color", "blue")));
+  // A different field, kind of match, operator or vector field does.
+  EXPECT_NE(ShapeOf(Numeric("price", 1, 10)),
+            ShapeOf(Numeric("rating", 1, 10)));
+  EXPECT_NE(ShapeOf(Numeric("price", 1, 10)), ShapeOf(Tag("price", "1")));
+  EXPECT_NE(ShapeOf(Composed(LogicalOperator::kAnd, Numeric("price", 1, 10),
+                             Tag("color", "red"))),
+            ShapeOf(Composed(LogicalOperator::kOr, Numeric("price", 1, 10),
+                             Tag("color", "red"))));
+  EXPECT_NE(ShapeOf(Numeric("price", 1, 10), "vec"),
+            ShapeOf(Numeric("price", 1, 10), "other_vec"));
+}
+
 TEST_F(FanoutStatisticsTest, AverageIsUnknownUntilRecorded) {
   ContentSizeStats stats;
   EXPECT_FALSE(stats.AverageBytes(1).has_value());
@@ -100,13 +149,28 @@ TEST_F(FanoutStatisticsTest, ProjectionsPastTheCapAreNotTracked) {
   EXPECT_EQ(stats.AverageBytes(0), 10u);
 }
 
+FanoutSampler MakeSampler(std::shared_ptr<IndexFanoutStats> stats,
+                          absl::InlinedVector<uint64_t, 16> binomial_limits = {
+                              8, 8}) {
+  return FanoutSampler(std::move(stats), {/*projection=*/7, /*shape=*/9},
+                       std::move(binomial_limits));
+}
+
+// Both statistics tracked and past warm-up: only the draw decides.
+void Warm(IndexFanoutStats &stats, FanoutSampler::Keys keys) {
+  stats.content_sizes().Record(keys.projection, 100);
+  for (size_t i = 0; i < WarmupSamples(); ++i) {
+    stats.winner_loads().Record(keys.shape, 1.0, 0.1);
+  }
+}
+
 TEST_F(FanoutStatisticsTest, SamplerAveragesOnlyResultsWithContent) {
   auto stats = std::make_shared<IndexFanoutStats>();
   coordinator::SearchIndexPartitionResponse response;
   AddEntry(response, {std::string(99, 'x')});  // 1 + 99 bytes
   AddEntry(response, {std::string(9, 'x'), std::string(89, 'x')});  // 100
   AddEntry(response, {}, /*content_omitted=*/true);  // Not counted.
-  ContentSizeSampler(stats, 7).Record(response);
+  MakeSampler(stats).RecordReply(response);
   EXPECT_EQ(stats->content_sizes().AverageBytes(7), 100u);
 }
 
@@ -114,54 +178,103 @@ TEST_F(FanoutStatisticsTest, SamplerIgnoresAReplyWithoutContent) {
   auto stats = std::make_shared<IndexFanoutStats>();
   coordinator::SearchIndexPartitionResponse response;
   AddEntry(response, {}, /*content_omitted=*/true);
-  ContentSizeSampler(stats, 7).Record(response);
+  MakeSampler(stats).RecordReply(response);
   EXPECT_FALSE(stats->content_sizes().AverageBytes(7).has_value());
 }
 
-TEST_F(FanoutStatisticsTest, AProjectionWithoutAnAverageIsAlwaysSampled) {
+TEST_F(FanoutStatisticsTest, WinnerLoadIsTheMostLoadedShardOverItsLimit) {
   auto stats = std::make_shared<IndexFanoutStats>();
-  absl::MockingBitGen gen;
-  ON_CALL(absl::MockBernoulli(), Call(gen, _)).WillByDefault(Return(false));
-  // Not left to the draw: a shape never sampled could never be bounded.
-  EXPECT_NE(ContentSizeSampler::MaybeCreate(stats, 1, gen), nullptr);
-  stats->content_sizes().Record(1, 100);
-  EXPECT_EQ(ContentSizeSampler::MaybeCreate(stats, 1, gen), nullptr);
+  // 12 winners against a limit of 8 is a load of 1.5, above the scale of 1:
+  // the scale steps up.
+  MakeSampler(stats).RecordWinners({12, 4}, 0.1);
+  auto load = stats->winner_loads().Get(9);
+  ASSERT_TRUE(load.has_value());
+  EXPECT_EQ(load->samples, 1u);
+  EXPECT_GT(load->scale, 1.0);
 }
 
-TEST_F(FanoutStatisticsTest, NothingIsSampledPastTheProjectionCap) {
+TEST_F(FanoutStatisticsTest, WinnersOnAShardWithoutALimitAlwaysExceedIt) {
   auto stats = std::make_shared<IndexFanoutStats>();
-  for (uint64_t projection = 0; projection < ContentSizeStats::kMaxProjections;
-       ++projection) {
-    stats->content_sizes().Record(projection, 10);
+  auto sampler = MakeSampler(stats, {10, 0});
+  for (int i = 0; i < 20; ++i) {
+    sampler.RecordWinners({9, 1}, 0.1);
+  }
+  // Every sample exceeds any finite scale, so it keeps growing.
+  EXPECT_GT(stats->winner_loads().Get(9)->scale, 10.0);
+}
+
+TEST_F(FanoutStatisticsTest, ScaleSettlesWhereTheTargetFractionExceedsIt) {
+  // A load of 3 for 20% of the queries, 1 otherwise: the 90th percentile is
+  // 3, so with a 10% target the scale settles around 3.
+  WinnerLoadStats stats;
+  for (int i = 0; i < 2000; ++i) {
+    stats.Record(1, i % 5 == 0 ? 3.0 : 1.0, 0.1);
+  }
+  const double scale = stats.Get(1)->scale;
+  EXPECT_GT(scale, 2.5);
+  EXPECT_LT(scale, 4.0);
+}
+
+TEST_F(FanoutStatisticsTest, ScaleNeverDropsBelowTheBinomialLimits) {
+  WinnerLoadStats stats;
+  for (int i = 0; i < 100; ++i) {
+    stats.Record(1, 0.0, 0.1);
+  }
+  EXPECT_EQ(stats.Get(1)->scale, 1.0);
+}
+
+TEST_F(FanoutStatisticsTest, AnUnlearnedQueryIsAlwaysSampled) {
+  auto stats = std::make_shared<IndexFanoutStats>();
+  absl::MockingBitGen gen;
+  EXPECT_CALL(absl::MockBernoulli(), Call(gen, _))
+      .WillRepeatedly(Return(false));
+  const FanoutSampler::Keys keys{1, 2};
+  // Not left to the draw: a query never sampled could never be bounded.
+  EXPECT_TRUE(FanoutSampler::ShouldSample(*stats, keys, gen));
+  // Its shape still warming up: sampled whatever the draw says.
+  stats->content_sizes().Record(keys.projection, 100);
+  stats->winner_loads().Record(keys.shape, 1.0, 0.1);
+  if (WarmupSamples() > 1) {
+    EXPECT_TRUE(FanoutSampler::ShouldSample(*stats, keys, gen));
+  }
+  Warm(*stats, keys);
+  EXPECT_FALSE(FanoutSampler::ShouldSample(*stats, keys, gen));
+}
+
+TEST_F(FanoutStatisticsTest, NothingIsSampledPastBothCaps) {
+  auto stats = std::make_shared<IndexFanoutStats>();
+  for (uint64_t key = 0; key < ContentSizeStats::kMaxProjections; ++key) {
+    stats->content_sizes().Record(key, 10);
+    stats->winner_loads().Record(key, 1.0, 0.1);
   }
   absl::MockingBitGen gen;
   EXPECT_CALL(absl::MockBernoulli(), Call(gen, _)).Times(0);
   // Its records would be dropped, so recording would be pure cost.
-  EXPECT_EQ(ContentSizeSampler::MaybeCreate(
-                stats, ContentSizeStats::kMaxProjections, gen),
-            nullptr);
+  const uint64_t untracked = ContentSizeStats::kMaxProjections;
+  EXPECT_FALSE(
+      FanoutSampler::ShouldSample(*stats, {untracked, untracked}, gen));
 }
 
 TEST_F(FanoutStatisticsTest, AFixedQueryOrderCannotStarveAShape) {
-  // Two shapes strictly alternating: with a shared every-Nth counter, one of
+  // Two queries strictly alternating: with a shared every-Nth counter, one of
   // them would never be sampled again.
   auto stats = std::make_shared<IndexFanoutStats>();
-  stats->content_sizes().Record(1, 100);
-  stats->content_sizes().Record(2, 100);
+  const FanoutSampler::Keys keys[] = {{1, 1}, {2, 2}};
+  for (const auto &key : keys) {
+    Warm(*stats, key);
+  }
   std::mt19937_64 gen(42);
   constexpr int kQueriesPerShape = 1600;
-  int sampled[3] = {0, 0, 0};
+  int sampled[2] = {0, 0};
   for (int i = 0; i < kQueriesPerShape; ++i) {
-    for (uint64_t projection : {1, 2}) {
-      sampled[projection] +=
-          ContentSizeSampler::MaybeCreate(stats, projection, gen) != nullptr;
+    for (int q = 0; q < 2; ++q) {
+      sampled[q] += FanoutSampler::ShouldSample(*stats, keys[q], gen);
     }
   }
-  constexpr int kExpected =
-      kQueriesPerShape / ContentSizeSampler::kSampleInterval;
-  for (uint64_t projection : {1, 2}) {
-    EXPECT_GT(sampled[projection], kExpected / 2) << projection;
-    EXPECT_LT(sampled[projection], kExpected * 2) << projection;
+  constexpr int kExpected = kQueriesPerShape / FanoutSampler::kSampleInterval;
+  for (int q = 0; q < 2; ++q) {
+    EXPECT_GT(sampled[q], kExpected / 2) << q;
+    EXPECT_LT(sampled[q], kExpected * 2) << q;
   }
 }
 

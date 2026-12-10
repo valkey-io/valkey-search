@@ -39,7 +39,7 @@ struct FanoutContentDecision {
   std::optional<BoundedContentPlan> plan;
   // Set when the fan-out, whichever it is, records its replies' content sizes
   // for later planning (fanout_statistics.h).
-  std::shared_ptr<const ContentSizeSampler> sampler;
+  std::shared_ptr<const FanoutSampler> sampler;
 };
 
 // How to fan `parameters` out to `targets`.

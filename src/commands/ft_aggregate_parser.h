@@ -79,7 +79,7 @@ struct IndexInterface {
 struct AggregateParameters : public expr::Expression::CompileContext,
                              public QueryCommand {
   ~AggregateParameters() override = default;
-  AggregateParameters(int db_num) : QueryCommand(db_num){};
+  AggregateParameters(int db_num) : QueryCommand(db_num) {};
   absl::Status ParseCommand(vmsdk::ArgsIterator& itr) override;
   void SendReply(ValkeyModuleCtx* ctx, query::SearchResult& result) override;
   // Replies [count, row...] with the first `count` records, removing them.
@@ -130,6 +130,14 @@ struct AggregateParameters : public expr::Expression::CompileContext,
   // Determine if we need full results or if we can optimize with trimming via
   // LIMIT offset & count.
   bool RequiresCompleteResults() const override;
+
+  // A pipeline that reads only the records up to its first LIMIT needs
+  // content for only those, so its fan-out may bound per-shard content; one
+  // with a stage that reads every record before it (GROUPBY, APPLY, FILTER,
+  // SORTBY) needs them all.
+  const query::BoundedContentCapable* bounded_content() const override {
+    return RequiresCompleteResults() ? nullptr : this;
+  }
 
   // VECTOR_RANGE must still fetch its filter field to revalidate membership
   // and yielded distance across concurrent mutations, even when the pipeline

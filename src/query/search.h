@@ -165,6 +165,10 @@ struct SearchResult {
   SerializationRange GetSerializationRange(
       const SearchParameters &parameters,
       std::optional<size_t> override_size = std::nullopt) const;
+  // Drops the neighbors before the LIMIT offset, as construction does when
+  // asked to trim it; for a result kept whole to be inspected first. No-op
+  // once applied.
+  void ApplyOffset(const SearchParameters &parameters);
 
   SearchResult();
 

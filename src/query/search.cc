@@ -2055,6 +2055,16 @@ void SearchResult::TrimResults(std::vector<T> &vec,
 }
 
 // Determine the range of neighbors to serialize in the response.
+void SearchResult::ApplyOffset(const SearchParameters &parameters) {
+  if (is_offsetted) {
+    return;
+  }
+  const size_t start =
+      std::min(GetSerializationRange(parameters).start_index, neighbors.size());
+  neighbors.erase(neighbors.begin(), neighbors.begin() + start);
+  is_offsetted = true;
+}
+
 SerializationRange SearchResult::GetSerializationRange(
     const SearchParameters &parameters,
     std::optional<size_t> override_size) const {

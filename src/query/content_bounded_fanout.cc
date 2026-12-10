@@ -51,15 +51,33 @@ FanoutContentDecision PlanBoundedContentFanout(
     return {};
   }
   auto stats = FanoutStatistics::Instance().For(parameters.index_schema);
-  const RefetchRateEstimator estimator(options::GetFanoutContentRefetchRatio());
-  const ContentSizeGate gate(
+  const FanoutSampler::Keys keys{ProjectionKey(parameters),
+                                 QueryShapeKey(parameters)};
+  const double refetch_ratio = options::GetFanoutContentRefetchRatio();
+  const RefetchRateEstimator binomial(refetch_ratio);
+  const auto load = stats->winner_loads().Get(keys.shape);
+  const ObservedLoadEstimator estimator(binomial,
+                                        load.has_value() ? load->scale : 1.0);
+  const ContentSizeGate size_gate(
       stats->content_sizes(),
       static_cast<uint64_t>(options::GetFanoutContentMinBytes().GetValue()));
-  auto plan = FanoutContentPlanner(estimator, gate).Plan(parameters, targets);
+  const ObservedLoadGate load_gate(stats->winner_loads(), WarmupSamples());
+  const AllOfGates gate({&size_gate, &load_gate});
+  FanoutContentDecision decision{
+      FanoutContentPlanner(estimator, gate, refetch_ratio)
+          .Plan(parameters, targets),
+      nullptr};
   thread_local absl::BitGen gen;
-  return {std::move(plan),
-          ContentSizeSampler::MaybeCreate(std::move(stats),
-                                          ProjectionKey(parameters), gen)};
+  if (FanoutSampler::ShouldSample(*stats, keys, gen)) {
+    // The winner load is measured against the binomial limits, bounded or
+    // not, so a shape is learned before it is ever bounded.
+    decision.sampler = std::make_shared<const FanoutSampler>(
+        std::move(stats), keys,
+        FanoutContentPlanner::Estimate(
+            binomial, FanoutContentPlanner::CandidateLimit(parameters),
+            targets));
+  }
+  return decision;
 }
 
 RoundOneOutcome FinishRoundOne(SearchResult &result,

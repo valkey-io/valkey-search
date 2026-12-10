@@ -9,6 +9,7 @@
 
 #include <netinet/in.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -21,6 +22,8 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -103,9 +106,14 @@ struct SearchPartitionResultsTracker {
   std::shared_ptr<query::MultiSearchTracker> meta_tracker_;
   size_t arm_index_{0};
 
-  // Records the remote replies' content sizes, if this query is sampled for
-  // bounded content planning (fanout_statistics.h).
-  std::shared_ptr<const ContentSizeSampler> content_sizes;
+  // Records the replies' content sizes and where the winners came from, if
+  // this query is sampled for bounded content planning (fanout_statistics.h).
+  std::shared_ptr<const FanoutSampler> sampler;
+  // For a sampled query: the target index of each remote address and of the
+  // local shard, and the target each merged result came from.
+  absl::flat_hash_map<std::string, size_t> target_of_address;
+  size_t local_target{SIZE_MAX};
+  absl::flat_hash_map<std::string, size_t> origin ABSL_GUARDED_BY(mutex);
   // Round 1 of a bounded content fan-out: the shards were bounded to content
   // for their first results, and the merge settles whether to restart
   // (content_bounded_fanout.h).
@@ -145,8 +153,13 @@ struct SearchPartitionResultsTracker {
     absl::MutexLock lock(&mutex);
     accumulated_total_count.fetch_add(response.total_count(),
                                       std::memory_order_relaxed);
-    if (content_sizes) {
-      content_sizes->Record(response);
+    size_t target = SIZE_MAX;
+    if (sampler) {
+      sampler->RecordReply(response);
+      if (auto it = target_of_address.find(address);
+          it != target_of_address.end()) {
+        target = it->second;
+      }
     }
     std::optional<std::string> refile_to;
     if (!response.sortby_keyed_by_lookup_key()) {
@@ -156,6 +169,9 @@ struct SearchPartitionResultsTracker {
       auto neighbor_entry = std::unique_ptr<coordinator::NeighborEntry>(
           response.mutable_neighbors()->ReleaseLast());
       auto neighbor = DecodeNeighborEntry(*neighbor_entry);
+      if (target != SIZE_MAX) {
+        origin.emplace(neighbor_entry->key(), target);
+      }
       if (refile_to.has_value() && neighbor.attribute_contents.has_value()) {
         RefileAliasSortByValue(*neighbor.attribute_contents, *refile_to,
                                parameters->sortby_parameter->field);
@@ -164,9 +180,13 @@ struct SearchPartitionResultsTracker {
     }
   }
 
+  // The local shard's results.
   void AddResults(std::vector<indexes::Neighbor> &neighbors) {
     absl::MutexLock lock(&mutex);
     for (auto &neighbor : neighbors) {
+      if (sampler && local_target != SIZE_MAX) {
+        origin.emplace(neighbor.external_id->Str(), local_target);
+      }
       AddResult(neighbor);
     }
   }
@@ -188,6 +208,26 @@ struct SearchPartitionResultsTracker {
       results.emplace(std::move(neighbor));
       results.pop();
     }
+  }
+
+  // Counts the merged results the command needs by the target that returned
+  // them, for the sampled query's winner load.
+  void RecordWinners() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+    const auto *command = parameters->bounded_content();
+    if (command == nullptr) {
+      return;
+    }
+    const auto &result = parameters->search_result;
+    const size_t needed =
+        std::min(command->ContentNeededEnd(result), result.neighbors.size());
+    absl::InlinedVector<size_t, 16> winners(sampler->target_count(), 0);
+    for (size_t i = 0; i < needed; ++i) {
+      auto it = origin.find(result.neighbors[i].external_id->Str());
+      if (it != origin.end() && it->second < winners.size()) {
+        ++winners[it->second];
+      }
+    }
+    sampler->RecordWinners(winners, options::GetFanoutContentRefetchRatio());
   }
 
   // Returns true when the query is to be restarted with full content.
@@ -243,11 +283,14 @@ struct SearchPartitionResultsTracker {
       // SearchResult construction automatically applies trimming based on LIMIT
       // offset count IF the command allows it (ie - it does not require
       // complete results). A bounded round 1 keeps the offset: the results
-      // it skips must carry content too.
+      // it skips must carry content too, and a sampled query counts them.
       parameters->search_result =
           SearchResult(accumulated_total_count, std::move(neighbors),
-                       *parameters, !bounded_round_one);
+                       *parameters, !bounded_round_one && !sampler);
       status = absl::OkStatus();
+      if (sampler) {
+        RecordWinners();
+      }
       if (bounded_round_one && SettleBoundedRoundOne()) {
         // Restarted: the query completes from the restart, not from here.
         auto self = std::move(parameters);
@@ -257,6 +300,10 @@ struct SearchPartitionResultsTracker {
           command->RestartWithFullContent(std::move(self));
         });
         return;
+      }
+      if (bounded_round_one || sampler) {
+        // Kept whole to be inspected: now the shape the reply path expects.
+        parameters->search_result.ApplyOffset(*parameters);
       }
     }
     parameters->search_result.status = status;
@@ -446,7 +493,19 @@ absl::Status PerformSearchFanoutAsync(
   }
   auto tracker = std::make_shared<SearchPartitionResultsTracker>(
       search_targets.size(), parameters->k, std::move(parameters));
-  tracker->content_sizes = std::move(content.sampler);
+  tracker->sampler = std::move(content.sampler);
+  if (tracker->sampler) {
+    for (size_t i = 0; i < search_targets.size(); ++i) {
+      const auto &node = search_targets[i];
+      if (node.is_local) {
+        tracker->local_target = i;
+      } else {
+        tracker->target_of_address[coordinator::FormatAddressWithPort(
+            node.socket_address.primary_endpoint,
+            coordinator::GetCoordinatorPort(node.socket_address.port))] = i;
+      }
+    }
+  }
   tracker->bounded_round_one = content.plan.has_value();
   // The content limit for target `i`, when round 1 is bounded.
   auto content_limit_of = [&](size_t i) -> std::optional<uint64_t> {

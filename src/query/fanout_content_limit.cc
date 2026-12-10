@@ -123,6 +123,30 @@ void RefetchRateEstimator::Estimate(const EstimateInput &input,
   }
 }
 
+void ObservedLoadEstimator::Estimate(const EstimateInput &input,
+                                     absl::Span<uint64_t> limits) const {
+  base_.Estimate(input, limits);
+  for (auto &limit : limits) {
+    const auto scaled = static_cast<uint64_t>(
+        std::ceil(static_cast<double>(limit) * scale_ - 1e-9));
+    limit = std::clamp(scaled, limit, input.candidate_limit);
+  }
+}
+
+bool ObservedLoadGate::ShouldBound(const SearchParameters &parameters) const {
+  if (min_samples_ == 0) {
+    return true;
+  }
+  const auto load = stats_.Get(QueryShapeKey(parameters));
+  return load.has_value() && load->samples >= min_samples_;
+}
+
+bool AllOfGates::ShouldBound(const SearchParameters &parameters) const {
+  return std::all_of(
+      gates_.begin(), gates_.end(),
+      [&](const BoundingGate *gate) { return gate->ShouldBound(parameters); });
+}
+
 bool ContentSizeGate::ShouldBound(const SearchParameters &parameters) const {
   if (min_content_bytes_ == 0) {
     return true;
@@ -159,20 +183,29 @@ std::optional<BoundedContentPlan> FanoutContentPlanner::Plan(
       !gate_.ShouldBound(parameters)) {
     return std::nullopt;
   }
-  BoundedContentPlan plan{CandidateLimit(parameters),
-                          ShardLimits(targets.size())};
-  const auto weights = ShardWeights(targets);
-  estimator_.Estimate({plan.candidate_limit, weights},
-                      absl::MakeSpan(plan.content_limits));
-  const bool bounds_any =
-      std::any_of(plan.content_limits.begin(), plan.content_limits.end(),
-                  [&](uint64_t limit) { return limit < plan.candidate_limit; });
-  if (!bounds_any) {
-    // Nothing to save: the single-round path moves the same content and
-    // never needs a second round.
+  BoundedContentPlan plan{CandidateLimit(parameters), {}};
+  plan.content_limits = Estimate(estimator_, plan.candidate_limit, targets);
+  // Content moved: the bounded round's, plus a full fan-out for the queries
+  // that restart. The single-round path moves N * K.
+  const double single_round =
+      static_cast<double>(targets.size() * plan.candidate_limit);
+  double bounded = single_round * restart_rate_;
+  for (uint64_t limit : plan.content_limits) {
+    bounded += static_cast<double>(limit);
+  }
+  if (bounded >= single_round) {
     return std::nullopt;
   }
   return plan;
+}
+
+ShardLimits FanoutContentPlanner::Estimate(
+    const ContentLimitEstimator &estimator, uint64_t candidate_limit,
+    absl::Span<const vmsdk::cluster_map::NodeInfo> targets) {
+  ShardLimits limits(targets.size());
+  const auto weights = ShardWeights(targets);
+  estimator.Estimate({candidate_limit, weights}, absl::MakeSpan(limits));
+  return limits;
 }
 
 }  // namespace valkey_search::query::fanout

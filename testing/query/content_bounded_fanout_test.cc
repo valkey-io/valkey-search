@@ -27,6 +27,7 @@
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
 #include "vmsdk/src/cluster_map.h"
+#include "vmsdk/src/debug.h"
 
 namespace valkey_search::query::fanout {
 namespace {
@@ -102,6 +103,12 @@ class BoundedContentFanoutTest : public ValkeySearchTest {
     default_min_bytes_ = min_bytes.GetValue();
     // The test documents are tiny; bound them regardless of size.
     VMSDK_EXPECT_OK(min_bytes.SetValue(0));
+    // And from the first query, without waiting for the shape's winner load.
+    auto warmup = vmsdk::debug::ControlledGet("BoundedContentWarmupSamples");
+    ASSERT_TRUE(warmup.ok()) << warmup.status();
+    default_warmup_ = *warmup;
+    VMSDK_EXPECT_OK(
+        vmsdk::debug::ControlledSet("BoundedContentWarmupSamples", "0"));
     for (int shard = 0; shard < kShards; ++shard) {
       vmsdk::cluster_map::NodeInfo node;
       node.socket_address.primary_endpoint = "10.0.0." + std::to_string(shard);
@@ -128,6 +135,8 @@ class BoundedContentFanoutTest : public ValkeySearchTest {
     for (auto &pending : searches_) {
       pending.clear();
     }
+    VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("BoundedContentWarmupSamples",
+                                                default_warmup_));
     VMSDK_EXPECT_OK(
         options::GetFanoutContentMinBytes().SetValue(default_min_bytes_));
     VMSDK_EXPECT_OK(
@@ -183,6 +192,7 @@ class BoundedContentFanoutTest : public ValkeySearchTest {
   std::unique_ptr<SearchParameters> restarted_;
   bool was_enabled_{false};
   long long default_min_bytes_{0};
+  std::string default_warmup_;
 };
 
 TEST_F(BoundedContentFanoutTest, CoveredWindowCompletesWithoutRestart) {
@@ -281,6 +291,26 @@ TEST_F(BoundedContentFanoutTest, FailedShardFailsWithoutRestart) {
   EXPECT_EQ(restarted_, nullptr);
   ASSERT_NE(completed_, nullptr);
   EXPECT_FALSE(completed_->search_result.status.ok());
+}
+
+TEST_F(BoundedContentFanoutTest, SingleRoundQueryLearnsWhereItsWinnersAre) {
+  // Still warming up, so not bounded: the query runs single-round, and its
+  // winners, all on shard a, are measured against the binomial limit of 8.
+  VMSDK_EXPECT_OK(
+      vmsdk::debug::ControlledSet("BoundedContentWarmupSamples", "8"));
+  auto search = MakeSearch(0, kLimit);
+  auto stats = FanoutStatistics::Instance().For(search->index_schema);
+  const uint64_t shape = QueryShapeKey(*search);
+  Start(std::move(search));
+  EXPECT_FALSE(searches_[0][0].request->has_content_limit());
+  Reply(0, ShardReply("a", kLimit, 100, kLimit));
+  Reply(1, ShardReply("b", kLimit, 50, kLimit));
+
+  ASSERT_NE(completed_, nullptr);
+  auto load = stats->winner_loads().Get(shape);
+  ASSERT_TRUE(load.has_value());
+  EXPECT_EQ(load->samples, 1u);
+  EXPECT_GT(load->scale, 1.0);  // 10 winners over a limit of 8.
 }
 
 TEST_F(BoundedContentFanoutTest, PlanningSkipsBoundsBeyondTheResultsCap) {

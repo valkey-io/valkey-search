@@ -143,14 +143,18 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
     # candidates; when a winner arrives without content the query is restarted
     # once with full content. Every reply must match the single-round fan-out.
 
-    def _bounded_set(self, value, clients=None, min_bytes=0):
+    def _bounded_set(self, value, clients=None, min_bytes=0, warmup=0):
         # The test documents are small: a content-size threshold of 0 bounds
-        # every eligible query, to exercise the bounded path itself.
+        # every eligible query, and no warm-up bounds it from its first run,
+        # to exercise the bounded path itself.
         for client in clients or self.get_all_primary_clients():
             assert client.config_set("search.fanout-bounded-content", value)
             assert client.config_set("search.fanout-content-min-bytes",
                                      str(min_bytes))
             assert client.config_set("search.info-developer-visible", "yes")
+            assert client.execute_command(
+                "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
+                "BoundedContentWarmupSamples", str(warmup)) == b"OK"
 
     def _bounded_counter(self, name):
         return sum(c.info("SEARCH")[f"search_{name}"]
@@ -325,13 +329,35 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
                 "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
                 "ForceServerQueueDepthExceeded", "no")
 
+    def test_bounded_content_aggregate_matches_single_round(self):
+        # FT.AGGREGATE shares the path: a pipeline that reads only the records
+        # up to its LIMIT is bounded, and replies as without bounding.
+        self._bounded_load("skew_hash", "skew_hash:")
+        coordinator = self.new_client_for_primary(0)
+        query = ["FT.AGGREGATE", "skew_hash", "@body:hello",
+                 "LOAD", "2", "@__key", "@body", "LIMIT", "0", "10"]
+        rows = lambda: sorted(map(str, coordinator.execute_command(*query)[1:]))
+        self._bounded_set("no")
+        expected = rows()
+        self._bounded_set("yes")
+        bounded = lambda: self._bounded_counter("bounded_content_queries")
+        before = bounded()
+        assert rows() == expected
+        assert bounded() > before
+
     def test_bounded_content_bounds_only_large_content(self):
         """A query is bounded only once its results, for what it returns, are
         seen to carry at least search.fanout-content-min-bytes of content."""
         self._bounded_load("sized_hash", "sized_hash:")
         coordinator = self.new_client_for_primary(0)
-        full = ["@body:hello", "LIMIT", "0", "10"]
-        small = full + ["RETURN", "1", "n"]
+        # KNN: distances compare across shards and the data is even, so the
+        # winners follow the slot shares and only the content size decides.
+        # (A text query's per-shard BM25 can concentrate its winners enough
+        # that bounding would not pay, which the winner load also decides.)
+        knn = ["*=>[KNN 10 @vec $q]", "PARAMS", "2", "q", _BOUNDED_QUERY_VEC,
+               "DIALECT", "2"]
+        full = knn
+        small = knn + ["RETURN", "1", "n"]
         bounded = lambda: self._bounded_counter("bounded_content_queries")
         # Enough queries for several to be sampled (1 in 16).
         run = lambda query: [bounded_rows(coordinator, "sized_hash", query)
@@ -344,7 +370,7 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
         assert bounded() == before
 
         # Between the two projections' sizes: only the full one is bounded.
-        self._bounded_set("yes", min_bytes=20)
+        self._bounded_set("yes", min_bytes=30)
         run(small)
         assert bounded() == before
         run(full)

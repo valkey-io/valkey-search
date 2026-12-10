@@ -25,17 +25,26 @@
 // shards is at most alpha). Small clusters get E_i close to K, where a second
 // round would cost more than it saves; large clusters get E_i close to K * p_i.
 //
+// Winners do not always follow the slots: shard-local scoring statistics and
+// uneven data can concentrate a query's winners on one shard. So each query
+// shape's observed winner load scales the limits up until a restart is needed
+// about as rarely as alpha intends (ObservedLoadEstimator).
+//
 // Whether to bound at all. The content a shard leaves out is what bounding
-// saves; a second round is what it may cost. Small content saves too little to
-// pay for that, so a query is bounded only when its index's results, for what
-// it returns, have been seen to carry enough content (ContentSizeGate).
+// saves; a restart, a full fan-out, is what it may cost. A query is bounded
+// only when its results, for what it returns, have been seen to carry enough
+// content (ContentSizeGate), its shape's winner load is known
+// (ObservedLoadGate), and the content moved, counting the restarts, is less
+// than the single-round path's (FanoutContentPlanner).
 //
 // This file is policy only: no I/O, unit-tested directly.
 
 #ifndef VALKEYSEARCH_SRC_QUERY_FANOUT_CONTENT_LIMIT_H_
 #define VALKEYSEARCH_SRC_QUERY_FANOUT_CONTENT_LIMIT_H_
 
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 
 #include "absl/container/inlined_vector.h"
@@ -77,6 +86,22 @@ class RefetchRateEstimator final : public ContentLimitEstimator {
   double target_refetch_rate_;
 };
 
+// Raises a base estimator's limits by the factor a query shape's winners have
+// been seen to need (WinnerLoadStats), capped at K and never below the base:
+// where winners concentrate on one shard, the limits grow until a restart is
+// needed about as rarely as the model intends.
+class ObservedLoadEstimator final : public ContentLimitEstimator {
+ public:
+  ObservedLoadEstimator(const ContentLimitEstimator &base, double scale)
+      : base_(base), scale_(scale) {}
+  void Estimate(const EstimateInput &input,
+                absl::Span<uint64_t> limits) const override;
+
+ private:
+  const ContentLimitEstimator &base_;
+  const double scale_;
+};
+
 // Decides whether bounding content can pay for a possible second round.
 class BoundingGate {
  public:
@@ -98,6 +123,30 @@ class ContentSizeGate final : public BoundingGate {
   const uint64_t min_content_bytes_;
 };
 
+// Bounds a query once its shape's winner load is known from at least
+// `min_samples` samples; 0 bounds every query.
+class ObservedLoadGate final : public BoundingGate {
+ public:
+  ObservedLoadGate(const WinnerLoadStats &stats, size_t min_samples)
+      : stats_(stats), min_samples_(min_samples) {}
+  bool ShouldBound(const SearchParameters &parameters) const override;
+
+ private:
+  const WinnerLoadStats &stats_;
+  const size_t min_samples_;
+};
+
+// Bounds a query only when every one of its gates does.
+class AllOfGates final : public BoundingGate {
+ public:
+  explicit AllOfGates(std::initializer_list<const BoundingGate *> gates)
+      : gates_(gates) {}
+  bool ShouldBound(const SearchParameters &parameters) const override;
+
+ private:
+  absl::InlinedVector<const BoundingGate *, 4> gates_;
+};
+
 using ShardLimits = absl::InlinedVector<uint64_t, 16>;
 
 struct BoundedContentPlan {
@@ -108,13 +157,16 @@ struct BoundedContentPlan {
 // Decides whether a fan-out bounds per-shard content, and with what limits.
 class FanoutContentPlanner {
  public:
+  // `restart_rate`: the fraction of bounded queries expected to restart, each
+  // costing a full fan-out.
   FanoutContentPlanner(const ContentLimitEstimator &estimator,
-                       const BoundingGate &gate)
-      : estimator_(estimator), gate_(gate) {}
+                       const BoundingGate &gate, double restart_rate = 0)
+      : estimator_(estimator), gate_(gate), restart_rate_(restart_rate) {}
 
   // A plan for fanning `parameters` out to `targets`, or nullopt when the
   // query takes the single-round path: it is not eligible, the gate does not
-  // bound it, or no shard's content limit would be below K.
+  // bound it, or it would not move less content than the single-round path,
+  // counting the restarts.
   std::optional<BoundedContentPlan> Plan(
       const SearchParameters &parameters,
       absl::Span<const vmsdk::cluster_map::NodeInfo> targets) const;
@@ -125,9 +177,15 @@ class FanoutContentPlanner {
   // K for an eligible query: KNN K, or LIMIT offset+count.
   static uint64_t CandidateLimit(const SearchParameters &parameters);
 
+  // `estimator`'s content limit for each of `targets`, from their slot shares.
+  static ShardLimits Estimate(
+      const ContentLimitEstimator &estimator, uint64_t candidate_limit,
+      absl::Span<const vmsdk::cluster_map::NodeInfo> targets);
+
  private:
   const ContentLimitEstimator &estimator_;
   const BoundingGate &gate_;
+  const double restart_rate_;
 };
 
 }  // namespace valkey_search::query::fanout

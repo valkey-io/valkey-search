@@ -216,6 +216,48 @@ TEST_F(FanoutContentPlannerTest, ContentSizeGateWithNoMinimumBoundsAll) {
   EXPECT_TRUE(ContentSizeGate(stats, 0).ShouldBound(parameters));
 }
 
+TEST_F(FanoutContentPlannerTest, NoPlanWhenRestartsWouldCostTheSaving) {
+  // 9 of 10 per shard saves 2 of 20 records; a 10% restart rate costs a full
+  // fan-out of 20 on 1 query in 10, as much again.
+  FixedEstimator estimator(9);
+  auto parameters = TextSearch(0, 10);
+  auto targets = Targets(2);
+  EXPECT_TRUE(FanoutContentPlanner(estimator, gate, /*restart_rate=*/0.05)
+                  .Plan(parameters, targets));
+  EXPECT_FALSE(FanoutContentPlanner(estimator, gate, /*restart_rate=*/0.1)
+                   .Plan(parameters, targets));
+}
+
+TEST_F(FanoutContentPlannerTest, ObservedLoadRaisesLimitsUpToK) {
+  FixedEstimator base(4);
+  std::vector<uint64_t> limits(2);
+  ObservedLoadEstimator(base, 1.0).Estimate({10, {}}, absl::MakeSpan(limits));
+  EXPECT_THAT(limits, Each(4));  // Unscaled: the base.
+  ObservedLoadEstimator(base, 1.6).Estimate({10, {}}, absl::MakeSpan(limits));
+  EXPECT_THAT(limits, Each(7));  // ceil(4 * 1.6)
+  ObservedLoadEstimator(base, 50).Estimate({10, {}}, absl::MakeSpan(limits));
+  EXPECT_THAT(limits, Each(10));  // Never past K.
+}
+
+TEST_F(FanoutContentPlannerTest, ObservedLoadGateWaitsForEnoughSamples) {
+  WinnerLoadStats stats;
+  auto parameters = TextSearch(0, 10);
+  const ObservedLoadGate load_gate(stats, /*min_samples=*/2);
+  EXPECT_FALSE(load_gate.ShouldBound(parameters));  // Never sampled.
+  stats.Record(QueryShapeKey(parameters), 1.0, 0.1);
+  EXPECT_FALSE(load_gate.ShouldBound(parameters));
+  stats.Record(QueryShapeKey(parameters), 1.0, 0.1);
+  EXPECT_TRUE(load_gate.ShouldBound(parameters));
+  EXPECT_TRUE(ObservedLoadGate(WinnerLoadStats(), 0).ShouldBound(parameters));
+}
+
+TEST_F(FanoutContentPlannerTest, AllOfGatesNeedsEveryGate) {
+  const FixedGate yes(true), no(false);
+  auto parameters = TextSearch(0, 10);
+  EXPECT_TRUE(AllOfGates({&yes, &yes}).ShouldBound(parameters));
+  EXPECT_FALSE(AllOfGates({&yes, &no}).ShouldBound(parameters));
+}
+
 TEST_F(FanoutContentPlannerTest, NoPlanForASingleTarget) {
   FixedEstimator estimator(1);
   auto parameters = TextSearch(0, 10);

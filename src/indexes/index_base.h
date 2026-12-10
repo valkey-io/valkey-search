@@ -116,7 +116,8 @@ class IndexBase {
 
   virtual void OnSwapDB(int new_db_num) {}
 
-  // MigrateSome() must run in the schema's write phase.
+  // MigrateSome() must run in the schema's write phase. It moves up to `n`
+  // entries in one table, so each old table is freed as soon as it can be.
   virtual bool NeedsMigration() const { return false; }
   virtual void MigrateSome(size_t n) {}
   // Lets the owning schema queue this index for migration at most once.

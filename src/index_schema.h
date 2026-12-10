@@ -544,10 +544,12 @@ class IndexSchema : public KeyspaceEventSubscription,
   IndexKeyInfoMap index_key_info_ ABSL_GUARDED_BY(mutated_records_mutex_);
 
   // Callable from any thread; the request is served by server cron.
-  void RequestHugeMapMigration();
+  // `to_front` continues a migration ahead of the other queued work.
+  void RequestHugeMapMigration(bool to_front = false);
   void MigrateHugeMaps(size_t n);
   bool IndexKeyInfoNeedsMigration() const ABSL_NO_THREAD_SAFETY_ANALYSIS;
-  void RequestIndexMigration(const std::shared_ptr<indexes::IndexBase> &index)
+  void RequestIndexMigration(const std::shared_ptr<indexes::IndexBase> &index,
+                             bool to_front = false)
       ABSL_LOCKS_EXCLUDED(migrating_indexes_mutex_);
   void MigrateWriterMaps(size_t n)
       ABSL_LOCKS_EXCLUDED(migrating_indexes_mutex_);

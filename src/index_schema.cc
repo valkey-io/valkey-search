@@ -13,11 +13,9 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -85,22 +83,6 @@ std::deque<std::weak_ptr<IndexSchema>> &HugeMapMigrationRequests()
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(huge_map_migration_mutex) {
   static auto *requests = new std::deque<std::weak_ptr<IndexSchema>>();
   return *requests;
-}
-// Smallest share of a batch given to one queued schema or index.
-constexpr size_t kMinHugeMapMigrateShare{256};
-
-// Returns the share each served item moves and how many of `waiting` to serve.
-std::pair<size_t, size_t> SplitMigrationBatch(size_t n, size_t waiting) {
-  size_t share = std::max(n / waiting, std::min(n, kMinHugeMapMigrateShare));
-  return {share, std::min(waiting, n / share)};
-}
-
-template <typename T>
-std::vector<T> TakeFront(std::deque<T> &queue, size_t count) {
-  std::vector<T> taken(std::make_move_iterator(queue.begin()),
-                       std::make_move_iterator(queue.begin() + count));
-  queue.erase(queue.begin(), queue.begin() + count);
-  return taken;
 }
 }  // namespace
 
@@ -1207,7 +1189,7 @@ void IndexSchema::BackfillScanCallback(ValkeyModuleCtx *ctx,
 CONTROLLED_BOOLEAN(StopBackfill, false);
 CONTROLLED_BOOLEAN(ForceRDBLoadFailure, false);
 
-void IndexSchema::RequestHugeMapMigration() {
+void IndexSchema::RequestHugeMapMigration(bool to_front) {
   // Pairs with the fence in MigrateWriterMaps().
   std::atomic_thread_fence(std::memory_order_seq_cst);
   if (huge_map_migration_requested_.load() ||
@@ -1215,27 +1197,28 @@ void IndexSchema::RequestHugeMapMigration() {
     return;
   }
   absl::MutexLock lock(&huge_map_migration_mutex);
-  HugeMapMigrationRequests().push_back(GetWeakPtr());
+  auto &requests = HugeMapMigrationRequests();
+  if (to_front) {
+    requests.push_front(GetWeakPtr());
+  } else {
+    requests.push_back(GetWeakPtr());
+  }
 }
 
 void IndexSchema::MigrateRequestedHugeMaps(size_t n) {
-  // `n` caps the tick: the served schemas split it, and the rest wait.
-  std::vector<std::weak_ptr<IndexSchema>> served;
-  size_t share;
+  // Only the front schema is served. It requeues at the front while it has
+  // work left, so schemas free their old tables one at a time.
+  std::shared_ptr<IndexSchema> index_schema;
   {
     absl::MutexLock lock(&huge_map_migration_mutex);
     auto &requests = HugeMapMigrationRequests();
-    if (n == 0 || requests.empty()) {
-      return;
+    while (!index_schema && !requests.empty()) {
+      index_schema = requests.front().lock();
+      requests.pop_front();
     }
-    size_t count;
-    std::tie(share, count) = SplitMigrationBatch(n, requests.size());
-    served = TakeFront(requests, count);
   }
-  for (const auto &weak_index_schema : served) {
-    if (auto index_schema = weak_index_schema.lock()) {
-      index_schema->MigrateHugeMaps(share);
-    }
+  if (index_schema) {
+    index_schema->MigrateHugeMaps(n);
   }
 }
 
@@ -1245,7 +1228,7 @@ void IndexSchema::MigrateHugeMaps(size_t n) {
   if (db_key_info.NeedsMigration()) {
     db_key_info.MigrateSome(n);
     if (db_key_info.NeedsMigration()) {
-      RequestHugeMapMigration();
+      RequestHugeMapMigration(/*to_front=*/true);
     }
   }
   if (writer_migration_scheduled_.exchange(true)) {
@@ -1270,57 +1253,57 @@ bool IndexSchema::IndexKeyInfoNeedsMigration() const {
 }
 
 void IndexSchema::RequestIndexMigration(
-    const std::shared_ptr<indexes::IndexBase> &index) {
+    const std::shared_ptr<indexes::IndexBase> &index, bool to_front) {
   // Same pairing as in RequestHugeMapMigration().
   std::atomic_thread_fence(std::memory_order_seq_cst);
   if (index->MarkMigrationRequested()) {
     absl::MutexLock lock(&migrating_indexes_mutex_);
-    migrating_indexes_.push_back(index);
+    if (to_front) {
+      migrating_indexes_.push_front(index);
+    } else {
+      migrating_indexes_.push_back(index);
+    }
   }
 }
 
 void IndexSchema::MigrateWriterMaps(size_t n) {
-  // The served indexes split the schema's share `n`, and the rest stay queued.
-  std::vector<std::shared_ptr<indexes::IndexBase>> indexes;
-  size_t share = n;
-  {
+  // Migrates one table: index_key_info_ first, then the front index, which
+  // requeues at the front while it has work left.
+  const bool key_info = IndexKeyInfoNeedsMigration();
+  std::shared_ptr<indexes::IndexBase> index;
+  if (!key_info) {
     absl::MutexLock lock(&migrating_indexes_mutex_);
     if (!migrating_indexes_.empty()) {
-      size_t count;
-      std::tie(share, count) =
-          SplitMigrationBatch(n, migrating_indexes_.size());
-      indexes = TakeFront(migrating_indexes_, count);
+      index = std::move(migrating_indexes_.front());
+      migrating_indexes_.pop_front();
     }
   }
-  if (!is_destructing_ && (IndexKeyInfoNeedsMigration() || !indexes.empty())) {
+  if (!is_destructing_ && (key_info || index)) {
     vmsdk::WriterMutexLock lock(&time_sliced_mutex_);
-    {
+    if (key_info) {
       absl::MutexLock records_lock(&mutated_records_mutex_);
-      index_key_info_.MigrateSome(share);
-    }
-    for (const auto &index : indexes) {
-      index->MigrateSome(share);
+      index_key_info_.MigrateSome(n);
+    } else {
+      index->MigrateSome(n);
     }
   }
   writer_migration_scheduled_.store(false);
-  for (const auto &index : indexes) {
+  if (index) {
     index->ClearMigrationRequested();
   }
   // Pairs with the fences in the Request*Migration() functions.
   std::atomic_thread_fence(std::memory_order_seq_cst);
-  for (const auto &index : indexes) {
-    if (index->NeedsMigration()) {
-      RequestIndexMigration(index);
-    }
+  if (index && index->NeedsMigration()) {
+    RequestIndexMigration(index, /*to_front=*/true);
   }
-  // Also covers indexes left queued above or queued by writers since.
+  // Also covers indexes still queued or queued by writers since.
   bool indexes_pending;
   {
     absl::MutexLock lock(&migrating_indexes_mutex_);
     indexes_pending = !migrating_indexes_.empty();
   }
   if (!is_destructing_ && (indexes_pending || IndexKeyInfoNeedsMigration())) {
-    RequestHugeMapMigration();
+    RequestHugeMapMigration(/*to_front=*/true);
   }
 }
 

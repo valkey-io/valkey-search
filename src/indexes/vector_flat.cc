@@ -234,7 +234,10 @@ absl::Status VectorFlat<T>::RemoveRecordImpl(uint64_t internal_id) {
 
 template <typename T>
 void VectorFlat<T>::MigrateSome(size_t n) {
-  this->VectorBase::MigrateSome(n);
+  if (this->VectorBase::NeedsMigration()) {
+    this->VectorBase::MigrateSome(n);
+    return;
+  }
   absl::ReaderMutexLock lock(&resize_mutex_);
   algo_->MigrateSome(n);
 }

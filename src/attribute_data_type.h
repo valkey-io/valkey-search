@@ -65,9 +65,8 @@ class AttributeDataType {
       ValkeyModuleCtx *ctx, ValkeyModuleKey *open_key, absl::string_view key,
       absl::string_view identifier) const = 0;
   virtual int GetValkeyEventTypes() const {
-    // SET can replace a tracked HASH or JSON key without a delete event.
     return VALKEYMODULE_NOTIFY_GENERIC | VALKEYMODULE_NOTIFY_EXPIRED |
-           VALKEYMODULE_NOTIFY_EVICTED | VALKEYMODULE_NOTIFY_STRING;
+           VALKEYMODULE_NOTIFY_EVICTED;
   };
   virtual absl::StatusOr<RecordsMap> FetchAllAttributes(
       ValkeyModuleCtx *ctx, const std::optional<std::string> &vector_identifier,
@@ -83,11 +82,15 @@ class AttributeDataType {
 
 class HashAttributeDataType : public AttributeDataType {
  public:
+  explicit HashAttributeDataType(bool has_sparse = false)
+      : has_sparse_(has_sparse) {}
+
   absl::StatusOr<vmsdk::UniqueValkeyString> GetAttribute(
       ValkeyModuleCtx *ctx, ValkeyModuleKey *open_key, absl::string_view key,
       absl::string_view identifier) const override;
   inline int GetValkeyEventTypes() const override {
-    return VALKEYMODULE_NOTIFY_HASH | AttributeDataType::GetValkeyEventTypes();
+    return VALKEYMODULE_NOTIFY_HASH | AttributeDataType::GetValkeyEventTypes() |
+           (has_sparse_ ? VALKEYMODULE_NOTIFY_STRING : 0);
   }
 
   inline data_model::AttributeDataType ToProto() const override {
@@ -104,6 +107,7 @@ class HashAttributeDataType : public AttributeDataType {
   bool AttributesProvidedAsString() const override { return false; }
 
  private:
+  bool has_sparse_;
   RecordsMap FetchAllFields(
       ValkeyModuleKey *open_key,
       const absl::flat_hash_set<absl::string_view> &identifiers) const;

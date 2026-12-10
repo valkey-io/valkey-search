@@ -265,7 +265,10 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
   std::unique_ptr<AttributeDataType> attribute_data_type;
   switch (index_schema_proto.attribute_data_type()) {
     case data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH:
-      attribute_data_type = std::make_unique<HashAttributeDataType>();
+      attribute_data_type = std::make_unique<HashAttributeDataType>(std::any_of(
+          index_schema_proto.attributes().begin(),
+          index_schema_proto.attributes().end(),
+          [](const auto &attr) { return attr.index().has_sparse_index(); }));
       break;
     case data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_JSON:
       if (!IsJsonModuleSupported(ctx)) {
@@ -609,6 +612,12 @@ void IndexSchema::OnKeyspaceNotification(ValkeyModuleCtx *ctx, int type,
                                          const char *event,
                                          ValkeyModuleString *key) {
   if (ABSL_PREDICT_FALSE(!IsInCurrentDB(ctx))) {
+    return;
+  }
+  // SET (including MSET) can replace an indexed HASH without a DEL.
+  // Other string writes cannot overwrite a HASH.
+  if ((type & VALKEYMODULE_NOTIFY_STRING) &&
+      absl::string_view(event) != "set") {
     return;
   }
   ProcessKeyspaceNotification(ctx, key, false);
@@ -1080,6 +1089,8 @@ MutationSequenceNumber IndexSchema::UpdateDbInfoKey(
 
     const auto &attr_pos = res.value();
     size_t data_len = mutated_attr.second.GetLength();
+    max_observed_attribute_bytes_ =
+        std::max(max_observed_attribute_bytes_, data_len);
     if (!mutated_attr.second.IsNull()) {
       attr_info_vec.emplace_back(attr_pos, data_len);
     }

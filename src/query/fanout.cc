@@ -504,10 +504,12 @@ absl::Status PerformSearchFanoutAsync(
 class LocalMultiArmGate {
  public:
   explicit LocalMultiArmGate(
-      std::vector<std::shared_ptr<SearchPartitionResultsTracker>> trackers)
+      std::vector<std::shared_ptr<SearchPartitionResultsTracker>> trackers,
+      bool consistent)
       : trackers_(std::move(trackers)),
         arms_(trackers_.size()),
-        remaining_(trackers_.size()) {}
+        remaining_(trackers_.size()),
+        consistent_(consistent) {}
 
   // `arm` is null for an arm that never ran.
   void Report(size_t arm_index, std::unique_ptr<SearchParameters> arm,
@@ -518,7 +520,7 @@ class LocalMultiArmGate {
     absl::Status first_error;
     {
       absl::MutexLock lock(&mutex_);
-      if (!status.ok() && first_error_.ok()) {
+      if (PreferArmError(first_error_.code(), status.code(), consistent_)) {
         first_error_ = status;
       }
       arms_[arm_index] = std::move(arm);
@@ -557,6 +559,7 @@ class LocalMultiArmGate {
   std::vector<std::unique_ptr<SearchParameters>> arms_ ABSL_GUARDED_BY(mutex_);
   size_t remaining_ ABSL_GUARDED_BY(mutex_);
   absl::Status first_error_ ABSL_GUARDED_BY(mutex_);
+  const bool consistent_;
 };
 
 // A local multi-arm search arm; reports to the gate, not its tracker.
@@ -804,7 +807,8 @@ absl::Status PerformMultiSearchFanoutAsync(
   if (has_local_target) {
     // Every arm must be accounted for, so nothing in this loop returns early.
     // A failed arm is reported to the gate, so it still counts down.
-    auto gate = std::make_shared<LocalMultiArmGate>(per_arm_trackers);
+    auto gate = std::make_shared<LocalMultiArmGate>(
+        per_arm_trackers, arm_requests.front()->enable_consistency());
     for (size_t i = 0; i < num_arms; ++i) {
       auto local_parameters = std::make_unique<LocalMultiArmResponder>();
       auto convert = coordinator::GRPCSearchRequestToParameters(

@@ -814,6 +814,9 @@ void EvaluatePrefilteredKeys(
     entries_fetchers.pop();
     auto iterator = fetcher->Begin();
     while (!iterator->Done()) {
+      if (parameters.cancellation_token.IsCancelled()) {
+        return;
+      }
       const auto &key = **iterator;
       // 1. Skip if already processed (only if dedup is needed)
       if (needs_dedup && result_keys.contains(key->Str().data())) {
@@ -844,9 +847,6 @@ void EvaluatePrefilteredKeys(
         }
       }
       iterator->Next();
-      if (parameters.cancellation_token.IsCancelled()) {
-        return;
-      }
     }
   }
 }
@@ -1911,7 +1911,11 @@ absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
           sparse->PreferPrefilter(parameters.sparse_query,
                                   parameters.inkeys->size(), &cancellation));
       if (use_prefilter) {
+        candidates.reserve(parameters.inkeys->size());
         for (const auto &key : *parameters.inkeys) {
+          if (cancellation.IsCancelled()) {
+            return absl::DeadlineExceededError("Sparse prefilter cancelled");
+          }
           candidates.push_back(StringInternStore::Intern(key));
         }
       }

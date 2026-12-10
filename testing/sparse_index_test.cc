@@ -71,6 +71,43 @@ TEST_F(SparseIndexTest, RejectsMalformedValuesIncludingUnderFastMath) {
   EXPECT_TRUE(Sparse::Decode(Encode({{1, 0}}))->empty());
 }
 
+// Invalid duplicate inserts must not turn a tracked key into an untracked one.
+TEST_F(SparseIndexTest, DuplicateAddPreservesMembership) {
+  ASSERT_TRUE(Add("a", Encode({{1, 2}})).ok());
+  EXPECT_TRUE(absl::IsAlreadyExists(Add("a", "bad").status()));
+  EXPECT_TRUE(absl::IsAlreadyExists(Add("a", Encode({{1, 0}})).status()));
+  EXPECT_EQ(index.GetTrackedKeyCount(), 1);
+  EXPECT_EQ(index.GetUnTrackedKeyCount(), 0);
+  EXPECT_EQ(Search(Encode({{1, 1}}))->front().distance, -2);
+}
+
+// Check the bit pattern because equality does not distinguish signed zeros.
+TEST_F(SparseIndexTest, CancellationAndUnderflowProducePositiveZero) {
+  const auto query = Sparse::Decode(Encode({{1, 1}, {2, 1}}));
+  auto distance = Sparse::RecomputeDistance(Encode({{1, 2}, {2, -2}}), *query);
+  ASSERT_TRUE(distance.ok());
+  EXPECT_EQ(std::bit_cast<uint32_t>(*distance), 0u);
+  distance = Sparse::RecomputeDistance(Encode({{1, 1e-30f}}), {{1, 1e-30f}});
+  ASSERT_TRUE(distance.ok());
+  EXPECT_EQ(std::bit_cast<uint32_t>(*distance), 0u);
+}
+
+// Invalid tails win over prefix overflow, and long scans honor cancellation.
+TEST_F(SparseIndexTest, StreamingRescoreValidatesTailAndPolls) {
+  auto record = Encode({{1, 3e38f}});
+  for (uint32_t dim = 2; dim < 10000; ++dim) {
+    record += Encode({{dim, 0}});
+  }
+  auto token = Budget(2);
+  EXPECT_TRUE(absl::IsDeadlineExceeded(
+      Sparse::RecomputeDistance(record, {{1, 2}}, &token).status()));
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      Sparse::RecomputeDistance(record, {{1, 2}}).status()));
+  record += Encode({{1, 1}});
+  EXPECT_TRUE(
+      absl::IsNotFound(Sparse::RecomputeDistance(record, {{1, 2}}).status()));
+}
+
 // Checks signed ranking and ties, then verifies replacement and invalidation.
 TEST_F(SparseIndexTest, SignedDotProductsTiesFilterAndUpdates) {
   ASSERT_EQ(*Add("a", Encode({{1, -2}, {5, 1}})), RecordResult::kAdded);

@@ -474,11 +474,11 @@ absl::Status RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
         continue;
       }
       if (can_recompute_distance) {
-        auto distance =
-            query::RecomputeKnnDistance(attribute_data_type, records, *arm,
-                                        *vector_identifier[i], vector_index);
+        auto distance = query::RecomputeKnnDistance(
+            attribute_data_type, records, *arm, *vector_identifier[i],
+            vector_index, n.external_id);
         if (!distance.ok()) {
-          if (sparse && absl::IsInvalidArgument(distance.status())) {
+          if (sparse && !absl::IsNotFound(distance.status())) {
             return distance.status();
           }
           // Missing or unusable current vector: no current distance.
@@ -626,7 +626,16 @@ class ArmGate : public query::SearchParameters {
   }
 
  private:
-  void DoComplete(std::unique_ptr<query::SearchParameters> /*self*/) {
+  void DoComplete(std::unique_ptr<query::SearchParameters> self) {
+    for (auto &owner : envelope->retained_arm_owners) {
+      auto *arm = dynamic_cast<MultiArmShim *>(owner.get());
+      if (arm && arm->arm_index < envelope->per_arm_results.size() &&
+          DeferSparseRescore(
+              self, *arm,
+              envelope->per_arm_results[arm->arm_index].neighbors)) {
+        return;
+      }
+    }
     auto env = std::move(envelope);
     if (search_result.status.ok()) {
       search_result.status = RevalidateArmsBeforeFusion(*env);

@@ -367,6 +367,12 @@ class IndexSchema : public KeyspaceEventSubscription,
 
   size_t GetDbKeyInfoSize() const { return db_key_info_.Get().size(); }
 
+  // Main thread only. A high-water mark lets sparse replies skip a second
+  // pass over the hits on schemas that have only seen small attributes.
+  size_t MaxObservedAttributeBytes() const {
+    return max_observed_attribute_bytes_;
+  }
+
   // Same as GetDbMutationSequenceNumber, for callers that may legitimately ask
   // about a key the index no longer tracks: a mutation that deleted the key
   // erases its entry, and asking about one of those is a question, not a bug.
@@ -543,6 +549,7 @@ class IndexSchema : public KeyspaceEventSubscription,
   std::atomic<bool> is_destructing_{false};
   mutable absl::Mutex mutated_records_mutex_;
 
+  size_t max_observed_attribute_bytes_{0};
   MutationSequenceNumber schema_mutation_sequence_number_{0};
   vmsdk::MainThreadAccessGuard<vmsdk::HugeFlatHashMap<Key, DbKeyInfo>>
       db_key_info_;  // Mainthread.

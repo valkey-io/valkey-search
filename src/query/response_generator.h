@@ -71,7 +71,7 @@ FilterVerification VerifyFilter(
 absl::StatusOr<float> RecomputeKnnDistance(
     const AttributeDataType &data_type, const RecordsMap &records,
     const SearchParameters &parameters, absl::string_view identifier,
-    const indexes::VectorBase *dense_index);
+    const indexes::VectorBase *dense_index, const InternedStringPtr &key);
 
 // Adds all local content for neighbors to the list of neighbors.
 // Skipping neighbors if one of the following:

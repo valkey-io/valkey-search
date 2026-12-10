@@ -30,6 +30,9 @@ class Sparse : public IndexBase {
 
   // Shared by every sparse arm of one command, including repeated PARAMS.
   static constexpr size_t kMaxQueryBytes = 64 * 1024;
+  // Bound inline rescoring to at most one query budget of input pairs.
+  // This is a scheduling threshold, not an ingestion limit.
+  static constexpr size_t kMaxInlineRecordBytes = kMaxQueryBytes;
   // Checks pair framing and charges the payload against the remaining budget.
   static absl::Status CheckQuerySize(absl::string_view blob, size_t &remaining);
 
@@ -39,7 +42,8 @@ class Sparse : public IndexBase {
   // Re-scores a HASH value after a concurrent mutation, without reading index
   // state. A document with no overlap is no longer a sparse search candidate.
   static absl::StatusOr<float> RecomputeDistance(
-      absl::string_view record, const std::vector<Entry> &query);
+      absl::string_view record, const std::vector<Entry> &query,
+      cancel::Token *cancel = nullptr);
 
   absl::StatusOr<RecordResult> AddRecord(const InternedStringPtr &key,
                                          AttributeData &&data) override;

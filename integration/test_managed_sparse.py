@@ -58,6 +58,50 @@ class TestManagedSparse(ValkeySearchTestCaseBase):
             "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2",
         )
 
+    def test_sparse_return_and_aggregate(self):
+        """Both projections preserve the raw value, including embedded NULs."""
+        c = self.server.get_new_client()
+        self.setup_index(c)
+        blob = sparse([(0, 3), (9, -2)])
+        c.hset("doc:a", "s", blob)
+        q = sparse([(9, 2)])
+        waiters.wait_for_true(lambda: search(c, q) == [(b"doc:a", 4)])
+        knn = "*=>[KNN 1 @s $q AS d]"
+        params = ["PARAMS", 2, "q", q, "DIALECT", 2]
+        assert c.execute_command("FT.SEARCH", "idx", knn, "RETURN", 1, "s",
+                                 *params) == [1, b"doc:a", [b"s", blob]]
+        result = c.execute_command("FT.AGGREGATE", "idx", knn, "LOAD", 2,
+                                   "@s", "@d", *params)
+        assert result[0] == 1
+        row = dict(zip(result[1][::2], result[1][1::2]))
+        assert row[b"s"] == blob
+        assert float(row[b"d"]) == 4
+
+    @pytest.mark.parametrize("method", ["LINEAR", "FUNCTION"])
+    def test_sparse_fusion_similarity(self, method):
+        """Fusion consumes signed inner products, independent of KNN distance."""
+        c = self.server.get_new_client()
+        self.setup_index(c)
+        for key, weight in [("doc:a", 3), ("doc:b", -2)]:
+            c.hset(key, "s", sparse([(1, weight)]))
+        q = sparse([(1, 2)])
+        waiters.wait_for_true(lambda: len(search(c, q)) == 2)
+        combine = (["LINEAR", 6, "ALPHA", "0", "BETA", "1",
+                    "YIELD_SCORE_AS", "h"] if method == "LINEAR" else
+                   ["FUNCTION", 4, "EXPR", "@sparse_score + 1", "YIELD_SCORE_AS", "h"])
+        result = c.execute_command(
+            "FT.HYBRID", "idx",
+            "SEARCH", "*", "YIELD_SCORE_AS", "text_score",
+            "VSIM", "@s", "$q", "KNN", 2, "K", 2, "YIELD_SCORE_AS", "sparse_score",
+            "COMBINE", *combine, "LOAD", 1, "@__key", "PARAMS", 2, "q", q)
+        rows = [dict(zip(r[::2], r[1::2])) for r in result[1:]]
+        assert [r[b"__key"] for r in rows] == [b"doc:a", b"doc:b"]
+        assert [float(r[b"sparse_score"]) for r in rows] == [6, -4]
+        if method == "FUNCTION":
+            assert [float(r[b"h"]) for r in rows] == [7, -3]
+        else:
+            assert [float(r[b"h"]) for r in rows] == [6, -4]
+
     def test_sparse_vector_metrics(self):
         """INFO counts sparse fields and their ingestion alongside dense vectors."""
         client = self.server.get_new_client()

@@ -23,6 +23,14 @@ old vector, HDEL removes the field, DEL/expiry removes its postings. Invalid
 values follow the existing invalid-field policy. Schema metadata is persisted;
 postings are rebuilt from the HASH values during RDB loading, like TAG/NUMERIC.
 
+If a retained document changes before the reply, the shard rechecks its score.
+For replacements larger than 64 KiB, a reader validates and scores the
+retained value, then the main thread verifies the mutation sequence before
+using it. A synchronous query (for example inside a Lua script) cannot yield
+to a reader. If it encounters such a concurrent replacement, it returns
+`Sparse record changed during scoring; retry`. Unchanged large records use
+the normal posting lists.
+
 Filtered searches choose between scoring matching forward vectors and
 accumulating the union of query posting lists. The planner compares the
 filter cardinality estimate times the mean document/query vector lengths

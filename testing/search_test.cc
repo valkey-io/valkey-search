@@ -549,6 +549,23 @@ std::shared_ptr<MockIndexSchema> CreateIndexSchemaWithMultipleAttributes(
   return index_schema;
 }
 
+// Both the local and remote gates must be independent of completion order.
+TEST(MultiArmErrorTest, FatalErrorsTakePrecedenceOverTransientFailures) {
+  using Code = absl::StatusCode;
+  for (auto transient : {Code::kDeadlineExceeded, Code::kResourceExhausted}) {
+    EXPECT_TRUE(
+        query::PreferArmError(transient, Code::kInvalidArgument, false));
+    EXPECT_FALSE(
+        query::PreferArmError(Code::kInvalidArgument, transient, false));
+    EXPECT_TRUE(
+        query::PreferArmError(transient, Code::kFailedPrecondition, true));
+    EXPECT_FALSE(
+        query::PreferArmError(Code::kFailedPrecondition, transient, true));
+    EXPECT_FALSE(
+        query::PreferArmError(transient, Code::kFailedPrecondition, false));
+  }
+}
+
 // An empty key restriction cannot bypass a sparse request's expired deadline.
 TEST_F(ValkeySearchTest, CancelledSparseDecodePrecedesEmptyInkeys) {
   auto schema = CreateIndexSchema(kIndexSchemaName).value();

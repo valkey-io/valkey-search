@@ -418,7 +418,7 @@ void FileSortByContent(RecordsMap &content, SortByContent sortby_content) {
 absl::StatusOr<float> RecomputeKnnDistance(
     const AttributeDataType &data_type, const RecordsMap &records,
     const SearchParameters &parameters, absl::string_view identifier,
-    const indexes::VectorBase *dense_index) {
+    const indexes::VectorBase *dense_index, const InternedStringPtr &key) {
   if (dense_index != nullptr) {
     return dense_index->RecomputeDistance(data_type, records, parameters.query);
   }
@@ -430,8 +430,21 @@ absl::StatusOr<float> RecomputeKnnDistance(
   // the decoded query. Remote hits have already been checked on their shard.
   const auto &executed =
       parameters.local_responder_ ? *parameters.local_responder_ : parameters;
-  return indexes::Sparse::RecomputeDistance(
-      vmsdk::ToStringView(it->second.value.get()), executed.sparse_query);
+  auto bytes = vmsdk::ToStringView(it->second.value.get());
+  if (bytes.size() > indexes::Sparse::kMaxInlineRecordBytes) {
+    if (executed.sparse_rescores) {
+      auto cached = executed.sparse_rescores->find(key);
+      if (cached != executed.sparse_rescores->end() &&
+          cached->second.sequence ==
+              parameters.index_schema->TryGetDbMutationSequenceNumber(key)) {
+        return cached->second.distance;
+      }
+    }
+    // A synchronous caller cannot yield to the reader pool. Never scan an
+    // unbounded value on the event loop or return a score for a stale version.
+    return absl::AbortedError("Sparse record changed during scoring; retry");
+  }
+  return indexes::Sparse::RecomputeDistance(bytes, executed.sparse_query);
 }
 
 // The distance from the query to the vector this document holds now, or an
@@ -444,15 +457,15 @@ absl::StatusOr<float> RecomputeKnnDistance(
 // per row through every KNN reply that names its columns.
 absl::StatusOr<float> RecomputeCurrentDistance(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
-    const query::SearchParameters &parameters, absl::string_view key,
+    const query::SearchParameters &parameters, const InternedStringPtr &key,
     const std::string &vector_identifier, const RecordsMap &fetched,
     const indexes::VectorBase *vector_index) {
   if (fetched.contains(vector_identifier)) {
     return RecomputeKnnDistance(attribute_data_type, fetched, parameters,
-                                vector_identifier, vector_index);
+                                vector_identifier, vector_index, key);
   }
   vmsdk::ValkeySelectDbGuard select_db_guard(ctx, parameters.db_num);
-  auto key_str = vmsdk::MakeUniqueValkeyString(key);
+  auto key_str = vmsdk::MakeUniqueValkeyString(key->Str());
   auto key_obj = vmsdk::MakeUniqueValkeyOpenKey(
       ctx, key_str.get(), VALKEYMODULE_OPEN_KEY_NOEXPIRE | VALKEYMODULE_READ);
   if (!key_obj) {
@@ -467,11 +480,11 @@ absl::StatusOr<float> RecomputeCurrentDistance(
   // which outlives the fetch.
   absl::flat_hash_set<absl::string_view> want;
   want.insert(vector_identifier);
-  VMSDK_ASSIGN_OR_RETURN(auto records,
-                         attribute_data_type.FetchAllAttributes(
-                             ctx, vector_identifier, key_obj.get(), key, want));
+  VMSDK_ASSIGN_OR_RETURN(auto records, attribute_data_type.FetchAllAttributes(
+                                           ctx, vector_identifier,
+                                           key_obj.get(), key->Str(), want));
   return RecomputeKnnDistance(attribute_data_type, records, parameters,
-                              vector_identifier, vector_index);
+                              vector_identifier, vector_index, key);
 }
 
 // Adds all local content for neighbors to the list of neighbors.
@@ -574,10 +587,10 @@ absl::Status ProcessNeighborsForReply(
       }
       if (*db_seq != neighbor.sequence_number) {
         auto distance = RecomputeCurrentDistance(
-            ctx, attribute_data_type, parameters, neighbor.external_id->Str(),
+            ctx, attribute_data_type, parameters, neighbor.external_id,
             *vector_identifier, content.value(), vector_index);
         if (!distance.ok()) {
-          if (sparse_index && absl::IsInvalidArgument(distance.status())) {
+          if (sparse_index && !absl::IsNotFound(distance.status())) {
             return distance.status();
           }
           continue;

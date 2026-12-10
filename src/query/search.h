@@ -253,6 +253,12 @@ struct SearchParameters {
   // rescoring documents mutated before reply.
   std::vector<indexes::Sparse::Entry> sparse_query;
   bool is_sparse_query{false};
+  // Allocated only for retained hits overwritten with large sparse values.
+  struct SparseRescore {
+    MutationSequenceNumber sequence{0};
+    absl::StatusOr<float> distance;
+  };
+  std::unique_ptr<InternedStringHashMap<SparseRescore>> sparse_rescores;
   uint32_t dialect{kDialect};
   uint32_t db_num_{0};
   bool local_only{false};
@@ -448,6 +454,22 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode);
 absl::Status SearchAsync(std::unique_ptr<SearchParameters> parameters,
                          vmsdk::ThreadPool *thread_pool,
                          SearchMode search_mode);
+
+// All arms on a shard share one status. A recoverable failure must not mask
+// an invalid ranking or a required consistency check, in either callback order.
+inline bool PreferArmError(absl::StatusCode current, absl::StatusCode next,
+                           bool consistent) {
+  auto priority = [consistent](absl::StatusCode code) {
+    if (consistent && code == absl::StatusCode::kFailedPrecondition) {
+      return 3;
+    }
+    if (code == absl::StatusCode::kInvalidArgument) {
+      return 2;
+    }
+    return code == absl::StatusCode::kOk ? 0 : 1;
+  };
+  return priority(next) > priority(current);
+}
 
 // Test-only: returns an error if arm `arm_index` is forced to fail, else OK.
 absl::Status ForcedMultiArmFailure(size_t arm_index);

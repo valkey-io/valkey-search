@@ -1,5 +1,4 @@
 """Check the optimized path against exhaustive filtered signed dot products."""
-import struct
 
 from test_managed_sparse import sparse, search
 from valkey_search_test_case import ValkeySearchTestCaseBase

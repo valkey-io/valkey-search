@@ -30,7 +30,8 @@ absl::StatusOr<float> Distance(double dot) {
       dot < -std::numeric_limits<float>::max()) {
     return absl::InvalidArgumentError("Sparse dot product exceeds FLOAT32");
   }
-  return -static_cast<float>(dot);
+  const float distance = -static_cast<float>(dot);
+  return distance == 0.0f ? 0.0f : distance;
 }
 
 // Both inputs are ordered by dimension; preserve the unfiltered summation
@@ -57,34 +58,18 @@ absl::StatusOr<std::optional<double>> Dot(
   }
   return overlap ? std::optional<double>(sum) : std::nullopt;
 }
-}  // namespace
-
-// Charges one arm against the command budget before copying or decoding it.
-// Rejects truncated pairs in constant time; Decode validates their contents.
-absl::Status Sparse::CheckQuerySize(absl::string_view blob, size_t &remaining) {
-  if (blob.size() > remaining) {
-    return absl::InvalidArgumentError(
-        "SPARSE query exceeds the 64 KiB command limit");
-  }
-  if (blob.size() % 8 != 0) {
-    return absl::InvalidArgumentError("SPARSE requires uint32/FLOAT32 pairs");
-  }
-  remaining -= blob.size();
-  return absl::OkStatus();
-}
 
 // Decodes strictly increasing dimensions, omits zero weights, and polls the
 // deadline every 256 pairs. Bit checks reject NaN/Inf even under fast-math.
-absl::StatusOr<std::vector<Sparse::Entry>> Sparse::Decode(
-    absl::string_view blob, cancel::Token *cancel) {
+template <typename Visitor>
+absl::Status VisitPairs(absl::string_view blob, cancel::Token *cancel,
+                        Visitor visit) {
   if (blob.size() % 8 != 0) {
     return absl::InvalidArgumentError("SPARSE requires uint32/FLOAT32 pairs");
   }
   if (cancel && cancel->IsCancelled()) {
     return absl::DeadlineExceededError("Sparse decode cancelled");
   }
-  std::vector<Entry> entries;
-  entries.reserve(blob.size() / 8);
   uint32_t previous = 0;
   for (size_t offset = 0; offset < blob.size(); offset += 8) {
     if (offset != 0 && (offset / 8 % 256) == 0 && cancel &&
@@ -102,9 +87,36 @@ absl::StatusOr<std::vector<Sparse::Entry>> Sparse::Decode(
     previous = dimension;
     float weight = std::bit_cast<float>(bits);
     if (weight != 0) {
-      entries.push_back({dimension, weight});
+      visit(dimension, weight);
     }
   }
+  return absl::OkStatus();
+}
+}  // namespace
+
+// Charges one arm against the command budget before copying or decoding it.
+// Rejects truncated pairs in constant time; Decode validates their contents.
+absl::Status Sparse::CheckQuerySize(absl::string_view blob, size_t &remaining) {
+  if (blob.size() > remaining) {
+    return absl::InvalidArgumentError(
+        "SPARSE query exceeds the 64 KiB command limit");
+  }
+  if (blob.size() % 8 != 0) {
+    return absl::InvalidArgumentError("SPARSE requires uint32/FLOAT32 pairs");
+  }
+  remaining -= blob.size();
+  return absl::OkStatus();
+}
+
+// Materialize nonzero pairs for the forward index and query planner.
+absl::StatusOr<std::vector<Sparse::Entry>> Sparse::Decode(
+    absl::string_view blob, cancel::Token *cancel) {
+  std::vector<Entry> entries;
+  // A malformed or zero-heavy HASH value can be much larger than its index.
+  entries.reserve(std::min<size_t>(blob.size() / 8, 4096));
+  VMSDK_RETURN_IF_ERROR(VisitPairs(
+      blob, cancel,
+      [&](uint32_t dim, float weight) { entries.push_back({dim, weight}); }));
   // Avoid retaining the wire size in the forward index for zero-heavy blobs.
   if (entries.size() < entries.capacity() / 2) {
     entries.shrink_to_fit();
@@ -113,19 +125,31 @@ absl::StatusOr<std::vector<Sparse::Entry>> Sparse::Decode(
 }
 
 // Re-scores a current HASH value after mutation; no overlap removes the hit.
-absl::StatusOr<float> Sparse::RecomputeDistance(
-    absl::string_view record, const std::vector<Entry> &query) {
-  auto entries = Decode(record);
-  if (!entries.ok()) {
-    // Invalid HASH values leave the index on ingestion. A pending mutation
-    // must omit the same hit, while a valid score overflow fails the query.
+absl::StatusOr<float> Sparse::RecomputeDistance(absl::string_view record,
+                                                const std::vector<Entry> &query,
+                                                cancel::Token *cancel) {
+  // Stream all pairs, including the tail after the last match: malformed
+  // records must be dropped even if their matching prefix overflowed.
+  size_t i = 0;
+  double sum = 0;
+  bool overlap = false;
+  auto status = VisitPairs(record, cancel, [&](uint32_t dim, float weight) {
+    while (i < query.size() && query[i].dimension < dim) {
+      ++i;
+    }
+    if (i < query.size() && query[i].dimension == dim) {
+      sum += double(weight) * double(query[i++].weight);
+      overlap = true;
+    }
+  });
+  if (absl::IsInvalidArgument(status)) {
     return absl::NotFoundError("Invalid sparse record");
   }
-  VMSDK_ASSIGN_OR_RETURN(auto score, Dot(*entries, query, nullptr));
-  if (!score) {
+  VMSDK_RETURN_IF_ERROR(status);
+  if (!overlap) {
     return absl::NotFoundError("No sparse overlap");
   }
-  return Distance(*score);
+  return Distance(sum);
 }
 
 // Allocates or reuses a compact document ID and indexes its nonzero weights.
@@ -134,12 +158,12 @@ absl::StatusOr<RecordResult> Sparse::AddRecord(const InternedStringPtr &key,
                                                AttributeData &&data) {
   auto entries = Decode(data.GetStringView());
   absl::MutexLock lock(&mutex_);
+  if (ids_.contains(key)) {
+    return absl::AlreadyExistsError("Sparse record already exists");
+  }
   if (!entries.ok() || entries->empty()) {
     untracked_.insert(key);
     return entries.ok() ? RecordResult::kMissing : RecordResult::kInvalidData;
-  }
-  if (ids_.contains(key)) {
-    return absl::AlreadyExistsError("Sparse record already exists");
   }
   DocId id;
   if (free_ids_.empty()) {

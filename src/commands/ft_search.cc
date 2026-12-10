@@ -534,10 +534,8 @@ void SearchCommand::ReplyRows(ValkeyModuleCtx *ctx,
 // SendReply respects the Limit, see https://valkey.io/commands/ft.search/
 void SearchCommand::SendReply(ValkeyModuleCtx *ctx,
                               query::SearchResult &search_result) {
-  // Increment success counter.
-  ++Metrics::GetStats().query_successful_requests_cnt;
-
   if (query::ShouldReturnNoResults(*this)) {
+    ++Metrics::GetStats().query_successful_requests_cnt;
     ValkeyModule_ReplyWithArray(ctx, cursor_options ? 3 : 1);
     ValkeyModule_ReplyWithLongLong(ctx, search_result.total_count);
     if (cursor_options) {
@@ -559,6 +557,8 @@ void SearchCommand::SendReply(ValkeyModuleCtx *ctx,
       return;
     }
   }
+
+  ++Metrics::GetStats().query_successful_requests_cnt;
 
   // INKEYS post-filter + sort
   if (inkeys.has_value()) {

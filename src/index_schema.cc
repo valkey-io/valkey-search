@@ -1267,6 +1267,15 @@ void IndexSchema::RequestIndexMigration(
 }
 
 void IndexSchema::MigrateWriterMaps(size_t n) {
+  // Migration was switched off after this task was scheduled. Leave the work
+  // queued for when it is switched back on.
+  if (!vmsdk::HugeMapAdvisoryMigrationEnabled()) {
+    writer_migration_scheduled_.store(false);
+    if (!is_destructing_) {
+      RequestHugeMapMigration(/*to_front=*/true);
+    }
+    return;
+  }
   // Migrates one table: index_key_info_ first, then the front index, which
   // requeues at the front while it has work left.
   const bool key_info = IndexKeyInfoNeedsMigration();

@@ -109,19 +109,22 @@ TEST_F(ConfigTest, WithModifyAndValidationCallbackAndFlags) {
 }
 
 TEST_F(ConfigTest, VetoChanges) {
-  auto validation_cb =
-      []([[maybe_unused]] long long new_value) -> absl::Status {
-    return absl::InternalError("failed validation");
+  const auto rejection = absl::InvalidArgumentError("41 is reserved");
+  auto validation_cb = [rejection](long long value) {
+    return value == 41 ? rejection : absl::OkStatus();
   };
 
   auto number_config = config::Builder<long long>("number", 42, 0, 1024)
                            .WithValidationCallback(validation_cb)
                            .Build();
 
-  EXPECT_EQ(42, number_config->GetValue());
-  EXPECT_FALSE(number_config->SetValue(41).ok());
-  // Change was vetoed, so it should still be 41
-  EXPECT_EQ(42, number_config->GetValue());
+  ASSERT_TRUE(number_config->SetValue(43).ok());
+  EXPECT_EQ(number_config->SetValue(41), rejection);
+  EXPECT_EQ(number_config->GetValue(), 43);
+
+  EXPECT_EQ(number_config->FromString("41"), rejection);
+  EXPECT_EQ(number_config->GetValue(), 43);
+  EXPECT_EQ(number_config->GetDefaultValue(), 42);
 }
 
 namespace {

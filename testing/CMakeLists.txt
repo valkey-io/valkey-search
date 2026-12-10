@@ -117,7 +117,8 @@ set(INDEXES_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/text_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/unicode_normalizer_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/space_distance_test.cc
-    ${CMAKE_CURRENT_LIST_DIR}/vector_normalize_test.cc)
+    ${CMAKE_CURRENT_LIST_DIR}/vector_normalize_test.cc
+    ${CMAKE_CURRENT_LIST_DIR}/chunked_array_test.cc)
 
 add_executable(indexes_test ${INDEXES_TEST_SOURCES})
 target_include_directories(indexes_test PUBLIC ${CMAKE_CURRENT_LIST_DIR})
@@ -217,10 +218,11 @@ target_link_libraries(coordinator_common INTERFACE server)
 # 1. Utils Test Suite - consolidates utility tests
 set(UTILS_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/utils/allocator_test.cc
+    ${CMAKE_CURRENT_LIST_DIR}/utils/cancel_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/utils/intrusive_list_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/utils/intrusive_ref_count_test.cc
-    ${CMAKE_CURRENT_LIST_DIR}/utils/lru_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/utils/patricia_tree_test.cc
+    ${CMAKE_CURRENT_LIST_DIR}/utils/regex_util_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/utils/scanner_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/utils/numeric_btree_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/utils/string_interning_test.cc)
@@ -232,9 +234,9 @@ target_include_directories(valkey_utils_test
                            PUBLIC ${CMAKE_CURRENT_LIST_DIR}/utils)
 target_link_libraries(valkey_utils_test PRIVATE testing_common_base)
 target_link_libraries(valkey_utils_test PRIVATE intrusive_list)
-target_link_libraries(valkey_utils_test PRIVATE lru)
 target_link_libraries(valkey_utils_test PRIVATE scanner)
 target_link_libraries(valkey_utils_test PRIVATE numeric_btree)
+target_link_libraries(valkey_utils_test PRIVATE regex_util)
 finalize_test_flags(valkey_utils_test)
 
 

@@ -266,12 +266,26 @@ absl::Status VectorHNSW<T>::ResizeIfFull() {
 template <typename T>
 absl::Status VectorHNSW<T>::AlgoDeleteRecord(uint64_t label) {
   std::unique_lock<std::mutex> lock_label(algo_->getLabelOpMutex(label));
-  auto hnsw_internal_id = GetAlgoIdLockFree(label);
+  std::optional<hnswlib::tableint> hnsw_internal_id;
+  {
+    // Concurrent addPoint() calls for other labels can rehash label_lookup_.
+    std::unique_lock<std::mutex> lock_table(algo_->label_lookup_lock);
+    hnsw_internal_id = GetAlgoIdLockFree(label);
+  }
   if (!hnsw_internal_id.has_value()) {
     return absl::NotFoundError(
         absl::StrCat("Internal ID not found for label: ", label));
   }
   if (!normalize_) {
+    // A deleted node keeps its data for graph traversal. Give it a private
+    // copy, so that it does not keep a vector shared with others busy.
+    const auto &stored_record = algo_->GetDataByInternalId(*hnsw_internal_id);
+    if (stored_record.RefCount() > 1) {
+      auto vector_record = VectorRecord::Construct(
+          absl::string_view(stored_record.GetRawVector(), GetVectorDataSize()),
+          stored_record.GetReciprocalMagnitude(), GetVectorAllocator());
+      algo_->SetDataByInternalId(*hnsw_internal_id, std::move(vector_record));
+    }
     algo_->markDeletedInternal(*hnsw_internal_id);
     return absl::OkStatus();
   }
@@ -478,13 +492,14 @@ absl::StatusOr<std::vector<Neighbor>> VectorHNSW<T>::Search(
                  : kDefaultMagnitude;
   try {
     CancelCondition cancel_condition(cancellation_token);
-    VectorRecord query_record = VectorRecord::Construct(
-        query, reciprocal_magnitude, GetVectorAllocator());
+    // Query vectors are short-lived; keep them out of the index allocator.
+    VectorRecord query_record =
+        VectorRecord::Construct(query, reciprocal_magnitude, nullptr);
     QueryVector embedding(query_record, query.size(), normalize_,
                           GetVectorDataType());
     auto res = algo_->searchKnn(embedding, count, ef_runtime, filter.get(),
                                 &cancel_condition);
-    if (!enable_partial_results && cancellation_token->IsCancelled()) {
+    if (!enable_partial_results && cancellation_token.IsCancelled()) {
       return absl::CancelledError(query::kTimeoutMsg);
     }
     return CreateReply(res);
@@ -533,9 +548,10 @@ absl::StatusOr<RangeResult> VectorHNSW<T>::SearchRange(
   // that leave the ball briefly near its boundary are still followed; only keys
   // within the radius are emitted. Distances are in the radius's own space for
   // every metric (squared for L2).
-  QueryVector embedding(VectorRecord::Construct(nq.view, reciprocal_magnitude,
-                                                GetVectorAllocator()),
-                        nq.view.size(), normalize_, GetVectorDataType());
+  // Query vectors are short-lived; keep them out of the index allocator.
+  QueryVector embedding(
+      VectorRecord::Construct(nq.view, reciprocal_magnitude, nullptr),
+      nq.view.size(), normalize_, GetVectorDataType());
   std::vector<std::pair<float, hnswlib::labeltype>> raw_results;
   RangeStopCondition stop_condition(ComputeRangeShell(radius, range.epsilon),
                                     radius, normalize_,
@@ -552,7 +568,7 @@ absl::StatusOr<RangeResult> VectorHNSW<T>::SearchRange(
   }
   // A cancelled walk returns the keys in range it reached, as Search() and the
   // scan do; the reply is a timeout error unless partial results are enabled.
-  const bool cancelled = cancellation_token->IsCancelled();
+  const bool cancelled = cancellation_token.IsCancelled();
 
   // A rejected NaN, or a non-finite COSINE traversal distance, can hide keys
   // reachable only through that graph node. Scan exactly unless cancellation
@@ -628,7 +644,8 @@ float VectorHNSW<T>::ComputeDistance(absl::string_view query,
 // which are absent from label_lookup_). Used to seed inc_id_ on load.
 template <typename T>
 uint64_t VectorHNSW<T>::GetMaxLoadedLabel() const {
-  return static_cast<uint64_t>(algo_->max_loaded_label_);
+  return static_cast<uint64_t>(
+      algo_->max_loaded_label_.load(std::memory_order_relaxed));
 }
 
 template <typename T>

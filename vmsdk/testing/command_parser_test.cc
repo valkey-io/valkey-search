@@ -48,8 +48,8 @@ struct TestParameters {
   absl::string_view test_param1;
   absl::string_view test_param2;
   absl::string_view default_param{"default_param"};
-  int int_param;
-  EnumTest enum_param;
+  int int_param{0};
+  EnumTest enum_param{};
   absl::string_view string_param;
   bool flag_param{false};
 };

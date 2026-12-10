@@ -7,7 +7,7 @@ FT.CURSOR DEL <index-name> <cursor-id>
 
 - `<index-name>` (required): The name of an existing index. As in Redis, it need not be the index the cursor was created on.
 - `<cursor-id>` (required): The cursor id returned by the command that created the cursor, or by a previous `FT.CURSOR READ`.
-- `COUNT <count>` (optional): The maximum number of rows to return. It must be between 1 and `search.cursor-max-count`. Without it the cursor's current read size is used, which starts as the `COUNT` of the `WITHCURSOR` clause that created the cursor (itself 1000 when that clause gave no `COUNT`). Giving a `COUNT` replaces that read size for later reads of this cursor, as in Redis.
+- `COUNT <count>` (optional): The maximum number of rows to return. It must be between 1 and `search.cursor-max-count` (default 100000, see [configurables](../topics/search-configurables.md)). Without it the cursor's current read size is used, which starts as the `COUNT` of the `WITHCURSOR` clause that created the cursor (itself 1000 when that clause gave no `COUNT`). Giving a `COUNT` replaces that read size for later reads of this cursor, as in Redis.
 
 A cursor holds the rows of a query result that have not yet been returned to the client, as of when the query ran: later changes to the data are not visible. A cursor belongs to the database it was created in: it can only be read or deleted by a connection whose currently selected database is that database. If `SWAPDB` moves the cursor's index to another database, its cursors move with it. In cluster mode a cursor exists only on the node that executed the query.
 
@@ -35,7 +35,7 @@ A row of an `FT.AGGREGATE` or `FT.HYBRID` cursor is an array of field/value pair
 ### Errors
 
 - `Index with name '<index-name>' not found in database <db>` (`READ` and `DEL`): the named index does not exist.
-- `Cursor not found, id: <cursor-id>` (`READ`) / `Cursor does not exist` (`DEL`): there is no such cursor in this database, including a cursor discarded because its index was removed.
+- `Cursor not found, id: <cursor-id>` (`READ`) / `Cursor does not exist` (`DEL`): there is no such cursor in this database, including a cursor discarded because its index was removed, and, for `DEL`, a cursor whose index was replaced since its creation.
 - `The user does not have permission to access the key prefix...` (`READ` and `DEL`): the user may not read the cursor's index.
 - `The index was dropped while the cursor was idle` (`READ` only): the cursor's index was replaced between the cursor's creation and this read.
 

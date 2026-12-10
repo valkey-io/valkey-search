@@ -67,7 +67,7 @@ constexpr size_t kRangeReserve = 128;
 class CancelCondition : public hnswlib::BaseCancellationFunctor {
  public:
   explicit CancelCondition(cancel::Token &token) : token_(token) {}
-  bool isCancelled() override { return token_->IsCancelled(); }
+  bool isCancelled() override { return token_.IsCancelled(); }
 
  private:
   cancel::Token &token_;
@@ -562,15 +562,6 @@ class VectorBase : public IndexBase {
     }
     return distance;
   }
-  // Range test for `record`, the raw vector bytes just read back from the
-  // database. Like RecomputeDistance it touches no index structure, so it is
-  // safe on the main thread outside the search phase, where
-  // IsWithinVectorRange is not.
-  bool IsRecordWithinVectorRange(absl::string_view record,
-                                 absl::string_view query, float radius) const {
-    auto distance = RecomputeRangeDistance(record, query);
-    return distance.ok() && *distance <= radius;
-  }
   bool IsVectorIndex() const override { return true; }
   virtual uint64_t GetMaxLoadedLabel() const { return 0; }
   virtual size_t GetLabelCount() const { return 0; }
@@ -624,9 +615,15 @@ class VectorBase : public IndexBase {
   // under a reader lock.
   absl::StatusOr<float> RecomputeDistance(absl::string_view record,
                                           absl::string_view query) const;
-  // Recomputes and clamps a VECTOR_RANGE distance using current record bytes.
-  absl::StatusOr<float> RecomputeRangeDistance(absl::string_view record,
-                                               absl::string_view query) const;
+  // The same for this index's attribute in `records`, parsing JSON text the
+  // way ingestion does. Fails if the vector is missing or unusable.
+  absl::StatusOr<float> RecomputeDistance(const AttributeDataType &data_type,
+                                          const RecordsMap &records,
+                                          absl::string_view query) const;
+  // Recomputes and clamps a VECTOR_RANGE distance using the current record.
+  absl::StatusOr<float> RecomputeRangeDistance(
+      const AttributeDataType &data_type, const RecordsMap &records,
+      absl::string_view query) const;
   const InternedStringPtr &GetInternedAttributeIdentifier() const {
     return interned_attribute_identifier_;
   }
@@ -746,7 +743,9 @@ class VectorBase : public IndexBase {
       RDBChunkOutputStream chunked_out) const = 0;
 
   virtual VectorRecord &GetVectorLockFree(uint64_t internal_id) const = 0;
-  virtual VectorRecord &GetVector(uint64_t internal_id) const = 0;
+  // Returns a copy taken under the index lock: a concurrent remove can move
+  // the slot once the lock is released.
+  virtual VectorRecord GetVector(uint64_t internal_id) const = 0;
 
   // The keyspace's shared copy of `key`'s vector if it still equals `saved`,
   // the vector the RDB holds for the key; nullopt if the key changed since.
@@ -766,7 +765,7 @@ class VectorBase : public IndexBase {
   InternedStringPtr interned_attribute_identifier_;
   bool normalize_{false};
   data_model::AttributeDataType attribute_data_type_;
-  data_model::DistanceMetric distance_metric_;
+  data_model::DistanceMetric distance_metric_{};
   virtual float ComputeDistance(absl::string_view query,
                                 const VectorRecord &vector_record,
                                 float query_magnitude) const = 0;

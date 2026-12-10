@@ -56,7 +56,6 @@
 #include "version.h"
 #include "vmsdk/src/blocked_client.h"
 #include "vmsdk/src/debug.h"
-#include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/module_config.h"
@@ -358,6 +357,10 @@ IndexSchema::IndexSchema(ValkeyModuleCtx *ctx,
       stop_words_(index_schema_proto.stop_words().begin(),
                   index_schema_proto.stop_words().end()),
       skip_initial_scan_(index_schema_proto.skip_initial_scan()),
+      query_timeout_ms_(
+          index_schema_proto.has_query_timeout_ms()
+              ? std::make_optional(index_schema_proto.query_timeout_ms())
+              : std::nullopt),
       filter_expression_str_(
           index_schema_proto.has_filter() ? index_schema_proto.filter() : ""),
       min_stem_size_(index_schema_proto.min_stem_size() > 0
@@ -557,12 +560,6 @@ absl::Status IndexSchema::AddIndex(absl::string_view attribute_alias,
   return absl::OkStatus();
 }
 
-// INFO counter for the invalid-data compatibility defect (see COMPATIBILITY.md
-// and the "Compatibility Defects" section).
-static vmsdk::info_field::Integer invalid_data_drops_key_compat_counter(
-    "compatibility", "compatibility-invalid_data_drops_key",
-    vmsdk::info_field::IntegerBuilder().App());
-
 void TrackResults(
     ValkeyModuleCtx *ctx, const absl::StatusOr<bool> &status,
     const char *operation_str,
@@ -675,6 +672,9 @@ void IndexSchema::ProcessKeyspaceNotification(ValkeyModuleCtx *ctx,
   auto key_cstr = vmsdk::ToStringView(key);
   auto key_obj = vmsdk::MakeUniqueValkeyOpenKey(
       ctx, key, VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_READ);
+  if (!key_obj && from_backfill) {
+    return;
+  }
 
   auto interned_key = StringInternStore::Intern(key_cstr);
   if (key_obj && !GetAttributeDataType().IsProperType(key_obj.get())) {
@@ -836,14 +836,12 @@ void IndexSchema::SyncProcessMutation(ValkeyModuleCtx *ctx,
   // the legacy behavior (treat the offending field as missing) is preserved by
   // default. See COMPATIBILITY.md.
   if (ABSL_PREDICT_FALSE(invalid_data)) {
-    // Equivalent to VALKEY_SEARCH_COMPATIBILITY_FIX, but that macro lazily
-    // constructs its INFO counter on first invocation, which here is a worker
-    // thread; we use a statically-constructed counter instead (see above).
-    if (options::EnabledInVersion(1, 3, 0)) {
-      RemoveKeyFromAllIndexes(ctx, key);
-    } else {
-      invalid_data_drops_key_compat_counter.Increment();
-    }
+    VALKEY_SEARCH_COMPATIBILITY_FIX(
+        1, 3, 0, "invalid_data_drops_key",
+        [&]() ABSL_NO_THREAD_SAFETY_ANALYSIS {
+          RemoveKeyFromAllIndexes(ctx, key);
+        },
+        [] {});
   }
   if (needs_migration || IndexKeyInfoNeedsMigration()) {
     RequestHugeMapMigration();
@@ -1148,7 +1146,7 @@ void IndexSchema::ProcessMutation(ValkeyModuleCtx *ctx,
 void IndexSchema::ProcessSingleMutationAsync(ValkeyModuleCtx *ctx,
                                              bool from_backfill, const Key &key,
                                              vmsdk::StopWatch *delay_capturer) {
-  PAUSEPOINT("mutation_processing");
+  BACKGROUND_PAUSEPOINT("mutation_processing");
   {
     vmsdk::WriterMutexLock lock(&time_sliced_mutex_);
     bool first_time = true;
@@ -1613,6 +1611,9 @@ std::unique_ptr<data_model::IndexSchema> IndexSchema::ToProto() const {
   }
   if (!filter_expression_str_.empty()) {
     index_schema_proto->set_filter(filter_expression_str_);
+  }
+  if (query_timeout_ms_.has_value()) {
+    index_schema_proto->set_query_timeout_ms(*query_timeout_ms_);
   }
 
   auto *stats = index_schema_proto->mutable_stats();
@@ -2346,9 +2347,10 @@ bool IndexSchema::WaitForContendedKeys(
   absl::MutexLock lock(&mutated_records_mutex_);
   // A record is erased only after its mutation is applied.
   auto applied = [&]() ABSL_NO_THREAD_SAFETY_ANALYSIS {
-    return std::ranges::none_of(contended, [&](const Key &key) {
-      return tracked_mutated_records_.contains(key);
-    });
+    return std::ranges::none_of(
+        contended, [&](const Key &key) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+          return tracked_mutated_records_.contains(key);
+        });
   };
   if (applied()) {
     return true;
@@ -2667,7 +2669,10 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
       return min_lang_version;
     }
     return kRelease12;
-  } else if (unpacked->has_db_num() && unpacked->db_num() != 0) {
+  } else if ((unpacked->has_db_num() && unpacked->db_num() != 0) ||
+             vmsdk::ParseDbTag(unpacked->name()).has_value()) {
+    // Both use the "{<db>}<name>" id. A DB 0 name that starts with a DB tag
+    // gets "{0}" (coordinator::ObjName::Encode).
     return kRelease11;
   } else {
     return kRelease10;

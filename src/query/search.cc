@@ -61,6 +61,7 @@
 #include "vmsdk/src/latency_sampler.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/managed_pointers.h"
+#include "vmsdk/src/scoped_thread_cpu_monitor.h"
 #include "vmsdk/src/status/status_macros.h"
 #include "vmsdk/src/thread_pool.h"
 #include "vmsdk/src/time_sliced_mrmw_mutex.h"
@@ -381,8 +382,8 @@ bool MayExecuteVectorRange(const Predicate *predicate, bool negate) {
 }
 
 struct PrimaryFilterEstimate {
-  size_t size;
-  bool executes_vector_range;
+  size_t size{0};
+  bool executes_vector_range{false};
   // An HNSW walk's cost follows the matches it finds, so a probe capped at a
   // sibling's size stays cheap. A FLAT scan visits every vector regardless,
   // which already costs more than checking that sibling's candidates.
@@ -842,7 +843,7 @@ void EvaluatePrefilteredKeys(
         }
       }
       iterator->Next();
-      if (parameters.cancellation_token->IsCancelled()) {
+      if (parameters.cancellation_token.IsCancelled()) {
         return;
       }
     }
@@ -892,7 +893,7 @@ CalcBestMatchingInkeys(const SearchParameters &parameters,
   // since INKEYS are already unique (flat_hash_set, iterated once).
   absl::flat_hash_set<const char *> top_keys;
   for (const auto &key_str : *parameters.inkeys) {
-    if (parameters.cancellation_token->IsCancelled()) {
+    if (parameters.cancellation_token.IsCancelled()) {
       break;
     }
     InternedStringPtr key = StringInternStore::Intern(key_str);
@@ -1285,7 +1286,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
       if (direct_inkeys &&
           !parameters.index_schema->GetIndexKeyInfo().contains(key)) {
         iterator->Next();
-        if (parameters.cancellation_token->IsCancelled()) {
+        if (parameters.cancellation_token.IsCancelled()) {
           cancelled = true;
           break;
         }
@@ -1297,7 +1298,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
           (parameters.inkeys.has_value() &&
            !parameters.inkeys->contains(key->Str()))) {
         iterator->Next();
-        if (parameters.cancellation_token->IsCancelled()) {
+        if (parameters.cancellation_token.IsCancelled()) {
           cancelled = true;
           break;
         }
@@ -1348,7 +1349,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
         }
       }
       iterator->Next();
-      if (parameters.cancellation_token->IsCancelled()) {
+      if (parameters.cancellation_token.IsCancelled()) {
         cancelled = true;
         break;
       }
@@ -1688,7 +1689,8 @@ std::optional<float> RecomputeDocumentScore(const Predicate *root_predicate,
 }
 
 absl::StatusOr<std::vector<indexes::BorrowedNeighbor>> DoSearchNonVector(
-    const SearchParameters &parameters) {
+    const SearchParameters &parameters)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex()) {
   const IndexSchema &index_schema = *parameters.index_schema;
   const auto text_index_schema = index_schema.GetTextIndexSchema();
 
@@ -1812,12 +1814,12 @@ absl::StatusOr<std::vector<indexes::BorrowedNeighbor>> DoSearchNonVector(
                             .distance = 0.0f,
                             .score = raw});
         iterator->Next();
-        if (parameters.cancellation_token->IsCancelled()) {
+        if (parameters.cancellation_token.IsCancelled()) {
           break;
         }
       }
       if (borrowed.size() >= max_keys ||
-          parameters.cancellation_token->IsCancelled()) {
+          parameters.cancellation_token.IsCancelled()) {
         break;
       }
     }
@@ -1826,7 +1828,8 @@ absl::StatusOr<std::vector<indexes::BorrowedNeighbor>> DoSearchNonVector(
     if (score_in_drain) {
       for (auto &neighbor : borrowed) {
         neighbor.score = scorer->ComposeDocumentScore(
-            neighbor.score, index_schema.GetDocumentScore(neighbor.key));
+            neighbor.score,
+            parameters.index_schema->GetDocumentScore(neighbor.key));
       }
     }
   } else {
@@ -2087,7 +2090,7 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
   // iteration loop produces when it discovers cancellation mid-search) so the
   // coordinator tracker counts this as a "successful" node with 0 results —
   // enabling partial results from other shards that did complete.
-  if (parameters.cancellation_token->IsCancelled()) {
+  if (parameters.cancellation_token.IsCancelled()) {
     return absl::OkStatus();
   }
   // INKEYS with an empty set means no keys can match.
@@ -2097,8 +2100,7 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
         SearchResult(0, std::vector<indexes::Neighbor>{}, parameters);
     return absl::OkStatus();
   }
-  auto &time_sliced_mutex = parameters.index_schema->GetTimeSlicedMutex();
-  vmsdk::ReaderMutexLock lock(&time_sliced_mutex);
+  vmsdk::ReaderMutexLock lock(&parameters.index_schema->GetTimeSlicedMutex());
   ++Metrics::GetStats().time_slice_queries;
   // Handle OOM for search requests, defends against request
   // coming from the coordinator
@@ -2156,6 +2158,17 @@ absl::Status ForcedMultiArmFailure(size_t arm_index) {
   return absl::InternalError("Forced multi-arm failure");
 }
 
+namespace {
+// Returns the remote partition CPU time metric for a remote search, else null.
+vmsdk::ShardedAtomic<uint64_t> *RemoteCPUTimeAccumulator(
+    SearchMode search_mode) {
+  return search_mode == SearchMode::kRemote
+             ? &Metrics::GetStats()
+                    .coordinator_server_search_index_partition_cpu_time_usec
+             : nullptr;
+}
+}  // namespace
+
 absl::Status SearchAsync(std::unique_ptr<SearchParameters> parameters,
                          vmsdk::ThreadPool *thread_pool,
                          SearchMode search_mode) {
@@ -2171,6 +2184,8 @@ absl::Status SearchAsync(std::unique_ptr<SearchParameters> parameters,
   const bool scheduled = thread_pool->Schedule(
       [holder, search_mode]() mutable {
         std::unique_ptr<SearchParameters> parameters = std::move(*holder);
+        vmsdk::ScopedThreadCPUMonitor remote_cpu_monitor(
+            RemoteCPUTimeAccumulator(search_mode));
         auto res = Search(*parameters, search_mode);
         BACKGROUND_PAUSEPOINT("background_search_completing");
         parameters->search_result.status = res;
@@ -2180,6 +2195,8 @@ absl::Status SearchAsync(std::unique_ptr<SearchParameters> parameters,
             break;
           case ContentProcessing::kContentRequired:
           case ContentProcessing::kContentionCheckRequired:
+            parameters->content_resolution_cpu_time_usec =
+                RemoteCPUTimeAccumulator(search_mode);
             vmsdk::RunByMain([parameters = std::move(parameters)]() mutable {
               ResolveContent(std::move(parameters));
             });

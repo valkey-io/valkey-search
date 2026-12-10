@@ -214,12 +214,12 @@ TEST_F(AggregateExecTest, SortTest) {
 
 static double NaNValue() { return std::numeric_limits<double>::quiet_NaN(); }
 
-static bool IsNaNValue(const expr::Value &v) {
+static bool IsNaNValue(const expr::Value& v) {
   return v.IsDouble() && std::isnan(v.GetDouble());
 }
 
 // Record i holds NaN when i % 3 == 1, else the number (i * 37) % 101.
-static RecordSet MakeDataWithNaNs(size_t m, std::vector<double> &numbers) {
+static RecordSet MakeDataWithNaNs(size_t m, std::vector<double>& numbers) {
   RecordSet result(nullptr);
   numbers.clear();
   for (size_t i = 0; i < m; ++i) {
@@ -258,7 +258,7 @@ TEST_F(AggregateExecTest, SortPutsNaNLast) {
           std::reverse(numbers.begin(), numbers.end());
         }
         for (size_t i = 0; i < records.size(); ++i) {
-          const auto &v = records[i]->fields_[0];
+          const auto& v = records[i]->fields_[0];
           if (i < numbers.size()) {
             ASSERT_FALSE(IsNaNValue(v)) << "position " << i;
             EXPECT_EQ(v.GetDouble(), numbers[i]) << "position " << i;

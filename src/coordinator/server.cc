@@ -199,6 +199,17 @@ class ShardReplyTask {
   std::unique_ptr<RemoteResponderSearch> operation_;
   std::atomic<size_t> *queued_;
 };
+
+// A reply queued on the reader pool during a write phase waits behind searches
+// parked on the index mutex. Offload only when no write is running or queued.
+bool PoolCanTakeReply(const RemoteResponderSearch &operation) {
+  auto *writer_pool = ValkeySearch::Instance().GetWriterThreadPool();
+  if (writer_pool != nullptr && writer_pool->QueueSize() > 0) {
+    return false;
+  }
+  return operation.index_schema != nullptr &&
+         !operation.index_schema->GetTimeSlicedMutex().InWritePhase();
+}
 }  // namespace
 
 void ShardReplyDispatcher::Dispatch(
@@ -210,10 +221,16 @@ void ShardReplyDispatcher::Dispatch(
     operation->SendReply();
     return;
   }
+  if (!PoolCanTakeReply(*operation)) {
+    operation->SendReply();
+    return;
+  }
   queued_.fetch_add(1, std::memory_order_relaxed);
+  // kMax runs the reply ahead of queued searches: a reply behind a deep search
+  // queue can miss the client's gRPC deadline after the search already ran.
   auto refused = vmsdk::ScheduleOrReturn(
       *pool_, ShardReplyTask(std::move(operation), &queued_),
-      vmsdk::ThreadPool::Priority::kHigh);
+      vmsdk::ThreadPool::Priority::kMax);
   if (refused) {
     (*refused)();
   }

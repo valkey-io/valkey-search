@@ -153,7 +153,7 @@ class FanoutCancellationTest : public ValkeySearchTest {
   std::shared_ptr<MockIndexSchema> index_schema_;
   coordinator::MockClientPool client_pool_;
   std::unique_ptr<vmsdk::ThreadPool> thread_pool_;
-  long long saved_async_fanout_threshold_;
+  long long saved_async_fanout_threshold_{0};
 };
 
 // Set up two pending remotes, one failing remote, and one local search.

@@ -238,7 +238,10 @@ absl::Status Number::FromString(std::string_view value) {
     return absl::InvalidArgumentError(
         absl::StrFormat("Failed to convert '%s' into a number", value));
   }
-  if (parsed < min_value_ || parsed > max_value_) {
+  // The loader checks that the reader and writer pools are disabled together.
+  const bool zero_threads =
+      parsed == 0 && (name_ == "reader-threads" || name_ == "writer-threads");
+  if (!zero_threads && (parsed < min_value_ || parsed > max_value_)) {
     return absl::OutOfRangeError(absl::StrFormat(
         "%s must be between %d and %d", GetName(), min_value_, max_value_));
   }

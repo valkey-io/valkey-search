@@ -201,6 +201,17 @@ TEST_F(ConfigTest, ParseArgsWithUnknownArgument) {
   FreeValkeyArgs(args);
 }
 
+TEST_F(ConfigTest, NumericStartupArgumentEnforcesRegisteredBounds) {
+  auto batch = config::NumberBuilder("batch", 4096, 1, 1 << 20).Build();
+  EXPECT_TRUE(batch->FromString("1").ok());
+  EXPECT_TRUE(batch->FromString("1048576").ok());
+  for (const auto *invalid : {"0", "1048577", "4294967297"}) {
+    EXPECT_TRUE(absl::IsOutOfRange(batch->FromString(invalid))) << invalid;
+    EXPECT_EQ(batch->GetValue(), 1048576);
+    EXPECT_EQ(batch->GetDefaultValue(), 1048576);
+  }
+}
+
 // we made an exception for --use-coordinator, test it
 TEST_F(ConfigTest, ParseArgsUseCoordinator) {
   auto use_coordinator =

@@ -391,6 +391,13 @@ VectorRecord VectorFlat<T>::GetVector(uint64_t internal_id) const {
   return ptr ? *ptr : VectorRecord();
 }
 
+template <typename T>
+absl::Status VectorFlat<T>::ValidateProto(const data_model::FlatAlgorithm &) {
+  // Any block_size: indexes from before 1.3 may hold 0, which VectorFlat
+  // refuses only when it next has to grow.
+  return absl::OkStatus();
+}
+
 template class VectorFlat<float>;
 template class VectorFlat<float16>;
 template class VectorFlat<bfloat16>;

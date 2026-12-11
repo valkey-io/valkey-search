@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/optimization.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
@@ -232,6 +234,19 @@ void Service::EnqueueSearchRequest(
   }
 }
 
+absl::Status Service::CheckReaderQueueDepth() const {
+  // Reject partition requests when the reader thread pool is overloaded.
+  // Without this, coordinators keep sending work to an already-saturated node
+  // while its pair in the shard sits idle.
+  auto configured_limit = options::GetMaxQueryQueueDepth().GetValue();
+  if (configured_limit > 0 && (ForceServerQueueDepthExceeded.GetValue() ||
+                               reader_thread_pool_->QueueSize() >=
+                                   static_cast<size_t>(configured_limit))) {
+    return absl::ResourceExhaustedError(query::kQueueDepthMsg);
+  }
+  return absl::OkStatus();
+}
+
 DEV_INTEGER_COUNTER(grpc, search_index_rpc_requests);
 
 void Service::SearchOneArm(grpc::CallbackServerContext *context,
@@ -260,14 +275,39 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
           PerformSlotConsistencyCheck(request.slot_fingerprint())));
     }
     // Consistency checks passed, now enqueue the search
-    // Server-side queue depth check: reject partition requests when the reader
-    // thread pool is overloaded. Without this, coordinators keep sending work
-    // to an already-saturated node while its pair in the shard sits idle.
-    auto configured_limit = options::GetMaxQueryQueueDepth().GetValue();
-    if (configured_limit > 0 && (ForceServerQueueDepthExceeded.GetValue() ||
-                                 reader_thread_pool_->QueueSize() >=
-                                     static_cast<size_t>(configured_limit))) {
-      return absl::ResourceExhaustedError(query::kQueueDepthMsg);
+    VMSDK_RETURN_IF_ERROR(CheckReaderQueueDepth());
+    // Apply queued MULTI/EXEC writes first, as a local query does. The queue
+    // belongs to the main thread, so only writes not yet applied cost a hop.
+    if (ABSL_PREDICT_FALSE(
+            search_operation->index_schema->HasQueuedMultiMutations())) {
+      // RunByMain drops a callback after shutdown starts; on_done would never
+      // run.
+      if (vmsdk::IsShuttingDown()) {
+        return absl::UnavailableError("the server is shutting down");
+      }
+      vmsdk::RunByMain([this, search_operation = std::move(search_operation),
+                        response, latency_sample = std::move(latency_sample),
+                        on_done = std::move(on_done)]() mutable {
+        // A slow script or an RDB load runs this callback from inside the
+        // event loop. Draining there would apply part of an unfinished
+        // script, so search the index as it is, as without the queue check.
+        constexpr int kInsideUnit =
+            VALKEYMODULE_CTX_FLAGS_LUA | VALKEYMODULE_CTX_FLAGS_LOADING;
+        if (!(ValkeyModule_GetContextFlags(detached_ctx_.get()) &
+              kInsideUnit)) {
+          search_operation->index_schema->ProcessMultiQueue();
+        }
+        // The wait for this thread may have filled the reader queue.
+        if (auto status = CheckReaderQueueDepth(); !status.ok()) {
+          RecordSearchMetrics(true, std::move(latency_sample));
+          on_done(ToGrpcStatus(status));
+          return;
+        }
+        EnqueueSearchRequest(std::move(search_operation), reader_thread_pool_,
+                             detached_ctx_.get(), response,
+                             std::move(latency_sample), std::move(on_done));
+      });
+      return absl::OkStatus();
     }
     EnqueueSearchRequest(std::move(search_operation), reader_thread_pool_,
                          detached_ctx_.get(), response,

@@ -945,6 +945,9 @@ void IndexSchema::ProcessMultiQueue() {
   if (ABSL_PREDICT_TRUE(multi_mutations_keys.empty())) {
     return;
   }
+  absl::Cleanup applied = [this] {
+    has_queued_multi_mutations_.store(false, std::memory_order_release);
+  };
 
   // Track batch metrics
   Metrics::GetStats().ingest_last_batch_size = multi_mutations_keys.size();
@@ -990,6 +993,7 @@ void IndexSchema::ProcessMultiQueueInline() {
 void IndexSchema::EnqueueMultiMutation(const Key &key) {
   auto &multi_mutations_keys = multi_mutations_keys_.Get();
   multi_mutations_keys.push_back(key);
+  has_queued_multi_mutations_.store(true, std::memory_order_release);
   VMSDK_LOG(DEBUG, nullptr) << "Enqueueing multi mutation for key: "
                             << vmsdk::config::RedactIfNeeded(key->Str())
                             << " Size is now " << multi_mutations_keys.size();

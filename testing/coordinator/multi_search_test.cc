@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -32,6 +33,7 @@
 #include "src/valkey_search.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
+#include "vmsdk/src/debug.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/testing_infra/module.h"
 #include "vmsdk/src/thread_pool.h"
@@ -433,6 +435,7 @@ TEST_F(EnqueueRefusedTest, MultiArmFinishesWithUnavailable) {
 // transaction. The refused enqueue keeps the search itself out of the test.
 TEST_F(EnqueueRefusedTest, ShardSearchAppliesQueuedTransactionWrites) {
   auto schema = QueueOneMultiWrite();
+  EXPECT_TRUE(schema->HasQueuedMultiMutations());
 
   // What the index holds when the search reaches the reader pool.
   std::vector<std::string> added_at_enqueue;
@@ -446,6 +449,74 @@ TEST_F(EnqueueRefusedTest, ShardSearchAppliesQueuedTransactionWrites) {
   EXPECT_EQ(status.error_code(), grpc::StatusCode::UNAVAILABLE)
       << "error_message: " << status.error_message();
   EXPECT_THAT(added_at_enqueue, ::testing::ElementsAre("key0"));
+  EXPECT_FALSE(schema->HasQueuedMultiMutations());
+}
+
+// A node whose reader queue is already full refuses the request before it
+// waits for the main thread.
+TEST_F(EnqueueRefusedTest, ShardSearchChecksQueueDepthBeforeApplying) {
+  absl::Cleanup reset = [] {
+    VMSDK_EXPECT_OK(
+        vmsdk::debug::ControlledSet("ForceServerQueueDepthExceeded", "no"));
+  };
+  auto schema = QueueOneMultiWrite();
+  // A search that gets through is refused, so a failure ends at once.
+  ON_CALL(*reader_pool_, Schedule(::testing::_, ::testing::_))
+      .WillByDefault(::testing::Return(false));
+  EXPECT_CALL(*reader_pool_, Schedule(::testing::_, ::testing::_)).Times(0);
+  VMSDK_EXPECT_OK(
+      vmsdk::debug::ControlledSet("ForceServerQueueDepthExceeded", "yes"));
+  grpc::Status status = SearchIndexPartition(*schema);
+
+  EXPECT_EQ(status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED)
+      << "error_message: " << status.error_message();
+  EXPECT_TRUE(Added().empty());
+  EXPECT_TRUE(schema->HasQueuedMultiMutations());
+}
+
+// The reader queue can fill while the request waits for the main thread, so
+// the depth is checked again after the queued writes are applied.
+TEST_F(EnqueueRefusedTest, ShardSearchChecksQueueDepthAfterApplying) {
+  absl::Cleanup reset = [] {
+    VMSDK_EXPECT_OK(
+        vmsdk::debug::ControlledSet("ForceServerQueueDepthExceeded", "no"));
+  };
+  auto schema = QueueOneMultiWrite([] {
+    VMSDK_EXPECT_OK(
+        vmsdk::debug::ControlledSet("ForceServerQueueDepthExceeded", "yes"));
+  });
+  // A search that gets through is refused, so a failure ends at once.
+  ON_CALL(*reader_pool_, Schedule(::testing::_, ::testing::_))
+      .WillByDefault(::testing::Return(false));
+  EXPECT_CALL(*reader_pool_, Schedule(::testing::_, ::testing::_)).Times(0);
+  grpc::Status status = SearchIndexPartition(*schema);
+
+  EXPECT_EQ(status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED)
+      << "error_message: " << status.error_message();
+  EXPECT_THAT(Added(), ::testing::ElementsAre("key0"));
+  EXPECT_FALSE(schema->HasQueuedMultiMutations());
+}
+
+// While a slow script runs or data loads, the main thread runs callbacks from
+// inside the event loop. The shard then searches without applying the queue,
+// so it never sees part of an unfinished script.
+TEST_F(EnqueueRefusedTest, ShardSearchDoesNotApplyQueueWhileScriptRuns) {
+  auto schema = QueueOneMultiWrite();
+  std::optional<std::vector<std::string>> added_at_enqueue;
+  EXPECT_CALL(*reader_pool_, Schedule(::testing::_, ::testing::_))
+      .WillOnce([&](absl::AnyInvocable<void()>, vmsdk::ThreadPool::Priority) {
+        added_at_enqueue = Added();
+        return false;
+      });
+  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(::testing::_))
+      .WillRepeatedly(::testing::Return(VALKEYMODULE_CTX_FLAGS_LUA));
+  grpc::Status status = SearchIndexPartition(*schema);
+
+  EXPECT_EQ(status.error_code(), grpc::StatusCode::UNAVAILABLE)
+      << "error_message: " << status.error_message();
+  ASSERT_TRUE(added_at_enqueue.has_value());
+  EXPECT_TRUE(added_at_enqueue->empty());
+  EXPECT_TRUE(schema->HasQueuedMultiMutations());
 }
 
 }  // namespace valkey_search::coordinator

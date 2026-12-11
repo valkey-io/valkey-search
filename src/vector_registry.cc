@@ -733,29 +733,29 @@ size_t VectorRegistry::GetPendingUnsharesCount() const {
   return count;
 }
 
+void VectorRegistry::MigrateSome(size_t n) {
+  vmsdk::VerifyMainThread();
+  for (auto &[_, tracked] : tracked_vectors_) {
+    if (tracked.NeedsMigration()) {
+      tracked.MigrateSome(n);
+    }
+  }
+  for (auto &[_, keys] : tracked_keys_by_db_) {
+    if (keys.NeedsMigration()) {
+      keys.MigrateSome(n);
+    }
+  }
+  for (auto &[_, pending] : pending_unshares_) {
+    if (pending.NeedsMigration()) {
+      pending.MigrateSome(n);
+    }
+  }
+}
+
 void VectorRegistry::OnServerCronCallback(ValkeyModuleCtx *ctx,
                                           ValkeyModuleEvent eid,
                                           uint64_t subevent, void *data) {
   vmsdk::VerifyMainThread();
-  // Drain every db's tables, so they finish even without traffic.
-  if (vmsdk::HugeMapAdvisoryMigrationEnabled()) {
-    size_t n = vmsdk::HugeMapCronMigrateBatch();
-    for (auto &[_, tracked] : tracked_vectors_) {
-      if (tracked.NeedsMigration()) {
-        tracked.MigrateSome(n);
-      }
-    }
-    for (auto &[_, keys] : tracked_keys_by_db_) {
-      if (keys.NeedsMigration()) {
-        keys.MigrateSome(n);
-      }
-    }
-    for (auto &[_, pending] : pending_unshares_) {
-      if (pending.NeedsMigration()) {
-        pending.MigrateSome(n);
-      }
-    }
-  }
   if (pending_unshares_.empty()) {
     return;
   }

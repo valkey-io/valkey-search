@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "absl/functional/any_invocable.h"
+#include "absl/status/status.h"
 #include "grpcpp/server.h"
 #include "grpcpp/server_context.h"
 #include "grpcpp/support/server_callback.h"
@@ -89,6 +90,10 @@ class Service final : public Coordinator::CallbackService {
                     const SearchIndexPartitionRequest& request,
                     SearchIndexPartitionResponse* response,
                     ArmCompletionCallback on_done, bool multi_arm = false);
+
+  // ResourceExhausted when the reader thread pool's queue is at the
+  // configured limit.
+  absl::Status CheckReaderQueueDepth() const;
 
   void EnqueueSearchRequest(
       std::unique_ptr<RemoteResponderSearch> vector_search_parameters,

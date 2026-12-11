@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
@@ -48,6 +49,7 @@
 #include "src/attribute_data.h"
 #include "src/attribute_data_type.h"
 #include "src/index_schema.pb.h"
+#include "src/indexes/fp16.h"
 #include "src/indexes/index_base.h"
 #include "src/indexes/scoring/scorer.h"
 #include "src/indexes/svs_index.pb.h"
@@ -116,7 +118,8 @@ class VectorSVSTestPeer {
     absl::ReaderMutexLock lock(&index.label_mutex_);
     return index.deleted_ids_.size();
   }
-  static bool CompressionPending(const VectorSVS<float> &index) {
+  template <typename T>
+  static bool CompressionPending(const VectorSVS<T> &index) {
     return index.compression_pending_.load();
   }
   static absl::Status AddPoint(VectorSVS<float> &index, uint64_t id,
@@ -2212,6 +2215,29 @@ TEST_P(VectorSVSSq8MetricTest, RerankReturnsExactDistances) {
     }
   }
 
+  // A KNN at or above the candidate count still re-ranks: every score is the
+  // exact distance of its key.
+  {
+    VMSDK_EXPECT_OK(candidates.SetValue(3));
+    const auto query = VectorToStr(vectors[kNumVectors]);
+    auto all = (*flat)->Search(query, kNumVectors, CancelNever());
+    VMSDK_EXPECT_OK(all);
+    for (const size_t k : {size_t{3}, size_t{5}}) {
+      auto result = (*index)->Search(query, k, CancelNever());
+      VMSDK_EXPECT_OK(result);
+      ASSERT_EQ(result->size(), k);
+      for (const auto &neighbor : *result) {
+        bool found = false;
+        for (const auto &truth : *all) {
+          if (truth.external_id != neighbor.external_id) continue;
+          EXPECT_NEAR(neighbor.distance, truth.distance, 1e-5f) << "k " << k;
+          found = true;
+        }
+        EXPECT_TRUE(found) << "k " << k;
+      }
+    }
+  }
+
   // A range query keeps SVS's own scores, also when its cap is below the
   // candidate count: the radius applies to the distances SVS computes.
   for (size_t q = kNumVectors; q < vectors.size(); ++q) {
@@ -2234,6 +2260,125 @@ TEST_P(VectorSVSSq8MetricTest, RerankReturnsExactDistances) {
       EXPECT_EQ(results[0][r].external_id, results[1][r].external_id)
           << "query " << q << " rank " << r;
       EXPECT_EQ(results[0][r].distance, results[1][r].distance)
+          << "query " << q << " rank " << r;
+    }
+  }
+}
+
+// With fewer candidates than vectors, the re-rank keeps the best k of them
+// by exact distance. At an equal search window its candidates include SQ8's
+// own top k, so its recall is at least SQ8's and every score is exact.
+TEST_P(VectorSVSSq8MetricTest, RerankRecallAtLeastPlain) {
+  constexpr uint32_t kThreshold = 200;
+  constexpr size_t kNumVectors = 1000;
+  constexpr size_t kNumQueries = 50;
+  constexpr size_t kK = 5;
+  constexpr size_t kWindow = 20;
+  const auto metric = GetParam();
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  auto index =
+      VectorSVS<float>::Create(Sq8Proto(kDimensions, metric, kThreshold),
+                               attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto flat = VectorFlat<float>::Create(
+      CreateFlatVectorIndexProto(kDimensions, metric, kNumVectors, kNumVectors),
+      "attribute_identifier_2", attribute_data_type, 0);
+  VMSDK_EXPECT_OK(flat);
+  auto vectors = RandomVectors(kNumVectors + kNumQueries, kDimensions);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**flat, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+
+  size_t plain_hits = 0;
+  size_t rerank_hits = 0;
+  for (size_t q = kNumVectors; q < vectors.size(); ++q) {
+    const auto query = VectorToStr(vectors[q]);
+    auto truth = (*flat)->Search(query, kNumVectors, CancelNever());
+    VMSDK_EXPECT_OK(truth);
+    auto hits = [&](const std::vector<Neighbor> &result, bool exact) {
+      size_t n = 0;
+      for (const auto &neighbor : result) {
+        for (size_t r = 0; r < truth->size(); ++r) {
+          if ((*truth)[r].external_id != neighbor.external_id) continue;
+          if (r < kK) ++n;
+          if (exact) {
+            EXPECT_NEAR(neighbor.distance, (*truth)[r].distance, 1e-5f)
+                << "query " << q;
+          }
+        }
+      }
+      return n;
+    };
+    VMSDK_EXPECT_OK(candidates.SetValue(0));
+    auto plain = (*index)->Search(query, kK, CancelNever(), nullptr, kWindow);
+    VMSDK_EXPECT_OK(plain);
+    plain_hits += hits(*plain, /*exact=*/false);
+    VMSDK_EXPECT_OK(candidates.SetValue(kWindow));
+    auto reranked =
+        (*index)->Search(query, kK, CancelNever(), nullptr, kWindow);
+    VMSDK_EXPECT_OK(reranked);
+    ASSERT_EQ(reranked->size(), kK);
+    rerank_hits += hits(*reranked, /*exact=*/true);
+  }
+  EXPECT_GE(rerank_hits, plain_hits);
+}
+
+// FLOAT16 input: the re-rank scores the stored half-precision vectors, as
+// FLAT does.
+TEST_P(VectorSVSSq8MetricTest, RerankScoresFloat16Input) {
+  constexpr uint32_t kThreshold = 200;
+  constexpr size_t kNumVectors = 300;
+  const auto metric = GetParam();
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  VMSDK_EXPECT_OK(candidates.SetValue(kNumVectors));
+  auto svs_proto = Sq8Proto(kDimensions, metric, kThreshold);
+  svs_proto.set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT16);
+  auto index = VectorSVS<float16>::Create(svs_proto, attribute_identifier,
+                                          attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto flat_proto =
+      CreateFlatVectorIndexProto(kDimensions, metric, kNumVectors, kNumVectors);
+  flat_proto.set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT16);
+  auto flat = VectorFlat<float16>::Create(flat_proto, "attribute_identifier_2",
+                                          attribute_data_type, 0);
+  VMSDK_EXPECT_OK(flat);
+  auto to_fp16 = [](const std::vector<float> &v) {
+    std::string bytes(v.size() * sizeof(float16), '\0');
+    for (size_t i = 0; i < v.size(); ++i) {
+      const float16 h = static_cast<float16>(v[i]);
+      std::memcpy(bytes.data() + i * sizeof(float16), &h, sizeof(float16));
+    }
+    return bytes;
+  };
+  auto vectors = RandomVectors(kNumVectors + 10, kDimensions);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   to_fp16(vectors[i])));
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**flat, IndexToKey(i),
+                                                   to_fp16(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+  for (size_t q = kNumVectors; q < vectors.size(); ++q) {
+    const auto query = to_fp16(vectors[q]);
+    auto result = (*index)->Search(query, 5, CancelNever());
+    VMSDK_EXPECT_OK(result);
+    auto expected = (*flat)->Search(query, 5, CancelNever());
+    VMSDK_EXPECT_OK(expected);
+    ASSERT_EQ(result->size(), expected->size());
+    for (size_t r = 0; r < result->size(); ++r) {
+      EXPECT_EQ((*result)[r].external_id, (*expected)[r].external_id)
+          << "query " << q << " rank " << r;
+      EXPECT_NEAR((*result)[r].distance, (*expected)[r].distance, 1e-5f)
           << "query " << q << " rank " << r;
     }
   }
@@ -2282,7 +2427,8 @@ TEST_P(VectorSVSSq8MetricTest, RerankCoversSmallIndex) {
 
 // A finite COSINE vector whose squared norm overflows float has no usable
 // magnitude, so its exact distance would be NaN. Re-ranked results keep
-// SVS's score for it, so every returned score is finite.
+// SVS's score for it, which is finite here because SVS scores it as a zero
+// vector.
 TEST_F(VectorSVSTest, RerankKeepsScoresFiniteForHugeCosineVectors) {
   constexpr uint32_t kThreshold = 10;
   auto &candidates = options::GetSvsSq8RerankCandidates();

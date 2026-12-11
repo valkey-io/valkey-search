@@ -1120,10 +1120,10 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
               !compression_pending_.load(std::memory_order_acquire)
           ? static_cast<size_t>(options::GetSvsSq8RerankCandidates().GetValue())
           : 0;
-  // Re-ranks even when the index holds no more than k vectors, so the scores
-  // don't depend on the index size.
-  const bool rerank = candidates > k;
-  const size_t fetch = rerank ? std::min(candidates, live) : k;
+  // Every KNN on a converted SQ8 index is re-ranked, so its scores are exact
+  // whatever k and the index size; it fetches at least k candidates.
+  const bool rerank = candidates > 0;
+  const size_t fetch = std::max(k, std::min(candidates, live));
 
   ScopedSvsError err;
   const size_t effective_window = std::max<size_t>(
@@ -1149,8 +1149,8 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
     return SvsErrorToStatus(err.get(), "index_search_topk");
   }
   if (rerank) {
-    // Exact distances, as the base class computes them for pre-filtered
-    // search.
+    // Exact distances from ComputeDistance, the function pre-filtered search
+    // uses. Like SVS's own KNN scores, they aren't clamped.
     const float query_magnitude =
         normalize_ ? CalcReciprocalMagnitude(query, this->GetVectorDataType())
                    : 1.0f;
@@ -1166,9 +1166,10 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
             normalize_ ? query_magnitude * it->second.GetReciprocalMagnitude()
                        : query_magnitude;
         float distance = ComputeDistance(query, it->second, magnitude);
-        // A finite COSINE vector whose squared norm overflows float has a
-        // reciprocal magnitude of 0, so its exact distance is inf * 0. It
-        // keeps SVS's own score, as without the re-rank.
+        // A non-finite exact distance keeps SVS's own score, as without the
+        // re-rank. For example, a finite COSINE vector whose squared norm
+        // overflows float has a reciprocal magnitude of 0, so its exact
+        // distance is inf * 0 (NaN), while SVS scores it as a zero vector.
         if (scoring::IsNaN(distance) || scoring::IsInf(distance)) {
           distance =
               SvsToDistance(this->distance_metric_, results.distances[i]);

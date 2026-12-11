@@ -382,7 +382,12 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
                                        abs=1e-5)
 
         client.hset(f"s:{len(docs) - 1}", mapping={"v": _fp32(docs[-1])})
-        built = scores("sq8", len(docs))
+        # SQ8's own scores, with the re-rank off.
+        client.config_set("search.svs-sq8-rerank-candidates", "0")
+        try:
+            built = scores("sq8", len(docs))
+        finally:
+            client.config_set("search.svs-sq8-rerank-candidates", "20")
         assert _v_index(client, "sq8")["algorithm"]["compression_pending"] \
             == 0
         assert int(client.info("SEARCH")["search_svs_conversions_count"]) \
@@ -405,16 +410,19 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
             assert built[key] == pytest.approx(exact[key], abs=tolerance), \
                 f"doc {i}"
 
-        # A KNN smaller than search.svs-sq8-rerank-candidates (default 20)
-        # re-ranks that many candidates with exact distances, so it scores
-        # like FLAT; with the re-rank off it returns SQ8's own scores.
+        # With the re-rank on (default 20 candidates, or K if larger), KNN
+        # scores are exact, so they match FLAT's for a small and a full K;
+        # with it off a KNN returns SQ8's own scores.
         def top(index, k=3):
             return _score_map(client.execute_command(
                 "FT.SEARCH", index, f"*=>[KNN {k} @v $q]",
-                "PARAMS", "2", "q", _fp32(query), "DIALECT", "2",
+                "PARAMS", "2", "q", _fp32(query), "LIMIT", "0", str(k),
+                "DIALECT", "2",
             ))
 
         assert top("sq8") == pytest.approx(top("flat"), abs=1e-5)
+        assert top("sq8", len(docs)) == pytest.approx(
+            top("flat", len(docs)), abs=1e-5)
         client.config_set("search.svs-sq8-rerank-candidates", "0")
         try:
             plain = top("sq8")

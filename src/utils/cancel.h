@@ -50,7 +50,14 @@ class Token {
     return CheckSources();
   }
 
+  // Cancel may run stop callbacks on this thread.
+  // Do not call it while holding a lock that a callback may need.
+  // Keep callbacks non-blocking.
   void Cancel() { stop_.request_stop(); }
+
+  // A stop token that tracks this token's stop state, for stop_callbacks that
+  // abort in-flight work (for example a gRPC call) when the query is cancelled.
+  std::stop_token GetStopToken() const { return stop_.get_token(); }
 
  private:
   friend Token Make(long long timeout_ms, grpc::CallbackServerContext *context);

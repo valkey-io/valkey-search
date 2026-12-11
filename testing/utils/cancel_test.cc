@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -164,6 +165,70 @@ TEST_F(CancelTest, CopiesShareCancelAndCountOwnPolls) {
   auto other = cancel::Make(kOneHourMs, nullptr);
   cancel::Token(other).Cancel();
   EXPECT_TRUE(other.IsCancelled());
+}
+
+// Check that Cancel invokes a stop callback once.
+TEST_F(CancelTest, StopCallbackFiresOnCancel) {
+  auto token = cancel::Make(kOneHourMs, nullptr);
+  int fired = 0;
+  std::stop_callback stop_callback(token.GetStopToken(), [&] { ++fired; });
+  EXPECT_EQ(fired, 0);
+  token.Cancel();
+  EXPECT_EQ(fired, 1);
+  // Cancel is idempotent.
+  token.Cancel();
+  EXPECT_EQ(fired, 1);
+  EXPECT_TRUE(token.IsCancelled());
+}
+
+// Check that a stopped token invokes a new callback immediately.
+TEST_F(CancelTest, StopCallbackFiresImmediatelyIfAlreadyCancelled) {
+  auto token = cancel::Make(kOneHourMs, nullptr);
+  token.Cancel();
+  bool fired = false;
+  // A stop callback runs at registration if the token is stopped.
+  std::stop_callback stop_callback(token.GetStopToken(), [&] { fired = true; });
+  EXPECT_TRUE(fired);
+}
+
+// A copy's stop token follows the shared stop state.
+TEST_F(CancelTest, CopyStopTokenFollowsSharedCancel) {
+  auto token = cancel::Make(kOneHourMs, nullptr);
+  cancel::Token copy = token;
+  bool fired = false;
+  std::stop_callback stop_callback(copy.GetStopToken(), [&] { fired = true; });
+  token.Cancel();
+  EXPECT_TRUE(fired);
+}
+
+// Check that an expired deadline requests stop.
+TEST_F(CancelTest, TimeoutRequestsStop) {
+  auto token = cancel::Make(0, nullptr);  // Deadline has already passed.
+  bool fired = false;
+  std::stop_callback stop_callback(token.GetStopToken(), [&] { fired = true; });
+  // Poll until the deadline check runs.
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "1"));
+  bool cancelled = false;
+  for (int i = 0; i < 1000 && !cancelled; ++i) {
+    cancelled = token.IsCancelled();
+  }
+  EXPECT_TRUE(cancelled);
+  EXPECT_TRUE(fired);
+}
+
+// Check that a forced timeout requests stop.
+TEST_F(CancelTest, ForceTimeoutRequestsStop) {
+  auto token = cancel::Make(kOneHourMs, nullptr);
+  bool fired = false;
+  std::stop_callback stop_callback(token.GetStopToken(), [&] { fired = true; });
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "1"));
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("ForceTimeout", "yes"));
+  bool cancelled = false;
+  for (int i = 0; i < 1000 && !cancelled; ++i) {
+    cancelled = token.IsCancelled();
+  }
+  EXPECT_TRUE(cancelled);
+  EXPECT_TRUE(fired);
 }
 
 }  // namespace

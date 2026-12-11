@@ -167,7 +167,7 @@ class ValkeyClusterUnderTest:
         Terminated nodes are skipped. A node must miss every attempt to be
         reported, so a single slow PING under load is not enough.
         """
-        suspects = [s for s in self.servers if not s.terminated()]
+        suspects = [s for s in self.servers if s.terminated() is None]
         for attempt in range(attempts):
             if not suspects:
                 return []
@@ -176,7 +176,7 @@ class ValkeyClusterUnderTest:
             still_mute = []
             for server in suspects:
                 # Exited between rounds: terminated, not wedged.
-                if server.terminated():
+                if server.terminated() is not None:
                     continue
                 if not server.is_responsive(timeout_sec=timeout_sec):
                     still_mute.append(server)

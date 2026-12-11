@@ -382,8 +382,8 @@ bool MayExecuteVectorRange(const Predicate *predicate, bool negate) {
 }
 
 struct PrimaryFilterEstimate {
-  size_t size;
-  bool executes_vector_range;
+  size_t size{0};
+  bool executes_vector_range{false};
   // An HNSW walk's cost follows the matches it finds, so a probe capped at a
   // sibling's size stays cheap. A FLAT scan visits every vector regardless,
   // which already costs more than checking that sibling's candidates.
@@ -843,7 +843,7 @@ void EvaluatePrefilteredKeys(
         }
       }
       iterator->Next();
-      if (parameters.cancellation_token->IsCancelled()) {
+      if (parameters.cancellation_token.IsCancelled()) {
         return;
       }
     }
@@ -893,7 +893,7 @@ CalcBestMatchingInkeys(const SearchParameters &parameters,
   // since INKEYS are already unique (flat_hash_set, iterated once).
   absl::flat_hash_set<const char *> top_keys;
   for (const auto &key_str : *parameters.inkeys) {
-    if (parameters.cancellation_token->IsCancelled()) {
+    if (parameters.cancellation_token.IsCancelled()) {
       break;
     }
     InternedStringPtr key = StringInternStore::Intern(key_str);
@@ -1286,7 +1286,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
       if (direct_inkeys &&
           !parameters.index_schema->GetIndexKeyInfo().contains(key)) {
         iterator->Next();
-        if (parameters.cancellation_token->IsCancelled()) {
+        if (parameters.cancellation_token.IsCancelled()) {
           cancelled = true;
           break;
         }
@@ -1298,7 +1298,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
           (parameters.inkeys.has_value() &&
            !parameters.inkeys->contains(key->Str()))) {
         iterator->Next();
-        if (parameters.cancellation_token->IsCancelled()) {
+        if (parameters.cancellation_token.IsCancelled()) {
           cancelled = true;
           break;
         }
@@ -1349,7 +1349,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
         }
       }
       iterator->Next();
-      if (parameters.cancellation_token->IsCancelled()) {
+      if (parameters.cancellation_token.IsCancelled()) {
         cancelled = true;
         break;
       }
@@ -1814,12 +1814,12 @@ absl::StatusOr<std::vector<indexes::BorrowedNeighbor>> DoSearchNonVector(
                             .distance = 0.0f,
                             .score = raw});
         iterator->Next();
-        if (parameters.cancellation_token->IsCancelled()) {
+        if (parameters.cancellation_token.IsCancelled()) {
           break;
         }
       }
       if (borrowed.size() >= max_keys ||
-          parameters.cancellation_token->IsCancelled()) {
+          parameters.cancellation_token.IsCancelled()) {
         break;
       }
     }
@@ -2090,7 +2090,7 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
   // iteration loop produces when it discovers cancellation mid-search) so the
   // coordinator tracker counts this as a "successful" node with 0 results —
   // enabling partial results from other shards that did complete.
-  if (parameters.cancellation_token->IsCancelled()) {
+  if (parameters.cancellation_token.IsCancelled()) {
     return absl::OkStatus();
   }
   // INKEYS with an empty set means no keys can match.

@@ -150,6 +150,9 @@ static inline void raxStackFree(raxStack *ts) {
  * addresses. Note that we add 4 to the node size because the node has a four
  * bytes header. */
 #define raxPadding(nodesize) ((sizeof(void *) - (((nodesize) + 4) % sizeof(void *))) & (sizeof(void *) - 1))
+_Static_assert(offsetof(raxNode, data) == sizeof(raxNode) && // SEARCH
+                   sizeof(raxNode) % sizeof(void *) == 4 % sizeof(void *), // SEARCH
+               "raxPadding assumes a header that is 4 mod pointer size"); // SEARCH
 
 /* Return the pointer to the last child pointer in a node. For the compressed
  * nodes this is the only child pointer. */

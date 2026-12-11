@@ -1,0 +1,1654 @@
+{
+ "boards": {
+  "data": {
+   "repo": "o/r",
+   "generatedAt": "2026-12-10 00:00 UTC",
+   "generatedAtIso": "2026-12-10T00:00:00Z",
+   "recentDays": 30,
+   "recentShown": 20,
+   "boardsRead": true,
+   "boardError": null,
+   "boardProblems": {},
+   "sweepWarnings": [],
+   "eligibilityWarnings": [],
+   "eligibilityPRs": 1,
+   "eligibilityWindowPRs": 1,
+   "eligibilityExtraPRs": 0,
+   "suggestedPRs": 1,
+   "windowDays": 120,
+   "windowFrom": null,
+   "defaultBranch": null,
+   "overview": {
+    "pairs": 6,
+    "unfinished": 5,
+    "suggested": 2,
+    "anyBoardRead": true,
+    "boardsRead": true,
+    "unreadBoards": [],
+    "releases": 4,
+    "openSweeps": 1
+   },
+   "processChecked": "2026-12-10",
+   "releases": [
+    "1.0",
+    "1.1",
+    "1.2",
+    "1.3"
+   ],
+   "perRelease": {
+    "1.0": {
+     "states": {
+      "suggested": 0,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 0,
+     "suggested": 0,
+     "doneOutOfScope": 0,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 36,
+     "boardUrl": "https://x/b36"
+    },
+    "1.1": {
+     "states": {
+      "suggested": 0,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 0,
+     "suggested": 0,
+     "doneOutOfScope": 0,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 34,
+     "boardUrl": "https://x/b34"
+    },
+    "1.2": {
+     "states": {
+      "suggested": 1,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 0,
+     "suggested": 1,
+     "doneOutOfScope": 0,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 58,
+     "boardUrl": "https://x/b58"
+    },
+    "1.3": {
+     "states": {
+      "suggested": 1,
+      "waiting": 1,
+      "not-merged": 1,
+      "other-status": 0,
+      "open-sweep": 1,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 1
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 2,
+     "suggested": 1,
+     "doneOutOfScope": 1,
+     "openSweeps": [
+      51
+     ],
+     "mergedSweeps": 1,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 1,
+     "closedOnlyBackported": 0,
+     "project": 69,
+     "boardUrl": "https://x/b"
+    }
+   },
+   "rows": [
+    {
+     "number": 8,
+     "release": "1.2",
+     "url": "https://x/8",
+     "title": "src 8",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "suggested",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": true,
+     "closedOnly": null,
+     "listedIn": []
+    },
+    {
+     "number": 1,
+     "release": "1.3",
+     "url": "https://x/1",
+     "title": "t1",
+     "author": "a",
+     "authorKind": "user",
+     "mergedAt": "2026-12-09T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "backported",
+     "sweep": 50,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": false,
+     "boardStatus": "Done",
+     "boardStatusAt": "2026-12-05T00:30:00Z",
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 50,
+       "state": "merged"
+      }
+     ]
+    },
+    {
+     "number": 2,
+     "release": "1.3",
+     "url": "https://x/2",
+     "title": "src 2",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "open-sweep",
+     "sweep": 51,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 51,
+       "state": "open"
+      }
+     ]
+    },
+    {
+     "number": 3,
+     "release": "1.3",
+     "url": "https://x/3",
+     "title": "t3",
+     "author": "a",
+     "authorKind": "user",
+     "mergedAt": "2026-12-09T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "waiting",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": true,
+     "boardStatus": "To be backported",
+     "boardStatusAt": "2026-12-09T00:00:00Z",
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": []
+    },
+    {
+     "number": 5,
+     "release": "1.3",
+     "url": "https://github.com/o/r/pull/5",
+     "title": "t5",
+     "author": "a",
+     "authorKind": "user",
+     "mergedAt": null,
+     "sourceState": "CLOSED",
+     "base": "main",
+     "state": "not-merged",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": true,
+     "boardStatus": "To be backported",
+     "boardStatusAt": "2026-12-09T00:00:00Z",
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": []
+    },
+    {
+     "number": 8,
+     "release": "1.3",
+     "url": "https://x/8",
+     "title": "src 8",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "suggested",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": true,
+     "closedOnly": null,
+     "listedIn": []
+    }
+   ],
+   "sweepFixes": [
+    {
+     "number": 4,
+     "release": "1.3",
+     "url": "https://x/4",
+     "title": "src 4",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "agent/backport/sweep/1.3",
+     "state": "sweep-fix",
+     "sweep": 51,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 51,
+       "state": "open"
+      }
+     ]
+    }
+   ],
+   "openSweeps": [
+    {
+     "number": 51,
+     "title": "[backport] Backport sweep for 1.3",
+     "url": "https://x/51",
+     "author": "valkeyrie-ops",
+     "authorKind": "bot",
+     "draft": false,
+     "createdAt": "2026-12-01T00:00:00Z",
+     "lastHumanActivityAt": "2026-12-01T00:00:00Z",
+     "lastHuman": {
+      "login": "valkeyrie-ops",
+      "kind": "opened",
+      "isAuthor": true
+     },
+     "ageDays": 9.0,
+     "idleDays": 9.0,
+     "checks": "none",
+     "failedChecks": null,
+     "checksNeedAction": false,
+     "mergeable": "MERGEABLE",
+     "conflict": false,
+     "stage": "first",
+     "approvals": [],
+     "humanReviewed": false,
+     "reviewers": [],
+     "truncated": [],
+     "release": "1.3",
+     "applied": [
+      2
+     ],
+     "fixes": [
+      4
+     ],
+     "attention": [],
+     "skipped": []
+    }
+   ],
+   "recent": [
+    {
+     "number": 1,
+     "release": "1.3"
+    }
+   ],
+   "sweeps": [
+    {
+     "number": 50,
+     "release": "1.3",
+     "state": "merged",
+     "url": "https://x/50",
+     "title": "[backport] Backport sweep for 1.3",
+     "createdAt": "2026-12-01T00:00:00Z",
+     "mergedAt": "2026-12-05T00:00:00Z",
+     "closedAt": null,
+     "at": "2026-12-05T00:00:00Z",
+     "counts": {
+      "applied": 1,
+      "skipped": 0,
+      "attention": 0
+     }
+    },
+    {
+     "number": 51,
+     "release": "1.3",
+     "state": "open",
+     "url": "https://x/51",
+     "title": "[backport] Backport sweep for 1.3",
+     "createdAt": "2026-12-01T00:00:00Z",
+     "mergedAt": null,
+     "closedAt": null,
+     "at": "2026-12-01T00:00:00Z",
+     "counts": {
+      "applied": 2,
+      "skipped": 0,
+      "attention": 0
+     }
+    }
+   ],
+   "reverts": {},
+   "stageLabels": {
+    "draft": "Draft",
+    "merge": "Waiting on merge",
+    "author": "Waiting on author",
+    "first": "Needs first review",
+    "reviewer": "Waiting on reviewer"
+   }
+  },
+  "warnings": []
+ },
+ "noBoards": {
+  "data": {
+   "repo": "o/r",
+   "generatedAt": "2026-12-10 00:00 UTC",
+   "generatedAtIso": "2026-12-10T00:00:00Z",
+   "recentDays": 30,
+   "recentShown": 20,
+   "boardsRead": false,
+   "boardError": "HTTP 403",
+   "boardProblems": {},
+   "sweepWarnings": [],
+   "eligibilityWarnings": [],
+   "eligibilityPRs": 1,
+   "eligibilityWindowPRs": 1,
+   "eligibilityExtraPRs": 0,
+   "suggestedPRs": 1,
+   "windowDays": 120,
+   "windowFrom": null,
+   "defaultBranch": null,
+   "overview": {
+    "pairs": 4,
+    "unfinished": 4,
+    "suggested": 2,
+    "anyBoardRead": false,
+    "boardsRead": false,
+    "unreadBoards": [
+     "1.0",
+     "1.1",
+     "1.2",
+     "1.3"
+    ],
+    "releases": 4,
+    "openSweeps": 1
+   },
+   "processChecked": "2026-12-10",
+   "releases": [
+    "1.0",
+    "1.1",
+    "1.2",
+    "1.3"
+   ],
+   "perRelease": {
+    "1.0": {
+     "states": {
+      "suggested": 0,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": false,
+     "boardProblem": null,
+     "marked": null,
+     "suggested": 0,
+     "doneOutOfScope": null,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 36,
+     "boardUrl": null
+    },
+    "1.1": {
+     "states": {
+      "suggested": 0,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": false,
+     "boardProblem": null,
+     "marked": null,
+     "suggested": 0,
+     "doneOutOfScope": null,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 34,
+     "boardUrl": null
+    },
+    "1.2": {
+     "states": {
+      "suggested": 1,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": false,
+     "boardProblem": null,
+     "marked": null,
+     "suggested": 1,
+     "doneOutOfScope": null,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 58,
+     "boardUrl": null
+    },
+    "1.3": {
+     "states": {
+      "suggested": 1,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 1,
+      "merged": 1,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": false,
+     "boardProblem": null,
+     "marked": null,
+     "suggested": 1,
+     "doneOutOfScope": null,
+     "openSweeps": [
+      51
+     ],
+     "mergedSweeps": 1,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 69,
+     "boardUrl": null
+    }
+   },
+   "rows": [
+    {
+     "number": 8,
+     "release": "1.2",
+     "url": "https://x/8",
+     "title": "src 8",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "suggested",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": null,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": false,
+     "suggested": true,
+     "closedOnly": null,
+     "listedIn": []
+    },
+    {
+     "number": 1,
+     "release": "1.3",
+     "url": "https://x/1",
+     "title": "src 1",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "merged",
+     "sweep": 50,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": null,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": false,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 50,
+       "state": "merged"
+      }
+     ]
+    },
+    {
+     "number": 2,
+     "release": "1.3",
+     "url": "https://x/2",
+     "title": "src 2",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "open-sweep",
+     "sweep": 51,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": null,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": false,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 51,
+       "state": "open"
+      }
+     ]
+    },
+    {
+     "number": 8,
+     "release": "1.3",
+     "url": "https://x/8",
+     "title": "src 8",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "suggested",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": null,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": false,
+     "suggested": true,
+     "closedOnly": null,
+     "listedIn": []
+    }
+   ],
+   "sweepFixes": [
+    {
+     "number": 4,
+     "release": "1.3",
+     "url": "https://x/4",
+     "title": "src 4",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "agent/backport/sweep/1.3",
+     "state": "sweep-fix",
+     "sweep": 51,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": null,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": false,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 51,
+       "state": "open"
+      }
+     ]
+    }
+   ],
+   "openSweeps": [
+    {
+     "number": 51,
+     "title": "[backport] Backport sweep for 1.3",
+     "url": "https://x/51",
+     "author": "valkeyrie-ops",
+     "authorKind": "bot",
+     "draft": false,
+     "createdAt": "2026-12-01T00:00:00Z",
+     "lastHumanActivityAt": "2026-12-01T00:00:00Z",
+     "lastHuman": {
+      "login": "valkeyrie-ops",
+      "kind": "opened",
+      "isAuthor": true
+     },
+     "ageDays": 9.0,
+     "idleDays": 9.0,
+     "checks": "none",
+     "failedChecks": null,
+     "checksNeedAction": false,
+     "mergeable": "MERGEABLE",
+     "conflict": false,
+     "stage": "first",
+     "approvals": [],
+     "humanReviewed": false,
+     "reviewers": [],
+     "truncated": [],
+     "release": "1.3",
+     "applied": [
+      2
+     ],
+     "fixes": [
+      4
+     ],
+     "attention": [],
+     "skipped": []
+    }
+   ],
+   "recent": [],
+   "sweeps": [
+    {
+     "number": 50,
+     "release": "1.3",
+     "state": "merged",
+     "url": "https://x/50",
+     "title": "[backport] Backport sweep for 1.3",
+     "createdAt": "2026-12-01T00:00:00Z",
+     "mergedAt": "2026-12-05T00:00:00Z",
+     "closedAt": null,
+     "at": "2026-12-05T00:00:00Z",
+     "counts": {
+      "applied": 1,
+      "skipped": 0,
+      "attention": 0
+     }
+    },
+    {
+     "number": 51,
+     "release": "1.3",
+     "state": "open",
+     "url": "https://x/51",
+     "title": "[backport] Backport sweep for 1.3",
+     "createdAt": "2026-12-01T00:00:00Z",
+     "mergedAt": null,
+     "closedAt": null,
+     "at": "2026-12-01T00:00:00Z",
+     "counts": {
+      "applied": 2,
+      "skipped": 0,
+      "attention": 0
+     }
+    }
+   ],
+   "reverts": {},
+   "stageLabels": {
+    "draft": "Draft",
+    "merge": "Waiting on merge",
+    "author": "Waiting on author",
+    "first": "Needs first review",
+    "reviewer": "Waiting on reviewer"
+   }
+  },
+  "warnings": []
+ },
+ "oneBoardUnread": {
+  "data": {
+   "repo": "o/r",
+   "generatedAt": "2026-12-10 00:00 UTC",
+   "generatedAtIso": "2026-12-10T00:00:00Z",
+   "recentDays": 30,
+   "recentShown": 20,
+   "boardsRead": false,
+   "boardError": null,
+   "boardProblems": {
+    "1.2": "the Status field has no \"To be backported\" or \"Done\" option (its options: Todo, Complete)"
+   },
+   "sweepWarnings": [],
+   "eligibilityWarnings": [],
+   "eligibilityPRs": 1,
+   "eligibilityWindowPRs": 1,
+   "eligibilityExtraPRs": 0,
+   "suggestedPRs": 1,
+   "windowDays": 120,
+   "windowFrom": null,
+   "defaultBranch": null,
+   "overview": {
+    "pairs": 6,
+    "unfinished": 5,
+    "suggested": 2,
+    "anyBoardRead": true,
+    "boardsRead": false,
+    "unreadBoards": [
+     "1.2"
+    ],
+    "releases": 4,
+    "openSweeps": 1
+   },
+   "processChecked": "2026-12-10",
+   "releases": [
+    "1.0",
+    "1.1",
+    "1.2",
+    "1.3"
+   ],
+   "perRelease": {
+    "1.0": {
+     "states": {
+      "suggested": 0,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 0,
+     "suggested": 0,
+     "doneOutOfScope": 0,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 36,
+     "boardUrl": "https://x/b36"
+    },
+    "1.1": {
+     "states": {
+      "suggested": 0,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 0,
+     "suggested": 0,
+     "doneOutOfScope": 0,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 34,
+     "boardUrl": "https://x/b34"
+    },
+    "1.2": {
+     "states": {
+      "suggested": 1,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": false,
+     "boardProblem": "the Status field has no \"To be backported\" or \"Done\" option (its options: Todo, Complete)",
+     "marked": null,
+     "suggested": 1,
+     "doneOutOfScope": null,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 58,
+     "boardUrl": "https://x/b58"
+    },
+    "1.3": {
+     "states": {
+      "suggested": 1,
+      "waiting": 1,
+      "not-merged": 1,
+      "other-status": 0,
+      "open-sweep": 1,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 1
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 2,
+     "suggested": 1,
+     "doneOutOfScope": 1,
+     "openSweeps": [
+      51
+     ],
+     "mergedSweeps": 1,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 1,
+     "closedOnlyBackported": 0,
+     "project": 69,
+     "boardUrl": "https://x/b"
+    }
+   },
+   "rows": [
+    {
+     "number": 8,
+     "release": "1.2",
+     "url": "https://x/8",
+     "title": "src 8",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "suggested",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": null,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": false,
+     "suggested": true,
+     "closedOnly": null,
+     "listedIn": []
+    },
+    {
+     "number": 1,
+     "release": "1.3",
+     "url": "https://x/1",
+     "title": "t1",
+     "author": "a",
+     "authorKind": "user",
+     "mergedAt": "2026-12-09T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "backported",
+     "sweep": 50,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": false,
+     "boardStatus": "Done",
+     "boardStatusAt": "2026-12-05T00:30:00Z",
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 50,
+       "state": "merged"
+      }
+     ]
+    },
+    {
+     "number": 2,
+     "release": "1.3",
+     "url": "https://x/2",
+     "title": "src 2",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "open-sweep",
+     "sweep": 51,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 51,
+       "state": "open"
+      }
+     ]
+    },
+    {
+     "number": 3,
+     "release": "1.3",
+     "url": "https://x/3",
+     "title": "t3",
+     "author": "a",
+     "authorKind": "user",
+     "mergedAt": "2026-12-09T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "waiting",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": true,
+     "boardStatus": "To be backported",
+     "boardStatusAt": "2026-12-09T00:00:00Z",
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": []
+    },
+    {
+     "number": 5,
+     "release": "1.3",
+     "url": "https://github.com/o/r/pull/5",
+     "title": "t5",
+     "author": "a",
+     "authorKind": "user",
+     "mergedAt": null,
+     "sourceState": "CLOSED",
+     "base": "main",
+     "state": "not-merged",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": true,
+     "boardStatus": "To be backported",
+     "boardStatusAt": "2026-12-09T00:00:00Z",
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": []
+    },
+    {
+     "number": 8,
+     "release": "1.3",
+     "url": "https://x/8",
+     "title": "src 8",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "suggested",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": true,
+     "closedOnly": null,
+     "listedIn": []
+    }
+   ],
+   "sweepFixes": [
+    {
+     "number": 4,
+     "release": "1.3",
+     "url": "https://x/4",
+     "title": "src 4",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "agent/backport/sweep/1.3",
+     "state": "sweep-fix",
+     "sweep": 51,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 51,
+       "state": "open"
+      }
+     ]
+    }
+   ],
+   "openSweeps": [
+    {
+     "number": 51,
+     "title": "[backport] Backport sweep for 1.3",
+     "url": "https://x/51",
+     "author": "valkeyrie-ops",
+     "authorKind": "bot",
+     "draft": false,
+     "createdAt": "2026-12-01T00:00:00Z",
+     "lastHumanActivityAt": "2026-12-01T00:00:00Z",
+     "lastHuman": {
+      "login": "valkeyrie-ops",
+      "kind": "opened",
+      "isAuthor": true
+     },
+     "ageDays": 9.0,
+     "idleDays": 9.0,
+     "checks": "none",
+     "failedChecks": null,
+     "checksNeedAction": false,
+     "mergeable": "MERGEABLE",
+     "conflict": false,
+     "stage": "first",
+     "approvals": [],
+     "humanReviewed": false,
+     "reviewers": [],
+     "truncated": [],
+     "release": "1.3",
+     "applied": [
+      2
+     ],
+     "fixes": [
+      4
+     ],
+     "attention": [],
+     "skipped": []
+    }
+   ],
+   "recent": [
+    {
+     "number": 1,
+     "release": "1.3"
+    }
+   ],
+   "sweeps": [
+    {
+     "number": 50,
+     "release": "1.3",
+     "state": "merged",
+     "url": "https://x/50",
+     "title": "[backport] Backport sweep for 1.3",
+     "createdAt": "2026-12-01T00:00:00Z",
+     "mergedAt": "2026-12-05T00:00:00Z",
+     "closedAt": null,
+     "at": "2026-12-05T00:00:00Z",
+     "counts": {
+      "applied": 1,
+      "skipped": 0,
+      "attention": 0
+     }
+    },
+    {
+     "number": 51,
+     "release": "1.3",
+     "state": "open",
+     "url": "https://x/51",
+     "title": "[backport] Backport sweep for 1.3",
+     "createdAt": "2026-12-01T00:00:00Z",
+     "mergedAt": null,
+     "closedAt": null,
+     "at": "2026-12-01T00:00:00Z",
+     "counts": {
+      "applied": 2,
+      "skipped": 0,
+      "attention": 0
+     }
+    }
+   ],
+   "reverts": {},
+   "stageLabels": {
+    "draft": "Draft",
+    "merge": "Waiting on merge",
+    "author": "Waiting on author",
+    "first": "Needs first review",
+    "reviewer": "Waiting on reviewer"
+   }
+  },
+  "warnings": [
+   "warning: board 1.2 (project 58): the Status field has no \"To be backported\" or \"Done\" option (its options: Todo, Complete); its waiting and backported rows are left out"
+  ]
+ },
+ "searchCap": {
+  "data": {
+   "repo": "o/r",
+   "generatedAt": "2026-12-10 00:00 UTC",
+   "generatedAtIso": "2026-12-10T00:00:00Z",
+   "recentDays": 30,
+   "recentShown": 20,
+   "boardsRead": true,
+   "boardError": null,
+   "boardProblems": {},
+   "sweepWarnings": [],
+   "eligibilityWarnings": [
+    {
+     "number": null,
+     "url": null,
+     "problem": "the search for merged PRs found 1001 but returns at most 1000, so some PRs' comments were not read"
+    }
+   ],
+   "eligibilityPRs": 1,
+   "eligibilityWindowPRs": 1,
+   "eligibilityExtraPRs": 0,
+   "suggestedPRs": 1,
+   "windowDays": 120,
+   "windowFrom": null,
+   "defaultBranch": null,
+   "overview": {
+    "pairs": 6,
+    "unfinished": 5,
+    "suggested": 2,
+    "anyBoardRead": true,
+    "boardsRead": true,
+    "unreadBoards": [],
+    "releases": 4,
+    "openSweeps": 1
+   },
+   "processChecked": "2026-12-10",
+   "releases": [
+    "1.0",
+    "1.1",
+    "1.2",
+    "1.3"
+   ],
+   "perRelease": {
+    "1.0": {
+     "states": {
+      "suggested": 0,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 0,
+     "suggested": 0,
+     "doneOutOfScope": 0,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 36,
+     "boardUrl": "https://x/b36"
+    },
+    "1.1": {
+     "states": {
+      "suggested": 0,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 0,
+     "suggested": 0,
+     "doneOutOfScope": 0,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 34,
+     "boardUrl": "https://x/b34"
+    },
+    "1.2": {
+     "states": {
+      "suggested": 1,
+      "waiting": 0,
+      "not-merged": 0,
+      "other-status": 0,
+      "open-sweep": 0,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 0
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 0,
+     "suggested": 1,
+     "doneOutOfScope": 0,
+     "openSweeps": [],
+     "mergedSweeps": 0,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 0,
+     "closedOnlyBackported": 0,
+     "project": 58,
+     "boardUrl": "https://x/b58"
+    },
+    "1.3": {
+     "states": {
+      "suggested": 1,
+      "waiting": 1,
+      "not-merged": 1,
+      "other-status": 0,
+      "open-sweep": 1,
+      "merged": 0,
+      "attention": 0,
+      "skipped": 0,
+      "reverted": 0,
+      "closed": 0,
+      "backported": 1
+     },
+     "boardRead": true,
+     "boardProblem": null,
+     "marked": 2,
+     "suggested": 1,
+     "doneOutOfScope": 1,
+     "openSweeps": [
+      51
+     ],
+     "mergedSweeps": 1,
+     "closedSweeps": 0,
+     "revertedSweeps": 0,
+     "recentBackported": 1,
+     "closedOnlyBackported": 0,
+     "project": 69,
+     "boardUrl": "https://x/b"
+    }
+   },
+   "rows": [
+    {
+     "number": 8,
+     "release": "1.2",
+     "url": "https://x/8",
+     "title": "src 8",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "suggested",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": true,
+     "closedOnly": null,
+     "listedIn": []
+    },
+    {
+     "number": 1,
+     "release": "1.3",
+     "url": "https://x/1",
+     "title": "t1",
+     "author": "a",
+     "authorKind": "user",
+     "mergedAt": "2026-12-09T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "backported",
+     "sweep": 50,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": false,
+     "boardStatus": "Done",
+     "boardStatusAt": "2026-12-05T00:30:00Z",
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 50,
+       "state": "merged"
+      }
+     ]
+    },
+    {
+     "number": 2,
+     "release": "1.3",
+     "url": "https://x/2",
+     "title": "src 2",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "open-sweep",
+     "sweep": 51,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 51,
+       "state": "open"
+      }
+     ]
+    },
+    {
+     "number": 3,
+     "release": "1.3",
+     "url": "https://x/3",
+     "title": "t3",
+     "author": "a",
+     "authorKind": "user",
+     "mergedAt": "2026-12-09T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "waiting",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": true,
+     "boardStatus": "To be backported",
+     "boardStatusAt": "2026-12-09T00:00:00Z",
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": []
+    },
+    {
+     "number": 5,
+     "release": "1.3",
+     "url": "https://github.com/o/r/pull/5",
+     "title": "t5",
+     "author": "a",
+     "authorKind": "user",
+     "mergedAt": null,
+     "sourceState": "CLOSED",
+     "base": "main",
+     "state": "not-merged",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": true,
+     "boardStatus": "To be backported",
+     "boardStatusAt": "2026-12-09T00:00:00Z",
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": []
+    },
+    {
+     "number": 8,
+     "release": "1.3",
+     "url": "https://x/8",
+     "title": "src 8",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "main",
+     "state": "suggested",
+     "sweep": null,
+     "revert": null,
+     "outcome": null,
+     "detail": null,
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": true,
+     "closedOnly": null,
+     "listedIn": []
+    }
+   ],
+   "sweepFixes": [
+    {
+     "number": 4,
+     "release": "1.3",
+     "url": "https://x/4",
+     "title": "src 4",
+     "author": "dev",
+     "authorKind": "user",
+     "mergedAt": "2026-12-01T00:00:00Z",
+     "sourceState": "MERGED",
+     "base": "agent/backport/sweep/1.3",
+     "state": "sweep-fix",
+     "sweep": 51,
+     "revert": null,
+     "outcome": null,
+     "detail": "",
+     "marked": false,
+     "boardStatus": null,
+     "boardStatusAt": null,
+     "boardRead": true,
+     "suggested": false,
+     "closedOnly": null,
+     "listedIn": [
+      {
+       "number": 51,
+       "state": "open"
+      }
+     ]
+    }
+   ],
+   "openSweeps": [
+    {
+     "number": 51,
+     "title": "[backport] Backport sweep for 1.3",
+     "url": "https://x/51",
+     "author": "valkeyrie-ops",
+     "authorKind": "bot",
+     "draft": false,
+     "createdAt": "2026-12-01T00:00:00Z",
+     "lastHumanActivityAt": "2026-12-01T00:00:00Z",
+     "lastHuman": {
+      "login": "valkeyrie-ops",
+      "kind": "opened",
+      "isAuthor": true
+     },
+     "ageDays": 9.0,
+     "idleDays": 9.0,
+     "checks": "none",
+     "failedChecks": null,
+     "checksNeedAction": false,
+     "mergeable": "MERGEABLE",
+     "conflict": false,
+     "stage": "first",
+     "approvals": [],
+     "humanReviewed": false,
+     "reviewers": [],
+     "truncated": [],
+     "release": "1.3",
+     "applied": [
+      2
+     ],
+     "fixes": [
+      4
+     ],
+     "attention": [],
+     "skipped": []
+    }
+   ],
+   "recent": [
+    {
+     "number": 1,
+     "release": "1.3"
+    }
+   ],
+   "sweeps": [
+    {
+     "number": 50,
+     "release": "1.3",
+     "state": "merged",
+     "url": "https://x/50",
+     "title": "[backport] Backport sweep for 1.3",
+     "createdAt": "2026-12-01T00:00:00Z",
+     "mergedAt": "2026-12-05T00:00:00Z",
+     "closedAt": null,
+     "at": "2026-12-05T00:00:00Z",
+     "counts": {
+      "applied": 1,
+      "skipped": 0,
+      "attention": 0
+     }
+    },
+    {
+     "number": 51,
+     "release": "1.3",
+     "state": "open",
+     "url": "https://x/51",
+     "title": "[backport] Backport sweep for 1.3",
+     "createdAt": "2026-12-01T00:00:00Z",
+     "mergedAt": null,
+     "closedAt": null,
+     "at": "2026-12-01T00:00:00Z",
+     "counts": {
+      "applied": 2,
+      "skipped": 0,
+      "attention": 0
+     }
+    }
+   ],
+   "reverts": {},
+   "stageLabels": {
+    "draft": "Draft",
+    "merge": "Waiting on merge",
+    "author": "Waiting on author",
+    "first": "Needs first review",
+    "reviewer": "Waiting on reviewer"
+   }
+  },
+  "warnings": [
+   "warning: the search for merged PRs found 1001 but returns at most 1000, so some PRs' comments were not read"
+  ]
+ }
+}

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <thread>
 
 #include "absl/random/random.h"
 #include "absl/synchronization/blocking_counter.h"
@@ -272,6 +273,40 @@ TEST_F(MRMWMutexTest, VerifyMayProlong) {
   write_tasks_completed_notification.WaitForNotification();
   EXPECT_TRUE(thread_pool.MarkForStop(ThreadPool::StopMode::kGraceful).ok());
   thread_pool.JoinWorkers();
+}
+
+TEST_F(MRMWMutexTest, InWritePhase) {
+  MRMWMutexOptions options;
+  options.read_quota_duration = absl::Milliseconds(10);
+  options.read_switch_grace_period = absl::Milliseconds(1);
+  options.write_quota_duration = absl::Milliseconds(1);
+  options.write_switch_grace_period = absl::Microseconds(200);
+  TimeSlicedMRMWMutex mrmw_mutex(options);
+
+  EXPECT_FALSE(mrmw_mutex.InWritePhase());
+
+  absl::Notification writer_done;
+  std::atomic<bool> writer_saw_write_phase{false};
+  std::thread writer;
+  {
+    ReaderMutexLock reader(&mrmw_mutex);
+    EXPECT_FALSE(mrmw_mutex.InWritePhase());
+
+    // A writer waiting behind the reader already counts as a write phase.
+    writer = std::thread([&] {
+      WriterMutexLock lock(&mrmw_mutex);
+      writer_saw_write_phase = mrmw_mutex.InWritePhase();
+      writer_done.Notify();
+    });
+    const absl::Time deadline = absl::Now() + absl::Seconds(5);
+    while (!mrmw_mutex.InWritePhase() && absl::Now() < deadline) {
+      absl::SleepFor(absl::Microseconds(100));
+    }
+    EXPECT_TRUE(mrmw_mutex.InWritePhase());
+  }
+  EXPECT_TRUE(writer_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  writer.join();
+  EXPECT_TRUE(writer_saw_write_phase);
 }
 
 TEST_F(MRMWMutexTest, SkipWait) {

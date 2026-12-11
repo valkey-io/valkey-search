@@ -18,17 +18,7 @@
 namespace valkey_search {
 namespace expr {
 
-// -ffast-math disables std::is_nan and std::is_inf
 static const uint64_t kSignBitMask = 0x8000000000000000ull;
-static const uint64_t kExponentMask = 0x7FF0000000000000ull;
-static const uint64_t kMantissaMask = 0x000FFFFFFFFFFFFFull;
-
-// Built-in isnan doesn't work when compiling with fast-math, which is what we
-// want to do.
-static bool IsNan(const double& d) {
-  uint64_t v = *(uint64_t*)&d;
-  return ((v & kExponentMask) == kExponentMask) && ((v & kMantissaMask) != 0);
-}
 
 Value::Value(double d) { value_ = d; }
 
@@ -65,7 +55,7 @@ std::optional<Value::Nil> Value::AsNil() const {
 }
 
 std::string FormatDouble(double d) {
-  if (IsNan(d)) {
+  if (std::isnan(d)) {
     if (std::signbit(d)) {
       return "-nan";
     } else {
@@ -82,7 +72,7 @@ std::optional<bool> Value::AsBool() const {
   if (auto result = std::get_if<bool>(&value_)) {
     return *result;
   } else if (auto result = std::get_if<double>(&value_)) {
-    if (IsNan(*result)) {
+    if (std::isnan(*result)) {
       return true;
     }
     return !(*result == 0.0);
@@ -114,7 +104,7 @@ std::optional<double> Value::AsDouble() const {
   }
   char* end{nullptr};
   double val = std::strtod(sv.begin(), &end);
-  if (end != sv.end() || IsNan(val)) {
+  if (end != sv.end() || std::isnan(val)) {
     return std::nullopt;
   } else {
     return val;
@@ -175,9 +165,9 @@ std::ostream& operator<<(std::ostream& os, const Value& v) {
 }
 
 static Ordering CompareDoubles(double l, double r) {
-  // -ffast-math doesn't handle compares correctly with infinities or nans, we
-  // do it integer.
-  if (IsNan(l) || IsNan(r)) {
+  // NaN is unordered. Other values compare as sign-magnitude integers, with
+  // -0 equal to 0.
+  if (std::isnan(l) || std::isnan(r)) {
     return Ordering::kUNORDERED;
   }
   union {

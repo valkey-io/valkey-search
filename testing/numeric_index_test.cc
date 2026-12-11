@@ -5,6 +5,7 @@
  *
  */
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -80,6 +81,55 @@ TEST_F(NumericIndexTest, SimpleAddModifyRemove) {
   EXPECT_FALSE(res.value());
   EXPECT_FALSE(index.AddRecord("key5", "aaa").value());
   EXPECT_FALSE(index.ModifyRecord("key5", "aaa").value());
+}
+
+TEST_F(NumericIndexTest, RejectsEveryNaNSpelling) {
+  const std::vector<std::string> nans = {"nan",  "NaN",    "-nan", "+nan",
+                                         "-NaN", "nan(1)", " nan", "nan "};
+  for (size_t i = 0; i < nans.size(); ++i) {
+    const std::string key = "add_" + std::to_string(i);
+    EXPECT_FALSE(index.AddRecord(key, nans[i]).value())
+        << "AddRecord '" << nans[i] << "'";
+    EXPECT_FALSE(index.IsTracked(key)) << nans[i];
+  }
+  for (size_t i = 0; i < nans.size(); ++i) {
+    const std::string key = "mod_" + std::to_string(i);
+    VMSDK_EXPECT_OK(index.AddRecord(key, "1"));
+    EXPECT_FALSE(index.ModifyRecord(key, nans[i]).value())
+        << "ModifyRecord '" << nans[i] << "'";
+    EXPECT_FALSE(index.IsTracked(key)) << nans[i];
+  }
+}
+
+TEST_F(NumericIndexTest, AcceptsInfinities) {
+  EXPECT_TRUE(index.AddRecord("pos", "inf").value());
+  EXPECT_TRUE(index.AddRecord("neg", "-inf").value());
+  EXPECT_TRUE(index.AddRecord("big", "1e309").value());
+  EXPECT_TRUE(index.AddRecord("one", "1").value());
+  const double inf = std::numeric_limits<double>::infinity();
+  auto all = query::NumericPredicate(&index, "a", "id", -inf, true, inf, true);
+  EXPECT_THAT(Fetch(*index.Search(all, false)),
+              testing::UnorderedElementsAre("pos", "neg", "big", "one"));
+  auto finite =
+      query::NumericPredicate(&index, "a", "id", 0.0, true, 2.0, true);
+  EXPECT_THAT(Fetch(*index.Search(finite, false)),
+              testing::UnorderedElementsAre("one"));
+}
+
+TEST_F(NumericIndexTest, NaNLeavesNoStaleEntry) {
+  for (int i = 0; i < 40; ++i) {
+    VMSDK_EXPECT_OK(index.AddRecord("k" + std::to_string(i),
+                                    std::to_string(i < 20 ? i : 100 + i)));
+  }
+  (void)index.AddRecord("bad", "-nan");
+  (void)index.RemoveRecord("bad");
+  const double inf = std::numeric_limits<double>::infinity();
+  auto all = query::NumericPredicate(&index, "a", "id", -inf, true, inf, true);
+  auto keys = Fetch(*index.Search(all, false));
+  EXPECT_EQ(keys.size(), 40u);
+  EXPECT_THAT(keys, testing::Not(testing::Contains("bad")));
+  auto low = query::NumericPredicate(&index, "a", "id", 0.0, true, 19.0, true);
+  EXPECT_EQ(Fetch(*index.Search(low, false)).size(), 20u);
 }
 
 TEST_F(NumericIndexTest, SimpleAddModifyRemove1) {

@@ -31,6 +31,7 @@
 #include "src/version.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
+#include "vmsdk/src/debug.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/testing_infra/module.h"
 #include "vmsdk/src/testing_infra/utils.h"
@@ -2514,6 +2515,408 @@ TEST_F(MetadataManagerTest, CreateEntryOnReplicaTriggersCallbackDuringLoading) {
             absl::StatusCode::kInternal);
   EXPECT_EQ(manager.GetGlobalMetadata()->version_header().top_level_version(),
             3);
+}
+
+class MetadataManagerSenderVersionTest : public MetadataManagerTest {
+ protected:
+  void SetUp() override {
+    MetadataManagerTest::SetUp();
+    ON_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+        .WillByDefault(testing::Return(0));
+    ON_CALL(*kMockValkeyModule,
+            GetClusterNodeInfo(testing::_, testing::StrEq(sender_id_),
+                               testing::_, testing::_, testing::_, testing::_))
+        .WillByDefault([](ValkeyModuleCtx*, const char*, char* ip, char*,
+                          int* port, int*) {
+          strcpy(ip, "127.0.0.1");
+          *port = 1234;
+          return VALKEYMODULE_OK;
+        });
+  }
+
+  InfoIndexPartitionRequest RequestWithSenderVersion(uint64_t version) {
+    InfoIndexPartitionRequest request;
+    request.set_sender_node_id(sender_id_);
+    request.mutable_sender_version_header()->set_top_level_version(version);
+    request.mutable_sender_version_header()->set_top_level_fingerprint(1234);
+    return request;
+  }
+
+  std::string sender_id_ = std::string(VALKEYMODULE_NODE_ID_LEN, 'b');
+};
+
+TEST_F(MetadataManagerSenderVersionTest, AddSenderVersionSetsIdAndHeader) {
+  std::string my_id(VALKEYMODULE_NODE_ID_LEN, 'c');
+  EXPECT_CALL(*kMockValkeyModule, GetMyClusterID())
+      .WillOnce(testing::Return(my_id.c_str()));
+  InfoIndexPartitionRequest request;
+  test_metadata_manager_->AddSenderVersion(request);
+  EXPECT_EQ(request.sender_node_id(), my_id);
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
+      request.sender_version_header(),
+      test_metadata_manager_->GetGlobalMetadata()->version_header()));
+}
+
+TEST_F(MetadataManagerSenderVersionTest, NewerSenderFetchesOncePerVersion) {
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::StrEq("127.0.0.1:21528")))
+      .WillRepeatedly(testing::Return(mock_client));
+  std::vector<GetGlobalMetadataCallback> fetches;
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_))
+      .Times(3)
+      .WillRepeatedly([&](GetGlobalMetadataCallback callback) {
+        fetches.push_back(std::move(callback));
+      });
+
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(1));
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(1));
+  EXPECT_EQ(fetches.size(), 1);
+
+  // A newer version than the one in flight is fetched again.
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(2));
+  EXPECT_EQ(fetches.size(), 2);
+
+  // A failed fetch may be retried by the next check round.
+  GetGlobalMetadataResponse response;
+  for (auto& fetch : fetches) {
+    fetch(grpc::Status(grpc::StatusCode::UNAVAILABLE, ""), response);
+  }
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(2));
+  EXPECT_EQ(fetches.size(), 3);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, CheckStopsRetryingAfterFailures) {
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillRepeatedly(testing::Return(mock_client));
+  std::vector<GetGlobalMetadataCallback> fetches;
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_))
+      .Times(4)
+      .WillRepeatedly([&](GetGlobalMetadataCallback callback) {
+        fetches.push_back(std::move(callback));
+      });
+
+  // A peer that fails fast would otherwise be asked every check round.
+  auto request = RequestWithSenderVersion(1);
+  GetGlobalMetadataResponse response;
+  for (int round = 0; round < 10; ++round) {
+    test_metadata_manager_->HandleSenderVersion(request);
+    if (fetches.size() > static_cast<size_t>(round)) {
+      fetches.back()(grpc::Status(grpc::StatusCode::UNAVAILABLE, ""), response);
+    }
+  }
+  EXPECT_EQ(fetches.size(), 3);
+
+  // The periodic broadcast still retries it.
+  test_metadata_manager_->HandleBroadcastedMetadata(
+      fake_ctx, sender_id_.c_str(),
+      std::make_unique<GlobalMetadataVersionHeader>(
+          request.sender_version_header()));
+  EXPECT_EQ(fetches.size(), 4);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, OlderHeaderDoesNotReplaceNewerFetch) {
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillRepeatedly(testing::Return(mock_client));
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_)).Times(1);
+
+  // A slow check round can arrive after a newer header from the same sender.
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(3));
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(2));
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(3));
+}
+
+TEST_F(MetadataManagerSenderVersionTest, PausedBroadcastsAlsoPauseCheck) {
+  auto mock_client = std::make_shared<MockClient>();
+  ON_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillByDefault(testing::Return(mock_client));
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_)).Times(0);
+  VMSDK_EXPECT_OK(
+      vmsdk::debug::ControlledSet("PauseHandleClusterMessage", "yes"));
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(1));
+  VMSDK_EXPECT_OK(
+      vmsdk::debug::ControlledSet("PauseHandleClusterMessage", "no"));
+}
+
+TEST_F(MetadataManagerSenderVersionTest, CheckFetchInFlightBlocksBroadcast) {
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillRepeatedly(testing::Return(mock_client));
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_)).Times(1);
+
+  auto request = RequestWithSenderVersion(1);
+  test_metadata_manager_->HandleSenderVersion(request);
+  test_metadata_manager_->HandleBroadcastedMetadata(
+      fake_ctx, sender_id_.c_str(),
+      std::make_unique<GlobalMetadataVersionHeader>(
+          request.sender_version_header()));
+}
+
+TEST_F(MetadataManagerSenderVersionTest, FetchedHeaderIsNotRefetchedByCheck) {
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillRepeatedly(testing::Return(mock_client));
+  std::vector<GetGlobalMetadataCallback> fetches;
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_))
+      .Times(2)
+      .WillRepeatedly([&](GetGlobalMetadataCallback callback) {
+        fetches.push_back(std::move(callback));
+      });
+
+  // The fetch finishes without bringing this node up to the sender's
+  // header, as when a concurrent FT.CREATE lost and the sender's check keeps
+  // resending its old header. A brief demotion stands in for that here.
+  auto request = RequestWithSenderVersion(1);
+  test_metadata_manager_->HandleSenderVersion(request);
+  ASSERT_EQ(fetches.size(), 1);
+  int context_flags = VALKEYMODULE_CTX_FLAGS_SLAVE;
+  ON_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillByDefault([&](ValkeyModuleCtx*) { return context_flags; });
+  GetGlobalMetadataResponse response;
+  response.mutable_metadata();
+  fetches[0](grpc::Status::OK, response);
+  context_flags = 0;
+
+  test_metadata_manager_->HandleSenderVersion(request);
+  EXPECT_EQ(fetches.size(), 1);
+
+  // The periodic broadcast still retries it.
+  test_metadata_manager_->HandleBroadcastedMetadata(
+      fake_ctx, sender_id_.c_str(),
+      std::make_unique<GlobalMetadataVersionHeader>(
+          request.sender_version_header()));
+  EXPECT_EQ(fetches.size(), 2);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, EqualSenderDoesNotFetch) {
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_)).Times(0);
+  InfoIndexPartitionRequest request;
+  request.set_sender_node_id(sender_id_);
+  *request.mutable_sender_version_header() =
+      test_metadata_manager_->GetGlobalMetadata()->version_header();
+  test_metadata_manager_->HandleSenderVersion(request);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, OlderSenderDoesNotFetch) {
+  GlobalMetadata metadata;
+  metadata.mutable_version_header()->set_top_level_version(5);
+  VMSDK_EXPECT_OK(test_metadata_manager_->ReconcileMetadata(metadata, "test"));
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_)).Times(0);
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(4));
+}
+
+TEST_F(MetadataManagerSenderVersionTest, RequestWithoutHeaderDoesNotFetch) {
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_)).Times(0);
+  auto request = RequestWithSenderVersion(1);
+  request.clear_sender_version_header();
+  test_metadata_manager_->HandleSenderVersion(request);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, RequestWithoutSenderIdDoesNotFetch) {
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_)).Times(0);
+  auto request = RequestWithSenderVersion(1);
+  request.clear_sender_node_id();
+  test_metadata_manager_->HandleSenderVersion(request);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, ReplicaDoesNotFetch) {
+  ON_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_SLAVE));
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_)).Times(0);
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(1));
+}
+
+TEST_F(MetadataManagerSenderVersionTest, AddSenderVersionWithoutClusterId) {
+  EXPECT_CALL(*kMockValkeyModule, GetMyClusterID())
+      .WillOnce(testing::Return(nullptr));
+  InfoIndexPartitionRequest request;
+  test_metadata_manager_->AddSenderVersion(request);
+  EXPECT_FALSE(request.has_sender_version_header());
+}
+
+TEST_F(MetadataManagerSenderVersionTest, OlderHeaderAfterFailureDoesNotFetch) {
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillRepeatedly(testing::Return(mock_client));
+  std::vector<GetGlobalMetadataCallback> fetches;
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_))
+      .WillRepeatedly([&](GetGlobalMetadataCallback callback) {
+        fetches.push_back(std::move(callback));
+      });
+
+  // Alternating headers must not reset the failure count.
+  GetGlobalMetadataResponse response;
+  for (int round = 0; round < 10; ++round) {
+    size_t before = fetches.size();
+    test_metadata_manager_->HandleSenderVersion(
+        RequestWithSenderVersion(round % 2 == 0 ? 3 : 2));
+    if (fetches.size() > before) {
+      fetches.back()(grpc::Status(grpc::StatusCode::UNAVAILABLE, ""), response);
+    }
+  }
+  EXPECT_EQ(fetches.size(), 3);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, LoadingEndedForgetsFetches) {
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillRepeatedly(testing::Return(mock_client));
+  std::vector<GetGlobalMetadataCallback> fetches;
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_))
+      .Times(2)
+      .WillRepeatedly([&](GetGlobalMetadataCallback callback) {
+        fetches.push_back(std::move(callback));
+      });
+
+  auto request = RequestWithSenderVersion(1);
+  test_metadata_manager_->HandleSenderVersion(request);
+  ASSERT_EQ(fetches.size(), 1);
+  int context_flags = VALKEYMODULE_CTX_FLAGS_SLAVE;
+  ON_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillByDefault([&](ValkeyModuleCtx*) { return context_flags; });
+  GetGlobalMetadataResponse response;
+  response.mutable_metadata();
+  fetches[0](grpc::Status::OK, response);
+  context_flags = 0;
+
+  // An RDB load can replace this node's metadata with an older one.
+  test_metadata_manager_->OnLoadingEnded(fake_ctx);
+  test_metadata_manager_->HandleSenderVersion(request);
+  EXPECT_EQ(fetches.size(), 2);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, PausedNodeRefetchesAfterPause) {
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillRepeatedly(testing::Return(mock_client));
+  std::vector<GetGlobalMetadataCallback> fetches;
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_))
+      .Times(2)
+      .WillRepeatedly([&](GetGlobalMetadataCallback callback) {
+        fetches.push_back(std::move(callback));
+      });
+  int paused = 1;
+  ON_CALL(*kMockValkeyModule, AvoidReplicaTraffic()).WillByDefault([&] {
+    return paused;
+  });
+
+  // A paused primary defers what it fetched, and the check keeps resending
+  // the same header every few milliseconds.
+  auto request = RequestWithSenderVersion(1);
+  test_metadata_manager_->HandleSenderVersion(request);
+  ASSERT_EQ(fetches.size(), 1);
+  GetGlobalMetadataResponse response;
+  response.mutable_metadata();
+  fetches[0](grpc::Status::OK, response);
+  for (int round = 0; round < 10; ++round) {
+    test_metadata_manager_->HandleSenderVersion(request);
+  }
+  EXPECT_EQ(fetches.size(), 1);
+
+  // Once the pause ends, the next check round fetches again, once. When that
+  // fetch completes unpaused, the header is no longer deferred. (A demotion
+  // stands in for applying it, which needs the global instance.)
+  paused = 0;
+  test_metadata_manager_->HandleSenderVersion(request);
+  test_metadata_manager_->HandleSenderVersion(request);
+  EXPECT_EQ(fetches.size(), 2);
+  ON_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_SLAVE));
+  response.mutable_metadata();
+  fetches[1](grpc::Status::OK, response);
+  ON_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillByDefault(testing::Return(0));
+  test_metadata_manager_->HandleSenderVersion(request);
+  EXPECT_EQ(fetches.size(), 2);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, StaleReplyDoesNotEndNewerFetch) {
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillRepeatedly(testing::Return(mock_client));
+  std::vector<GetGlobalMetadataCallback> fetches;
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_))
+      .Times(2)
+      .WillRepeatedly([&](GetGlobalMetadataCallback callback) {
+        fetches.push_back(std::move(callback));
+      });
+
+  auto request = RequestWithSenderVersion(1);
+  test_metadata_manager_->HandleSenderVersion(request);
+  test_metadata_manager_->OnLoadingEnded(fake_ctx);
+  test_metadata_manager_->HandleSenderVersion(request);
+  ASSERT_EQ(fetches.size(), 2);
+
+  // The first fetch's reply must not mark the second one finished.
+  GetGlobalMetadataResponse response;
+  fetches[0](grpc::Status(grpc::StatusCode::UNAVAILABLE, ""), response);
+  test_metadata_manager_->HandleBroadcastedMetadata(
+      fake_ctx, sender_id_.c_str(),
+      std::make_unique<GlobalMetadataVersionHeader>(
+          request.sender_version_header()));
+  EXPECT_EQ(fetches.size(), 2);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, FetchToOldAddressDoesNotBlockNewOne) {
+  int sender_port = 1234;
+  ON_CALL(*kMockValkeyModule,
+          GetClusterNodeInfo(testing::_, testing::StrEq(sender_id_), testing::_,
+                             testing::_, testing::_, testing::_))
+      .WillByDefault(
+          [&](ValkeyModuleCtx*, const char*, char* ip, char*, int* port, int*) {
+            strcpy(ip, "127.0.0.1");
+            *port = sender_port;
+            return VALKEYMODULE_OK;
+          });
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillRepeatedly(testing::Return(mock_client));
+  std::vector<GetGlobalMetadataCallback> fetches;
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_))
+      .Times(2)
+      .WillRepeatedly([&](GetGlobalMetadataCallback callback) {
+        fetches.push_back(std::move(callback));
+      });
+  auto broadcast = [&] {
+    test_metadata_manager_->HandleBroadcastedMetadata(
+        fake_ctx, sender_id_.c_str(),
+        std::make_unique<GlobalMetadataVersionHeader>(
+            RequestWithSenderVersion(1).sender_version_header()));
+  };
+
+  broadcast();
+  broadcast();
+  EXPECT_EQ(fetches.size(), 1);
+
+  // The sender restarted at a new address with the same node id and header.
+  sender_port = 1235;
+  broadcast();
+  EXPECT_EQ(fetches.size(), 2);
+  broadcast();
+  EXPECT_EQ(fetches.size(), 2);
+}
+
+TEST_F(MetadataManagerSenderVersionTest, BroadcastOfOlderHeaderStillFetches) {
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::_))
+      .WillRepeatedly(testing::Return(mock_client));
+  std::vector<GetGlobalMetadataCallback> fetches;
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_))
+      .Times(2)
+      .WillRepeatedly([&](GetGlobalMetadataCallback callback) {
+        fetches.push_back(std::move(callback));
+      });
+  GetGlobalMetadataResponse response;
+  test_metadata_manager_->HandleSenderVersion(RequestWithSenderVersion(3));
+  fetches[0](grpc::Status(grpc::StatusCode::UNAVAILABLE, ""), response);
+
+  // A sender restarted from an older RDB is still newer than this node.
+  test_metadata_manager_->HandleBroadcastedMetadata(
+      fake_ctx, sender_id_.c_str(),
+      std::make_unique<GlobalMetadataVersionHeader>(
+          RequestWithSenderVersion(2).sender_version_header()));
+  EXPECT_EQ(fetches.size(), 2);
 }
 
 }  // namespace valkey_search::coordinator

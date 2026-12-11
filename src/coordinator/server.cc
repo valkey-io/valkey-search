@@ -492,6 +492,9 @@ grpc::ServerUnaryReactor *Service::InfoIndexPartition(
   }
   vmsdk::RunByMain([reactor, response, request,
                     latency_sample = std::move(latency_sample)]() mutable {
+    if (MetadataManager::IsInitialized()) {
+      MetadataManager::Instance().HandleSenderVersion(*request);
+    }
     auto [status, info_response] = Service::GenerateInfoResponse(*request);
     *response = std::move(info_response);
     reactor->Finish(status);

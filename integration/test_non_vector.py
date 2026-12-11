@@ -1168,6 +1168,24 @@ class TestNonVector(ValkeySearchTestCaseBase):
             assert client.execute_command(*doc) == 3
         validate_aggregate_count_distinctish(client)
 
+    def test_aggregate_params_odd_count_rejected(self):
+        """An odd PARAMS count is rejected before any value is read, as
+        FT.SEARCH rejects it."""
+        client: Valkey = self.server.get_new_client()
+        create_indexes(client)
+        for doc in hash_docs:
+            assert client.execute_command(*doc) == 5
+        query = ("FT.AGGREGATE", "products", "@price:[1 1000]", "LOAD", "1", "price")
+        result = client.execute_command(
+            *query, "PARAMS", "4", "lo", "1", "hi", "1000", "LIMIT", "0", "1")
+        assert len(result) == 2
+        for params in (["1", "lo"],
+                       ["3", "lo", "1", "hi", "1000"],
+                       ["3", "lo", "1", "hi", "LIMIT", "0", "10"]):
+            with pytest.raises(ResponseError,
+                               match=r"Parameter count must be an even number"):
+                client.execute_command(*query, "PARAMS", *params)
+
     def test_uningested_multi_field(self):
         """
             Test out the case where some index fields are not ingested. But other numeric and tag fields are.

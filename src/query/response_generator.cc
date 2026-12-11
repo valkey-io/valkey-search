@@ -143,23 +143,8 @@ class PredicateEvaluator : public query::Evaluator {
     // Judges the vector as fetched into records_ (like the tag/numeric checks
     // above), not via the index: this runs post-lock on the main thread, so
     // the lock-free index accessors would race writer threads.
-    auto it = records_.find(predicate.GetIdentifier());
-    if (it == records_.end()) {
-      return EvaluationResult(false);
-    }
-    ValkeyModuleString *record = it->second.value.get();
-    // A JSON vector is fetched as text; convert it the way ingestion does.
-    vmsdk::UniqueValkeyString converted;
-    if (index_schema_.GetAttributeDataType().AttributesProvidedAsString()) {
-      converted = vector_index->NormalizeStringAttribute(
-          vmsdk::RetainUniqueValkeyString(record));
-      if (!converted) {
-        return EvaluationResult(false);
-      }
-      record = converted.get();
-    }
     auto distance = vector_index->RecomputeRangeDistance(
-        vmsdk::ToStringView(record), query_vector);
+        index_schema_.GetAttributeDataType(), records_, query_vector);
     if (!distance.ok() ||
         *distance > static_cast<float>(predicate.GetRadius())) {
       return EvaluationResult(false);
@@ -268,12 +253,19 @@ bool CheckSlotOwnership(ValkeyModuleCtx *ctx, absl::string_view key) {
   return cluster_map->IOwnSlot(static_cast<uint16_t>(slot));
 }
 
+// A document's SORTBY value and the name it is filed under.
+struct SortByContent {
+  std::string lookup_key;
+  vmsdk::UniqueValkeyString value;
+};
+
 absl::StatusOr<RecordsMap> GetContent(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     const query::SearchParameters &parameters,
     const indexes::Neighbor &neighbor,
     const std::optional<std::string> &vector_identifier,
     std::unique_ptr<query::QueryContext> &query_ctx,
+    std::optional<SortByContent> &out_sortby_content,
     FilterVerification *out_verification = nullptr) {
   auto key = neighbor.external_id->Str();
   const bool is_json = attribute_data_type.ToProto() ==
@@ -339,11 +331,7 @@ absl::StatusOr<RecordsMap> GetContent(
       *out_verification = std::move(verification);
     }
   }
-  // Every other fetch is projected below, filter or not. `content` cannot be
-  // handed back as it is: a JSON fetch keys it by views of the identifiers it
-  // was asked for, and `sortby_identifier` dies with this function. The
-  // projection also re-keys the sortby field under its alias, where sorting
-  // looks for it.
+  // Every other fetch is projected below, filter or not.
   if (fetch_whole_hash) {
     // The whole hash was fetched, and the whole hash is what was asked for.
     return content;
@@ -376,51 +364,77 @@ absl::StatusOr<RecordsMap> GetContent(
     if (itr == content.end()) {
       continue;
     }
+    auto id_str =
+        vmsdk::RetainUniqueValkeyString(return_attribute.identifier.get());
+    auto id_view = vmsdk::ToStringView(id_str.get());
     return_content.emplace(
-        vmsdk::ToStringView(return_attribute.identifier.get()),
-        RecordsMapValue(
-            return_attribute.identifier.get(),
-            vmsdk::RetainUniqueValkeyString(itr->second.value.get())));
+        id_view, RecordsMapValue(
+                     std::move(id_str),
+                     vmsdk::RetainUniqueValkeyString(itr->second.value.get())));
   }
 
-  // Add sortby field to return_content for sorting, even when return_attributes
-  // is not empty. Use the alias (sortby_parameter->field) as the key.
   if (parameters.sortby_parameter.has_value()) {
     auto itr = content.find(sortby_identifier);
     if (itr != content.end()) {
-      return_content.emplace(
-          parameters.sortby_parameter->field,
-          RecordsMapValue(
-              vmsdk::MakeUniqueValkeyString(parameters.sortby_parameter->field),
-              vmsdk::RetainUniqueValkeyString(itr->second.value.get())));
+      if (parameters.all_content) {
+        // Reached by JSON only. RediSearch shows the sort field under its
+        // alias in a whole record, so this copy is returned and counted.
+        return_content.emplace(
+            parameters.sortby_parameter->field,
+            RecordsMapValue(
+                vmsdk::MakeUniqueValkeyString(
+                    parameters.sortby_parameter->field),
+                vmsdk::RetainUniqueValkeyString(itr->second.value.get())));
+      } else {
+        // Must match SortByKey, except for an older coordinator, which reads
+        // HASH by alias.
+        std::string sortby_key;
+        if (is_json || !parameters.sortby_by_lookup_key) {
+          sortby_key = parameters.sortby_parameter->field;
+        } else {
+          sortby_key = std::move(sortby_identifier);
+        }
+        out_sortby_content.emplace(SortByContent{
+            .lookup_key = std::move(sortby_key),
+            .value = vmsdk::RetainUniqueValkeyString(itr->second.value.get())});
+      }
     }
   }
 
   return return_content;
 }
 
-// The vector bytes this document holds now, or nullopt if they cannot be read.
+// Adds the SORTBY value to a fetched row.
+void FileSortByContent(RecordsMap &content, SortByContent sortby_content) {
+  auto owned_key = vmsdk::MakeUniqueValkeyString(sortby_content.lookup_key);
+  auto key_view = vmsdk::ToStringView(owned_key.get());
+  content.emplace(key_view, RecordsMapValue(std::move(owned_key),
+                                            std::move(sortby_content.value)));
+}
+
+// The distance from the query to the vector this document holds now, or an
+// error if it holds no usable one.
 //
-// The content already fetched for the reply usually carries them, but a RETURN
-// clause that did not ask for the vector field leaves them out. Reading them
+// The content already fetched for the reply usually carries the vector, but a
+// RETURN clause that did not ask for the vector field leaves it out. Reading it
 // again for that case costs one key open, and only for a document that was
 // actually mutated -- asking for the vector up front would pull a full vector
 // per row through every KNN reply that names its columns.
-std::optional<absl::string_view> CurrentVectorBytes(
+absl::StatusOr<float> RecomputeCurrentDistance(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     const query::SearchParameters &parameters, absl::string_view key,
     const std::string &vector_identifier, const RecordsMap &fetched,
-    RecordsMap &scratch) {
-  auto itr = fetched.find(vector_identifier);
-  if (itr != fetched.end()) {
-    return vmsdk::ToStringView(itr->second.value.get());
+    const indexes::VectorBase &vector_index) {
+  if (fetched.contains(vector_identifier)) {
+    return vector_index.RecomputeDistance(attribute_data_type, fetched,
+                                          parameters.query);
   }
   vmsdk::ValkeySelectDbGuard select_db_guard(ctx, parameters.db_num);
   auto key_str = vmsdk::MakeUniqueValkeyString(key);
   auto key_obj = vmsdk::MakeUniqueValkeyOpenKey(
       ctx, key_str.get(), VALKEYMODULE_OPEN_KEY_NOEXPIRE | VALKEYMODULE_READ);
   if (!key_obj) {
-    return std::nullopt;
+    return absl::NotFoundError("Key not found");
   }
   // Inserted rather than brace-initialized on purpose.
   // `want{vector_identifier}` deduces std::initializer_list<std::string> --
@@ -431,17 +445,11 @@ std::optional<absl::string_view> CurrentVectorBytes(
   // which outlives the fetch.
   absl::flat_hash_set<absl::string_view> want;
   want.insert(vector_identifier);
-  auto records = attribute_data_type.FetchAllAttributes(
-      ctx, vector_identifier, key_obj.get(), key, want);
-  if (!records.ok()) {
-    return std::nullopt;
-  }
-  scratch = std::move(records.value());
-  auto found = scratch.find(vector_identifier);
-  if (found == scratch.end()) {
-    return std::nullopt;
-  }
-  return vmsdk::ToStringView(found->second.value.get());
+  VMSDK_ASSIGN_OR_RETURN(auto records,
+                         attribute_data_type.FetchAllAttributes(
+                             ctx, vector_identifier, key_obj.get(), key, want));
+  return vector_index.RecomputeDistance(attribute_data_type, records,
+                                        parameters.query);
 }
 
 // Adds all local content for neighbors to the list of neighbors.
@@ -501,8 +509,10 @@ void ProcessNeighborsForReply(
       continue;
     }
     FilterVerification verification;
-    auto content = GetContent(ctx, attribute_data_type, parameters, neighbor,
-                              vector_identifier, query_ctx, &verification);
+    std::optional<SortByContent> sortby_content;
+    auto content =
+        GetContent(ctx, attribute_data_type, parameters, neighbor,
+                   vector_identifier, query_ctx, sortby_content, &verification);
     if (!content.ok()) {
       continue;
     }
@@ -538,24 +548,21 @@ void ProcessNeighborsForReply(
         continue;
       }
       if (*db_seq != neighbor.sequence_number) {
-        RecordsMap scratch;
-        auto bytes = CurrentVectorBytes(
+        auto distance = RecomputeCurrentDistance(
             ctx, attribute_data_type, parameters, neighbor.external_id->Str(),
-            *vector_identifier, content.value(), scratch);
-        if (bytes.has_value()) {
-          auto distance =
-              vector_index->RecomputeDistance(*bytes, parameters.query);
-          if (distance.ok()) {
-            neighbor.distance = *distance;
-            // For a query ranked on the distance the two are the same number;
-            // where they are not, Neighbor.score is a relevance the distance
-            // must not overwrite.
-            if (ranks_on_distance) {
-              neighbor.score = *distance;
-            }
-            any_distance_recomputed = true;
-          }
+            *vector_identifier, content.value(), *vector_index);
+        // No usable current vector: drop it, as above.
+        if (!distance.ok()) {
+          continue;
         }
+        neighbor.distance = *distance;
+        // For a query ranked on the distance the two are the same number;
+        // where they are not, Neighbor.score is a relevance the distance
+        // must not overwrite.
+        if (ranks_on_distance) {
+          neighbor.score = *distance;
+        }
+        any_distance_recomputed = true;
       }
     }
 
@@ -588,6 +595,10 @@ void ProcessNeighborsForReply(
 
     // Only assign content if it's within size limit
     if (!size_exceeded) {
+      // Filed after the limits: the sort entry is not a RETURN field.
+      if (sortby_content.has_value()) {
+        FileSortByContent(content.value(), *std::move(sortby_content));
+      }
       neighbor.attribute_contents = std::move(content.value());
     }
   }

@@ -171,6 +171,11 @@ class SingleKeyTermIterator final : public TextIterator {
 // Merges the words' posting lists into one lexically ordered key stream and
 // scores each key; the positions within the current key come from the embedded
 // SingleKeyTermIterator. Entries-fetcher path only (multi-key).
+//
+// key_iterators_ borrow each word's Postings without owning them. The caller
+// must hold the IndexSchema time-sliced mutex in read phase from construction
+// until destruction: writers add and remove keys in place and drop empty
+// Postings, either of which invalidates a live iterator.
 class TermIterator : public TextIterator {
  public:
   using KeyIterators =

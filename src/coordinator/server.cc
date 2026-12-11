@@ -153,8 +153,11 @@ class RemoteResponderSearch : public query::SearchParameters {
   }
 
  private:
+  // Forward sparse errors, including score overflow, to the coordinator.
+  // Only the coordinator knows whether other shards can supply partial hits.
   void QueryCompleteImpl() {
-    if (!search_result.status.ok() && (!enable_partial_results || multi_arm)) {
+    if (!search_result.status.ok() &&
+        (!enable_partial_results || multi_arm || is_sparse_query)) {
       (*on_done)(ToGrpcStatus(search_result.status));
       RecordSearchMetrics(true, std::move(latency_sample));
       return;
@@ -339,9 +342,10 @@ grpc::ServerUnaryReactor *Service::MultiSearchIndexPartition(
     grpc::ServerUnaryReactor *reactor{nullptr};
     std::atomic<int> remaining;
     absl::Mutex mu;
-    // First arm error, if any. A per-arm internal failure is a transport-level
-    // error and must be reported as the reactor's gRPC status (not swallowed as
-    // OK), so gRPC interceptors and node failure counters observe it.
+    // Highest-priority arm error, if any. A per-arm internal failure is a
+    // transport-level error and must be reported as the reactor's gRPC status
+    // (not swallowed as OK), so gRPC interceptors and node failure counters
+    // observe it.
     grpc::Status first_error ABSL_GUARDED_BY(mu);
   };
   auto completion = std::make_shared<Completion>();
@@ -353,7 +357,8 @@ grpc::ServerUnaryReactor *Service::MultiSearchIndexPartition(
     auto *sub_resp = response->mutable_sub_responses(i);
     SearchOneArm(
         context, request->sub_requests(i), sub_resp->mutable_response(),
-        [sub_resp, completion, i](grpc::Status s) {
+        [sub_resp, completion, i,
+         consistent = head.enable_consistency()](grpc::Status s) {
           if (s.ok()) {
             s = ToGrpcStatus(
                 query::ForcedMultiArmFailure(static_cast<size_t>(i)));
@@ -362,7 +367,11 @@ grpc::ServerUnaryReactor *Service::MultiSearchIndexPartition(
           if (!s.ok()) {
             sub_resp->set_error_message(s.error_message());
             absl::MutexLock lock(&completion->mu);
-            if (completion->first_error.ok()) {
+            if (query::PreferArmError(
+                    static_cast<absl::StatusCode>(
+                        completion->first_error.error_code()),
+                    static_cast<absl::StatusCode>(s.error_code()),
+                    consistent)) {
               completion->first_error = s;
             }
           }

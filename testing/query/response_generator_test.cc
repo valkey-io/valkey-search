@@ -167,8 +167,9 @@ TEST_P(ResponseGeneratorTest, ProcessNeighborsForReply) {
           return std::move(returned_records_map);
         });
   }
-  ProcessNeighborsForReply(&fake_ctx, data_type, expected_neighbors, parameters,
-                           parameters.attribute_alias);
+  VMSDK_EXPECT_OK(ProcessNeighborsForReply(&fake_ctx, data_type,
+                                           expected_neighbors, parameters,
+                                           parameters.attribute_alias));
   EXPECT_EQ(expected_neighbors.size(), params.expected_neighbors.size());
   for (size_t i = 0; i < params.expected_neighbors.size(); ++i) {
     EXPECT_EQ(std::string(*expected_neighbors[i].external_id),
@@ -290,8 +291,8 @@ TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyContentLimits) {
         return many_fields_content;
       });
 
-  ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                           parameters.attribute_alias);
+  VMSDK_EXPECT_OK(ProcessNeighborsForReply(
+      &fake_ctx, data_type, neighbors, parameters, parameters.attribute_alias));
 
   // Verify that only the neighbor with small content remains
   // (both large content and many fields neighbors should be filtered out)
@@ -366,8 +367,8 @@ void RunSingleNeighborRecompute(
         return m;
       });
 
-  ProcessNeighborsForReply(fake_ctx, data_type, neighbors, parameters,
-                           vector_identifier);
+  VMSDK_EXPECT_OK(ProcessNeighborsForReply(fake_ctx, data_type, neighbors,
+                                           parameters, vector_identifier));
 }
 }  // namespace
 
@@ -482,8 +483,9 @@ TEST_F(ResponseGeneratorTest, VectorQueryDistanceRecomputedAndReordered) {
         return m;
       });
 
-  ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                           std::make_optional<std::string>("vec"));
+  VMSDK_EXPECT_OK(
+      ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                               std::make_optional<std::string>("vec")));
 
   ASSERT_EQ(neighbors.size(), 2);
   // k1 now sits at 81 and therefore last; k2 keeps the 4 it came in with.
@@ -569,8 +571,9 @@ TEST_F(ResponseGeneratorTest, VectorScoreOnlyArmRefreshesScoreWithDistance) {
         return m;
       });
 
-  ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                           std::make_optional<std::string>("vec"));
+  VMSDK_EXPECT_OK(
+      ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                               std::make_optional<std::string>("vec")));
 
   ASSERT_EQ(neighbors.size(), 2);
   // Re-sorted distance-ascending: k1 moved from 1 to 81.
@@ -669,8 +672,9 @@ void RunTextReplyPath(ValkeyModuleCtx *fake_ctx,
         return m;
       });
 
-  query::ProcessNeighborsForReply(fake_ctx, data_type, neighbors, parameters,
-                                  /*vector_identifier=*/std::nullopt);
+  VMSDK_EXPECT_OK(query::ProcessNeighborsForReply(
+      fake_ctx, data_type, neighbors, parameters,
+      /*vector_identifier=*/std::nullopt));
 }
 }  // namespace
 
@@ -771,8 +775,9 @@ TEST_F(ResponseGeneratorTest, MutatedTagDocumentFollowsRecord) {
                                  vmsdk::MakeUniqueValkeyString(record_color)));
           return m;
         });
-    query::ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                                    /*vector_identifier=*/std::nullopt);
+    VMSDK_EXPECT_OK(query::ProcessNeighborsForReply(
+        &fake_ctx, data_type, neighbors, parameters,
+        /*vector_identifier=*/std::nullopt));
     return neighbors;
   };
 
@@ -1332,8 +1337,8 @@ TEST_P(ResponseGeneratorDbParamTest, ProcessNeighborsForReplySelectsCorrectDB) {
         .WillOnce(testing::Return(VALKEYMODULE_OK));
   }
 
-  query::ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                                  parameters.attribute_alias);
+  VMSDK_EXPECT_OK(query::ProcessNeighborsForReply(
+      &fake_ctx, data_type, neighbors, parameters, parameters.attribute_alias));
 }
 
 TEST_P(ResponseGeneratorDbParamTest, ProcessNeighborsForReplyNoContent) {
@@ -1381,8 +1386,8 @@ TEST_P(ResponseGeneratorDbParamTest, ProcessNeighborsForReplyNoContent) {
         .WillOnce(testing::Return(VALKEYMODULE_OK));
   }
 
-  query::ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                                  parameters.attribute_alias);
+  VMSDK_EXPECT_OK(query::ProcessNeighborsForReply(
+      &fake_ctx, data_type, neighbors, parameters, parameters.attribute_alias));
   EXPECT_EQ(neighbors.size(), 1);
 }
 
@@ -1433,8 +1438,8 @@ TEST_F(ResponseGeneratorTest, SortByValueFiledForTheCoordinatorVersion) {
          .alias = vmsdk::MakeUniqueValkeyString("n")});
     std::vector<indexes::Neighbor> neighbors;
     neighbors.push_back(indexes::Neighbor(StringInternStore::Intern("k1"), 0));
-    ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                             std::nullopt);
+    VMSDK_EXPECT_OK(ProcessNeighborsForReply(&fake_ctx, data_type, neighbors,
+                                             parameters, std::nullopt));
     ASSERT_EQ(neighbors.size(), 1);
     std::unordered_map<std::string, std::string> expected{{"n", "1"}};
     expected.emplace(new_coordinator ? "a" : "s", "7");

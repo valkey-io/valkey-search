@@ -3831,10 +3831,8 @@ TEST_F(IndexSchemaTest, IsInDBMatchesDbNum) {
   EXPECT_FALSE(index_schema->IsInDB(1));
 }
 
-// GetMinVersion must move an index schema to the 1.3 floor if and ONLY IF it
-// uses one of the new low-precision vector storage types. Nothing else about a
-// schema may push it to 1.3, or older modules would needlessly refuse to load
-// schemas they can in fact interpret.
+// Only schema features that older modules cannot interpret should raise the
+// minimum version. Ordinary FLOAT32 vectors remain backward compatible.
 namespace {
 
 data_model::IndexSchema MakeSchemaWithVectorType(
@@ -3859,6 +3857,27 @@ vmsdk::ValkeyVersion MinVersionOf(const data_model::IndexSchema &schema) {
   auto version = IndexSchema::GetMinVersion(any);
   CHECK_OK(version);
   return *version;
+}
+
+TEST(IndexSchemaMinVersionTest, SparseVectorRequires13) {
+  data_model::IndexSchema schema;
+  schema.set_name("idx");
+  schema.add_attributes()->mutable_index()->mutable_sparse_index();
+  EXPECT_EQ(MinVersionOf(schema), kRelease13);
+}
+
+TEST(IndexSchemaMinVersionTest, SparsePreservesTextLanguageValidation) {
+  data_model::IndexSchema schema;
+  schema.set_name("idx");
+  schema.add_attributes()->mutable_index()->mutable_sparse_index();
+  schema.add_attributes()->mutable_index()->mutable_text_index();
+  schema.set_language(data_model::LANGUAGE_ENGLISH);
+  EXPECT_EQ(MinVersionOf(schema), kRelease13);
+  schema.set_language(static_cast<data_model::Language>(999));
+  google::protobuf::Any any;
+  any.PackFrom(schema);
+  EXPECT_EQ(IndexSchema::GetMinVersion(any).status().code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 TEST(IndexSchemaMinVersionTest, Float32VectorDoesNotRequire13) {

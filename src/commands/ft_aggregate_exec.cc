@@ -1474,9 +1474,9 @@ absl::StatusOr<std::pair<size_t, size_t>> PrepareNeighborRecords(
   // aggregation pipeline, there is no need to revalidate keys and recompute
   // scores.
   if (!parameters.NoProcessingRequired()) {
-    query::ProcessNeighborsForReply(
+    VMSDK_RETURN_IF_ERROR(query::ProcessNeighborsForReply(
         ctx, parameters.index_schema->GetAttributeDataType(), neighbors,
-        parameters, vector_identifier);
+        parameters, vector_identifier));
   }
 
   return std::make_pair(key_index, scores_index);

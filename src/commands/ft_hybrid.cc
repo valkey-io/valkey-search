@@ -108,8 +108,14 @@ std::vector<indexes::Neighbor> BuildFusedNeighbors(
       auto metric = i < params.per_arm_distance_metric.size()
                         ? params.per_arm_distance_metric[i]
                         : data_model::DISTANCE_METRIC_UNSPECIFIED;
-      ConvertVectorArmScoresToSimilarity(params.per_arm_results[i].neighbors,
-                                         metric);
+      if (i < params.per_arm_sparse.size() && params.per_arm_sparse[i]) {
+        for (auto &neighbor : params.per_arm_results[i].neighbors) {
+          neighbor.score = -neighbor.distance;
+        }
+      } else {
+        ConvertVectorArmScoresToSimilarity(params.per_arm_results[i].neighbors,
+                                           metric);
+      }
     }
     rank_fusion::ArmInput in;
     in.neighbors = &params.per_arm_results[i].neighbors;
@@ -352,10 +358,10 @@ absl::StatusOr<RecordsMap> FetchRecordForRevalidation(
 // matching, or newly near enough to enter the vector arm's top K. Those were
 // never in any arm's list and nothing short of re-running the arms would find
 // them. The single-arm path has the same limit.
-void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
+absl::Status RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
   vmsdk::VerifyMainThread();
   if (params.index_schema == nullptr) {
-    return;
+    return absl::OkStatus();
   }
   // Arm parameters come back in completion order, so they are indexed by the
   // arm_index each one recorded. An arm that failed to dispatch left a null.
@@ -408,9 +414,11 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
         i < params.per_arm_score_is_distance.size() &&
         params.per_arm_score_is_distance[i];
     indexes::VectorBase *vector_index = nullptr;
+    bool sparse = false;
     if (arm_score_is_distance) {
       auto index = params.index_schema->GetIndex(arm->attribute_alias);
       if (index.ok()) {
+        sparse = (*index)->GetIndexerType() == indexes::IndexerType::kSparse;
         vector_index = dynamic_cast<indexes::VectorBase *>(index->get());
       }
     }
@@ -424,7 +432,7 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
     // from this same attribute_alias, so reaching here means the schema
     // changed underneath the query.
     const bool can_recompute_distance = arm_score_is_distance &&
-                                        vector_index != nullptr &&
+                                        (sparse || vector_index != nullptr) &&
                                         vector_identifier[i].has_value();
     std::unique_ptr<query::QueryContext> query_ctx;
     std::vector<char> drop(neighbors.size(), 0);
@@ -466,9 +474,13 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
         continue;
       }
       if (can_recompute_distance) {
-        auto distance = vector_index->RecomputeDistance(attribute_data_type,
-                                                        records, arm->query);
+        auto distance = query::RecomputeKnnDistance(
+            attribute_data_type, records, *arm, *vector_identifier[i],
+            vector_index, n.external_id);
         if (!distance.ok()) {
+          if (sparse && !absl::IsNotFound(distance.status())) {
+            return distance.status();
+          }
           // Missing or unusable current vector: no current distance.
           drop[j] = 1;
           ++dropped;
@@ -520,6 +532,7 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
                        });
     }
   }
+  return absl::OkStatus();
 }
 
 // SearchParameters used to drive the SINGLE, atomic, post-fusion content
@@ -613,8 +626,20 @@ class ArmGate : public query::SearchParameters {
   }
 
  private:
-  void DoComplete(std::unique_ptr<query::SearchParameters> /*self*/) {
+  void DoComplete(std::unique_ptr<query::SearchParameters> self) {
+    for (auto &owner : envelope->retained_arm_owners) {
+      auto *arm = dynamic_cast<MultiArmShim *>(owner.get());
+      if (arm && arm->arm_index < envelope->per_arm_results.size() &&
+          DeferSparseRescore(
+              self, *arm,
+              envelope->per_arm_results[arm->arm_index].neighbors)) {
+        return;
+      }
+    }
     auto env = std::move(envelope);
+    if (search_result.status.ok()) {
+      search_result.status = RevalidateArmsBeforeFusion(*env);
+    }
     if (!search_result.status.ok()) {
       // A cancelled query or a dropped index. Surface it rather than fusing
       // whatever the arms happened to return.
@@ -624,7 +649,6 @@ class ArmGate : public query::SearchParameters {
       raw->blocked_client->UnblockClient();
       return;
     }
-    RevalidateArmsBeforeFusion(*env);
     FuseAndResolveLocal(std::move(env));
   }
 };

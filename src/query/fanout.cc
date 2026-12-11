@@ -55,6 +55,17 @@ namespace valkey_search::query::fanout {
 CONTROLLED_BOOLEAN(ForceInvalidSlotFingerprint, false);
 
 struct NeighborComparator {
+  // Selects the shard-local tie order so coordinator top-K agrees with it.
+  explicit NeighborComparator(const SearchParameters &params) {
+    if (params.index_schema && params.IsVectorQuery()) {
+      auto index = params.index_schema->GetIndex(params.attribute_alias);
+      sparse = index.ok() &&
+               (*index)->GetIndexerType() == indexes::IndexerType::kSparse;
+    }
+  }
+
+  bool sparse = false;
+  // Keeps the worst retained hit at the root of the merge heap.
   bool operator()(const indexes::Neighbor &a,
                   const indexes::Neighbor &b) const {
     // Max heap on distance, to pop off the furthest vector during KNN
@@ -68,6 +79,9 @@ struct NeighborComparator {
     // Secondary sort: by key for consistent ordering when distances are equal.
     // The full string compare is required because for external keys there is no
     // guarantee of the stability of the InternedStringPtr across invocations.
+    // Sparse shard-local top-K orders equal distances by ascending key. Keep
+    // the largest tied key at the heap root so it is evicted first.
+    if (sparse) return a.external_id->Str() < b.external_id->Str();
     return a.external_id->Str() > b.external_id->Str();
   }
 };
@@ -89,6 +103,7 @@ struct SearchPartitionResultsTracker {
   // Since there can only be a single LocalResponder, this doesn't need a lock.
   //
   std::unique_ptr<SearchParameters> local_responder_;
+  const NeighborComparator order;
   std::priority_queue<indexes::Neighbor, std::vector<indexes::Neighbor>,
                       NeighborComparator>
       results ABSL_GUARDED_BY(mutex);
@@ -98,9 +113,7 @@ struct SearchPartitionResultsTracker {
   std::atomic_bool consistency_failed{false};
   std::atomic<size_t> accumulated_total_count{0};
   std::atomic_bool has_successful_node{false};  // Whether any node succeeded
-  std::atomic_bool has_node_error{false};       // Whether any node failed
-  absl::Status first_node_error
-      ABSL_GUARDED_BY(mutex);  // First error encountered
+  absl::Status node_error ABSL_GUARDED_BY(mutex);
 
   // Silent mode (FT.HYBRID multi-arm fanout): when meta_tracker_ is set, the
   // destructor reports this arm's merged result to the meta-tracker instead of
@@ -111,18 +124,30 @@ struct SearchPartitionResultsTracker {
 
   SearchPartitionResultsTracker(int outstanding_requests, int k,
                                 std::unique_ptr<SearchParameters> parameters)
-      : outstanding_requests(outstanding_requests),
+      : order(*parameters),
+        results(order),
+        outstanding_requests(outstanding_requests),
         parameters(std::move(parameters)) {}
+
+  // Invalid sparse inputs and scores invalidate the whole ranking, even if
+  // another shard succeeded or a transport failure arrived first.
+  bool IsSparseError(const absl::Status &status) const {
+    return order.sparse && absl::IsInvalidArgument(status);
+  }
+
+  // Local and remote responders use the same error precedence.
+  void RecordError(const absl::Status &status)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+    if (node_error.ok() || IsSparseError(status)) {
+      node_error = status;
+    }
+  }
 
   void HandleResponse(coordinator::SearchIndexPartitionResponse &response,
                       const std::string &address, const grpc::Status &status) {
     if (!status.ok()) {
       absl::MutexLock lock(&mutex);
-      // Store first error for partial results disabled case
-      if (!has_node_error.load()) {
-        has_node_error.store(true);
-        first_node_error = ToAbslStatus(status);
-      }
+      RecordError(ToAbslStatus(status));
       if (parameters->enable_consistency &&
           status.error_code() == grpc::FAILED_PRECONDITION) {
         consistency_failed.store(true);
@@ -196,6 +221,7 @@ struct SearchPartitionResultsTracker {
     accumulated_total_count.fetch_add(count, std::memory_order_relaxed);
   }
 
+  // Merges one hit, using sparse key ties when the global heap is full.
   void AddResult(indexes::Neighbor &neighbor)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
     // For non-vector queries, we can add the result directly.
@@ -205,7 +231,8 @@ struct SearchPartitionResultsTracker {
     }
     if (results.size() < parameters->k) {
       results.emplace(std::move(neighbor));
-    } else if (neighbor.distance < results.top().distance) {
+    } else if (order.sparse ? order(neighbor, results.top())
+                            : neighbor.distance < results.top().distance) {
       results.emplace(std::move(neighbor));
       results.pop();
     }
@@ -220,12 +247,10 @@ struct SearchPartitionResultsTracker {
     if (consistency_failed) {
       // Consistency failures always take precedence
       status = absl::FailedPreconditionError(kFailedPreconditionMsg);
-    } else if (has_node_error.load() && (!parameters->enable_partial_results ||
-                                         !has_successful_node.load())) {
-      // Use first error when:
-      // - Partial results disabled (any error fails the operation), OR
-      // - Partial results enabled but no nodes succeeded (all failed)
-      status = first_node_error;
+    } else if (!node_error.ok() &&
+               (!parameters->enable_partial_results ||
+                !has_successful_node.load() || IsSparseError(node_error))) {
+      status = node_error;
     } else {
       // No errors detected - success case
       std::vector<indexes::Neighbor> neighbors;
@@ -305,13 +330,9 @@ class LocalResponderSearch : public query::SearchParameters {
       tracker->AddResults(search_result.neighbors);
       tracker->AddTotalCount(search_result.total_count);
     } else {
-      // Store first error for partial results disabled case
       {
         absl::MutexLock lock(&tracker->mutex);
-        if (!tracker->has_node_error.load()) {
-          tracker->has_node_error.store(true);
-          tracker->first_node_error = search_result.status;
-        }
+        tracker->RecordError(search_result.status);
       }
       // Only add results if partial results are enabled
       if (enable_partial_results) {
@@ -483,10 +504,12 @@ absl::Status PerformSearchFanoutAsync(
 class LocalMultiArmGate {
  public:
   explicit LocalMultiArmGate(
-      std::vector<std::shared_ptr<SearchPartitionResultsTracker>> trackers)
+      std::vector<std::shared_ptr<SearchPartitionResultsTracker>> trackers,
+      bool consistent)
       : trackers_(std::move(trackers)),
         arms_(trackers_.size()),
-        remaining_(trackers_.size()) {}
+        remaining_(trackers_.size()),
+        consistent_(consistent) {}
 
   // `arm` is null for an arm that never ran.
   void Report(size_t arm_index, std::unique_ptr<SearchParameters> arm,
@@ -497,7 +520,7 @@ class LocalMultiArmGate {
     absl::Status first_error;
     {
       absl::MutexLock lock(&mutex_);
-      if (!status.ok() && first_error_.ok()) {
+      if (PreferArmError(first_error_.code(), status.code(), consistent_)) {
         first_error_ = status;
       }
       arms_[arm_index] = std::move(arm);
@@ -536,6 +559,7 @@ class LocalMultiArmGate {
   std::vector<std::unique_ptr<SearchParameters>> arms_ ABSL_GUARDED_BY(mutex_);
   size_t remaining_ ABSL_GUARDED_BY(mutex_);
   absl::Status first_error_ ABSL_GUARDED_BY(mutex_);
+  const bool consistent_;
 };
 
 // A local multi-arm search arm; reports to the gate, not its tracker.
@@ -783,7 +807,8 @@ absl::Status PerformMultiSearchFanoutAsync(
   if (has_local_target) {
     // Every arm must be accounted for, so nothing in this loop returns early.
     // A failed arm is reported to the gate, so it still counts down.
-    auto gate = std::make_shared<LocalMultiArmGate>(per_arm_trackers);
+    auto gate = std::make_shared<LocalMultiArmGate>(
+        per_arm_trackers, arm_requests.front()->enable_consistency());
     for (size_t i = 0; i < num_arms; ++i) {
       auto local_parameters = std::make_unique<LocalMultiArmResponder>();
       auto convert = coordinator::GRPCSearchRequestToParameters(

@@ -31,6 +31,7 @@ FT.CREATE <index-name>
                   NUMERIC
                 | TAG [SEPARATOR <sep>] [CASESENSITIVE]
                 | TEXT [NOSTEM] [WITHSUFFIXTRIE | NOSUFFIXTRIE] [WEIGHT <weight>]
+                | SPARSE
                 | VECTOR [HNSW | FLAT] <attr_count> [<attribute_name> <attribute_value>]+
             [SORTABLE [UNF]]
         )+
@@ -101,6 +102,14 @@ See [Text Field Format](../topics/search-data-formats.md#text-fields) for more d
 
 See [Numeric Field Format](../topics/search-data-formats.md#numeric-fields) for details and examples.
 
+`SPARSE` indexes a variable-length list of weighted dimensions on HASH documents. Use `<field> [AS <alias>] SPARSE` directly in the schema. Each HASH value contains little-endian pairs of a UINT32 dimension and FLOAT32 weight in strictly increasing dimension order. The field accepts no algorithm parameters, `SORTABLE` or `UNF`.
+
+```text
+FT.CREATE items ON HASH PREFIX 1 item: SCHEMA features AS embedding SPARSE region TAG
+```
+
+Write the binary value to `features` with `HSET` and query `@embedding` with KNN. See [Managed sparse vectors](../managed_sparse.md) for encoding, ranking and hybrid examples.
+
 `VECTOR`: A vector field contains a vector. Two vector indexing algorithms are currently supported: HNSW (Hierarchical Navigable Small World) and FLAT (brute force). Each algorithm has a set of additional attributes, some required and other optional.
 
 - `FLAT:` This algorithm provides exact answers, but has runtime proportional to the number of indexed vectors and thus may not be appropriate for large data sets.
@@ -125,9 +134,9 @@ For the distance formula of each metric, see [Vector Distance](../topics/search-
 
 ### Field options
 
-`SORTABLE` (optional): This parameter is not required. Any field may be used with `SORTBY` whether or not it is declared `SORTABLE`. It is recorded on the attribute and reported by [`FT.INFO`](ft.info.md), but does not otherwise affect indexing or query behavior. `SORTABLE` on a `VECTOR` field is accepted but has no effect and is not reported.
+`SORTABLE` (optional): This parameter is not required. The schema rejects `SORTABLE` on `SPARSE` fields. `FT.SEARCH` still accepts `SORTBY` on a sparse alias and compares the raw HASH bytes. To order by distance, sort by the KNN score alias instead. Other fields may also be used with `SORTBY` without declaring `SORTABLE`. It is recorded on the attribute and reported by [`FT.INFO`](ft.info.md), but does not otherwise affect indexing or query behavior. `SORTABLE` on a `VECTOR` field is accepted but has no effect and is not reported.
 
-- `UNF` (optional): Only valid immediately after `SORTABLE`. In RediSearch this keeps the sort value of a `SORTABLE` field in its original form instead of converting it to lowercase. `SORTBY` never converts the sort value to lowercase, so this has no effect beyond being reported by [`FT.INFO`](ft.info.md). It is accepted on any field type, but reported by `FT.INFO` only for `TAG` and `TEXT`.
+- `UNF` (optional): Only valid immediately after `SORTABLE`. In RediSearch this keeps the sort value of a `SORTABLE` field in its original form instead of converting it to lowercase. `SORTBY` never converts the sort value to lowercase, so this has no effect beyond being reported by [`FT.INFO`](ft.info.md). It is accepted wherever `SORTABLE` is allowed and reported by `FT.INFO` only for `TAG` and `TEXT`.
 
 ## Reply
 

@@ -145,7 +145,8 @@ absl::Status ExecuteCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
 // Common stuff for FT.SEARCH and FT.AGGREGATE command
 //
 struct QueryCommand : public query::SearchParameters {
-  QueryCommand(int db_num) : query::SearchParameters(0, nullptr, db_num) {}
+  QueryCommand(int db_num)
+      : query::SearchParameters(0, cancel::Token(), db_num) {}
   //
   // Start of command. Thin wrapper around ExecuteCommand<QueryCommand> kept
   // for source-compat with FTSearchCmd / FTAggregateCmd call sites.

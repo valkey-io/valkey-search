@@ -406,7 +406,9 @@ SearchCommand::ReturnFields SearchCommand::CollectReturnFields(
     absl::string_view ret_id =
         vmsdk::ToStringView(return_attribute.identifier.get());
     if (is_vector && vmsdk::ToStringView(score_as.get()) == ret_id) {
-      fields.push_back({.name = ret_id, .is_distance = true});
+      fields.push_back(
+          {.name = vmsdk::ToStringView(return_attribute.alias.get()),
+           .is_distance = true});
       continue;
     }
     if (!format.vr_field.empty() && ret_id == format.vr_field) {

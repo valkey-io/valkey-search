@@ -514,6 +514,16 @@ void MetadataManager::HandleBroadcastedMetadata(
                    "replica";
             return;
           }
+          // Reconciliation replicates FT.INTERNAL_UPDATE, which the server
+          // refuses or asserts on while writes are paused (CLIENT PAUSE,
+          // SHUTDOWN waiting for replicas, failover, slot migration). The
+          // version is not stored, so the next metadata broadcast retries.
+          if (ValkeyModule_AvoidReplicaTraffic()) {
+            VMSDK_LOG_EVERY_N_SEC(NOTICE, ctx, 1)
+                << "Deferring metadata reconciliation because writes are "
+                   "paused";
+            return;
+          }
           VMSDK_LOG_EVERY_N_SEC(DEBUG, ctx, 1)
               << "Got GlobalMetadata from " << address << ": "
               << schema->DebugString();
@@ -938,40 +948,21 @@ explicitly ignored allowing for potential future expandability.
 */
 
 ObjName ObjName::Decode(absl::string_view encoded) {
-  auto hash_tag = vmsdk::ParseHashTag(encoded);
-  if (hash_tag) {
-    std::string_view front_tag = *hash_tag;
-    CHECK(encoded.size() >= 3);  // hash_tag means >= 3 chars
-    if (front_tag.data() == (encoded.data() + 1)) {
-      std::string db_num_str;
-      while (!front_tag.empty() && std::isdigit(front_tag.front())) {
-        db_num_str += front_tag.front();
-        front_tag.remove_prefix(1);
-      }
-      if (!front_tag.empty()) {
-        VMSDK_LOG_EVERY_N_SEC(NOTICE, nullptr, 10)
-            << "Ignoring extended index name metadata";
-      }
-      if (!db_num_str.empty()) {
-        // Found valid 9/1.1 encoding.
-        return {static_cast<uint32_t>(std::stoul(db_num_str)),
-                encoded.substr(hash_tag->size() + 2)};
-      }
-    }
-    VMSDK_LOG_EVERY_N(WARNING, nullptr, 10)
-        << "Found invalid encoded index name: "
-        << vmsdk::config::RedactIfNeeded(encoded);
+  if (auto db_num = vmsdk::ParseDbTag(encoded)) {
+    // 9/1.1 encoding.
+    return {*db_num, encoded.substr(encoded.find('}') + 1)};
   }
-  // Assume 8/1.0 encoding.
+  // 8/1.0 encoding.
   return {0, encoded};
 }
 
 std::string ObjName::Encode() const {
-  if (db_num_ == 0) {
+  if (db_num_ == 0 && !vmsdk::ParseDbTag(name_).has_value()) {
     // 8/1.0 encoding.
     return name_;
   }
-  // 9/1.1 encoding.
+  // 9/1.1 encoding. A DB 0 name that starts with a DB tag also gets its DB
+  // number, "{0}", so Decode does not read that tag as the DB number.
   return absl::StrCat("{", db_num_, "}", name_);
 }
 
@@ -982,23 +973,18 @@ absl::Status MetadataManager::CreateEntryOnReplica(
   VMSDK_RETURN_IF_ERROR(ValidateEntry(type_name, id, *metadata_entry));
   auto obj_name = ObjName::Decode(id);
 
-  if (vmsdk::IsReplica(ctx)) {
-    // On a live replica, apply the entry to the SchemaManager immediately.
-    auto callback_result =
-        TriggerCallbacks(type_name, obj_name, *metadata_entry);
-    if (!callback_result.ok()) {
-      return callback_result;
-    }
-  } else {
-    // The only other valid caller is AOF/RDB loading. The SchemaManager is not
-    // ready during early replay, so the callback is skipped here; the entry is
-    // still stored below. Schemas themselves are recreated from their own AOF
-    // commands (FT.CREATE/FT.DROP/...), and OnLoadingEnded then re-applies the
-    // coordinator fingerprint/version onto them via
-    // PopulateFingerprintVersionFromMetadata.
-    CHECK(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)
-        << "CreateEntryOnReplica should only be called on a replica or during "
-           "loading";
+  const bool is_loading =
+      (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) != 0;
+  CHECK(vmsdk::IsReplica(ctx) || is_loading)
+      << "CreateEntryOnReplica should only be called on a replica or during "
+         "loading";
+  // Apply the entry to registered callbacks (such as SchemaManager) on both
+  // live replicas and AOF loading: in coordinator mode, FT.CREATE/FT.DROPINDEX
+  // are persisted only via FT.INTERNAL_UPDATE, so skipping callbacks during
+  // LOADING would lose schemas on AOF-only restarts.
+  auto callback_result = TriggerCallbacks(type_name, obj_name, *metadata_entry);
+  if (!callback_result.ok()) {
+    return callback_result;
   }
 
   auto result = metadata_.Get();

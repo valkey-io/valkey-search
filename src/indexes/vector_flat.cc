@@ -237,6 +237,16 @@ absl::Status VectorFlat<T>::RemoveRecordImpl(uint64_t internal_id) {
 }
 
 template <typename T>
+void VectorFlat<T>::MigrateSome(size_t n) {
+  if (this->VectorBase::NeedsMigration()) {
+    this->VectorBase::MigrateSome(n);
+    return;
+  }
+  absl::ReaderMutexLock lock(&resize_mutex_);
+  algo_->MigrateSome(n);
+}
+
+template <typename T>
 absl::StatusOr<std::vector<Neighbor>> VectorFlat<T>::Search(
     absl::string_view query, uint64_t count, cancel::Token &cancellation_token,
     std::unique_ptr<hnswlib::BaseFilterFunctor> filter,
@@ -264,7 +274,7 @@ absl::StatusOr<std::vector<Neighbor>> VectorFlat<T>::Search(
         std::min(count, static_cast<uint64_t>(algo_->cur_element_count_)),
         filter.get(), &canceler);
 
-    if (!enable_partial_results && cancellation_token->IsCancelled()) {
+    if (!enable_partial_results && cancellation_token.IsCancelled()) {
       return absl::CancelledError(query::kTimeoutMsg);
     }
     return CreateReply(res);
@@ -303,7 +313,7 @@ absl::StatusOr<RangeResult> VectorFlat<T>::SearchRange(
   std::vector<Neighbor> &neighbors = result.neighbors;
   neighbors.reserve(std::min(kRangeReserve, max_results));
   for (size_t i = 0; i < algo_->cur_element_count_; ++i) {
-    if (cancellation_token->IsCancelled()) {
+    if (cancellation_token.IsCancelled()) {
       break;
     }
     const auto *stored_vector = algo_->GetDataPtrByInternalId(i);

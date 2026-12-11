@@ -619,6 +619,15 @@ uint32_t VectorBase::GetMutationWeight() const {
   return options::GetMutationWeightVector().GetValue();
 }
 
+void VectorBase::MigrateSome(size_t n) {
+  absl::MutexLock lock(&key_to_metadata_mutex_);
+  if (tracked_metadata_by_key_.NeedsMigration()) {
+    tracked_metadata_by_key_.MigrateSome(n);
+  } else {
+    key_by_internal_id_.MigrateSome(n);
+  }
+}
+
 absl::StatusOr<std::pair<float, hnswlib::labeltype>>
 VectorBase::ComputeDistanceFromRecord(const InternedStringPtr &key,
                                       absl::string_view query,
@@ -782,7 +791,7 @@ RangeResult VectorBase::SearchRangeExhaustive(
   std::vector<Neighbor> &neighbors = result.neighbors;
   neighbors.reserve(std::min(kRangeReserve, max_results));
   for (const auto &[key, metadata] : tracked_metadata_by_key_) {
-    if (cancellation_token->IsCancelled()) {
+    if (cancellation_token.IsCancelled()) {
       break;
     }
     if (filter && !(*filter)(metadata.internal_id)) {

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -74,6 +75,14 @@ namespace valkey_search {
 
 namespace {
 constexpr size_t kMaxTextFieldsCount{64};
+
+ABSL_CONST_INIT absl::Mutex huge_map_migration_mutex(absl::kConstInit);
+// Schemas whose hash maps may need migration, served in order by server cron.
+std::deque<std::weak_ptr<IndexSchema>> &HugeMapMigrationRequests()
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(huge_map_migration_mutex) {
+  static auto *requests = new std::deque<std::weak_ptr<IndexSchema>>();
+  return *requests;
+}
 }  // namespace
 
 LogLevel GetLogSeverity(bool ok) { return ok ? DEBUG : WARNING; }
@@ -785,6 +794,7 @@ void IndexSchema::SyncProcessMutation(ValkeyModuleCtx *ctx,
   // resulting mutations.
   bool all_records_deleted = true;
   bool invalid_data = false;
+  bool needs_migration = false;
   for (auto &attribute_data_itr : mutated_attributes) {
     const auto itr = attributes_.find(attribute_data_itr.first);
     if (itr == attributes_.end()) {
@@ -797,6 +807,11 @@ void IndexSchema::SyncProcessMutation(ValkeyModuleCtx *ctx,
     if (ProcessAttributeMutation(ctx, itr->second, key,
                                  std::move(attribute_data_itr.second))) {
       invalid_data = true;
+    }
+    auto index = itr->second.GetIndex();
+    if (index->NeedsMigration()) {
+      needs_migration = true;
+      RequestIndexMigration(index);
     }
   }
   CHECK(!all_records_deleted || !invalid_data);
@@ -828,14 +843,26 @@ void IndexSchema::SyncProcessMutation(ValkeyModuleCtx *ctx,
         },
         [] {});
   }
+  if (needs_migration || IndexKeyInfoNeedsMigration()) {
+    RequestHugeMapMigration();
+  }
 }
 
 void IndexSchema::RemoveKeyFromAllIndexes(ValkeyModuleCtx *ctx,
                                           const Key &key) {
+  bool needs_migration = false;
   for (const auto &attribute_itr : attributes_) {
     auto index = attribute_itr.second.GetIndex();
     auto res = index->RemoveRecord(key, indexes::DeletionType::kRecord);
     TrackResults(ctx, res, "Remove", stats_.subscription_remove);
+    // An erase can start a shrink.
+    if (index->NeedsMigration()) {
+      needs_migration = true;
+      RequestIndexMigration(index);
+    }
+  }
+  if (needs_migration) {
+    RequestHugeMapMigration();
   }
   if (text_index_schema_) {
     // The bad key's text tokens were just committed above; remove them. The
@@ -1091,6 +1118,9 @@ void IndexSchema::ProcessMutation(ValkeyModuleCtx *ctx,
                                   bool is_delete, float document_score) {
   auto this_mutation = UpdateDbInfoKey(ctx, mutated_attributes, interned_key,
                                        from_backfill, is_delete);
+  if (db_key_info_.Get().NeedsMigration()) {
+    RequestHugeMapMigration();
+  }
 
   const bool inside_multi_exec = vmsdk::MultiOrLua(ctx);
   if (ABSL_PREDICT_FALSE(inside_multi_exec)) {
@@ -1156,6 +1186,133 @@ void IndexSchema::BackfillScanCallback(ValkeyModuleCtx *ctx,
 
 CONTROLLED_BOOLEAN(StopBackfill, false);
 CONTROLLED_BOOLEAN(ForceRDBLoadFailure, false);
+
+void IndexSchema::RequestHugeMapMigration(bool to_front) {
+  // Pairs with the fence in MigrateWriterMaps().
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (huge_map_migration_requested_.load() ||
+      huge_map_migration_requested_.exchange(true)) {
+    return;
+  }
+  absl::MutexLock lock(&huge_map_migration_mutex);
+  auto &requests = HugeMapMigrationRequests();
+  if (to_front) {
+    requests.push_front(GetWeakPtr());
+  } else {
+    requests.push_back(GetWeakPtr());
+  }
+}
+
+void IndexSchema::MigrateRequestedHugeMaps(size_t n) {
+  // Only the front schema is served. It requeues at the front while it has
+  // work left, so schemas free their old tables one at a time.
+  std::shared_ptr<IndexSchema> index_schema;
+  {
+    absl::MutexLock lock(&huge_map_migration_mutex);
+    auto &requests = HugeMapMigrationRequests();
+    while (!index_schema && !requests.empty()) {
+      index_schema = requests.front().lock();
+      requests.pop_front();
+    }
+  }
+  if (index_schema) {
+    index_schema->MigrateHugeMaps(n);
+  }
+}
+
+void IndexSchema::MigrateHugeMaps(size_t n) {
+  huge_map_migration_requested_.store(false);
+  auto &db_key_info = db_key_info_.Get();
+  if (db_key_info.NeedsMigration()) {
+    db_key_info.MigrateSome(n);
+    if (db_key_info.NeedsMigration()) {
+      RequestHugeMapMigration(/*to_front=*/true);
+    }
+  }
+  if (writer_migration_scheduled_.exchange(true)) {
+    return;
+  }
+  bool scheduled = mutations_thread_pool_->Schedule(
+      [weak_index_schema = GetWeakPtr(), n]() {
+        auto index_schema = weak_index_schema.lock();
+        if (!index_schema) {
+          return;
+        }
+        index_schema->MigrateWriterMaps(n);
+      },
+      vmsdk::ThreadPool::Priority::kLow);
+  if (!scheduled) {
+    writer_migration_scheduled_.store(false);
+  }
+}
+
+bool IndexSchema::IndexKeyInfoNeedsMigration() const {
+  return index_key_info_.NeedsMigration();
+}
+
+void IndexSchema::RequestIndexMigration(
+    const std::shared_ptr<indexes::IndexBase> &index, bool to_front) {
+  // Same pairing as in RequestHugeMapMigration().
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (index->MarkMigrationRequested()) {
+    absl::MutexLock lock(&migrating_indexes_mutex_);
+    if (to_front) {
+      migrating_indexes_.push_front(index);
+    } else {
+      migrating_indexes_.push_back(index);
+    }
+  }
+}
+
+void IndexSchema::MigrateWriterMaps(size_t n) {
+  // Migration was switched off after this task was scheduled. Leave the work
+  // queued for when it is switched back on.
+  if (!vmsdk::HugeMapAdvisoryMigrationEnabled()) {
+    writer_migration_scheduled_.store(false);
+    if (!is_destructing_) {
+      RequestHugeMapMigration(/*to_front=*/true);
+    }
+    return;
+  }
+  // Migrates one table: index_key_info_ first, then the front index, which
+  // requeues at the front while it has work left.
+  const bool key_info = IndexKeyInfoNeedsMigration();
+  std::shared_ptr<indexes::IndexBase> index;
+  if (!key_info) {
+    absl::MutexLock lock(&migrating_indexes_mutex_);
+    if (!migrating_indexes_.empty()) {
+      index = std::move(migrating_indexes_.front());
+      migrating_indexes_.pop_front();
+    }
+  }
+  if (!is_destructing_ && (key_info || index)) {
+    vmsdk::WriterMutexLock lock(&time_sliced_mutex_);
+    if (key_info) {
+      absl::MutexLock records_lock(&mutated_records_mutex_);
+      index_key_info_.MigrateSome(n);
+    } else {
+      index->MigrateSome(n);
+    }
+  }
+  writer_migration_scheduled_.store(false);
+  if (index) {
+    index->ClearMigrationRequested();
+  }
+  // Pairs with the fences in the Request*Migration() functions.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (index && index->NeedsMigration()) {
+    RequestIndexMigration(index, /*to_front=*/true);
+  }
+  // Also covers indexes still queued or queued by writers since.
+  bool indexes_pending;
+  {
+    absl::MutexLock lock(&migrating_indexes_mutex_);
+    indexes_pending = !migrating_indexes_.empty();
+  }
+  if (!is_destructing_ && (indexes_pending || IndexKeyInfoNeedsMigration())) {
+    RequestHugeMapMigration(/*to_front=*/true);
+  }
+}
 
 uint32_t IndexSchema::PerformBackfill(ValkeyModuleCtx *ctx,
                                       uint32_t batch_size) {
@@ -2528,7 +2685,10 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
       return min_lang_version;
     }
     return kRelease12;
-  } else if (unpacked->has_db_num() && unpacked->db_num() != 0) {
+  } else if ((unpacked->has_db_num() && unpacked->db_num() != 0) ||
+             vmsdk::ParseDbTag(unpacked->name()).has_value()) {
+    // Both use the "{<db>}<name>" id. A DB 0 name that starts with a DB tag
+    // gets "{0}" (coordinator::ObjName::Encode).
     return kRelease11;
   } else {
     return kRelease10;

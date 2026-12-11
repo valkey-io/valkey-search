@@ -1109,10 +1109,20 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
   if (k == 0) {
     return knn;
   }
+  // SQ8 scores candidates on its quantized vectors. Fetching more candidates
+  // and re-ranking them with exact distances from the stored vectors reaches
+  // a given recall with a much smaller search window. Before the conversion
+  // the index is uncompressed and already exact.
+  const size_t rerank =
+      build_config_.compression == data_model::SVS_COMPRESSION_SQ8 &&
+              !compression_pending_.load(std::memory_order_acquire)
+          ? static_cast<size_t>(options::GetSvsSq8RerankCandidates().GetValue())
+          : 0;
+  const size_t fetch = rerank > k ? std::min(rerank, live) : k;
 
   ScopedSvsError err;
   const size_t effective_window = std::max<size_t>(
-      k, ef_runtime.value_or(build_config_.search_window_size));
+      fetch, ef_runtime.value_or(build_config_.search_window_size));
   SearchParamsPtr search_params(
       svs_search_params_create_vamana(effective_window, err.get()));
   if (!search_params) {
@@ -1127,11 +1137,37 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
   auto results_cleanup =
       absl::MakeCleanup([&results]() { svs_search_results_free(&results); });
 
-  if (!svs_index_search_topk(svs_index_, fp32_query, /*num_queries=*/1, k,
+  if (!svs_index_search_topk(svs_index_, fp32_query, /*num_queries=*/1, fetch,
                              &results, search_params.get(), filter_arg,
                              err.get())) {
     ++Metrics::GetStats().svs_search_exceptions_cnt;
     return SvsErrorToStatus(err.get(), "index_search_topk");
+  }
+  if (fetch > k) {
+    // Exact distances, as the base class computes them for pre-filtered
+    // search.
+    const float query_magnitude =
+        normalize_ ? CalcReciprocalMagnitude(query, this->GetVectorDataType())
+                   : 1.0f;
+    std::vector<std::pair<float, hnswlib::labeltype>> exact;
+    exact.reserve(results.total_results);
+    {
+      absl::ReaderMutexLock map_lock(&label_mutex_);
+      for (size_t i = 0; i < results.total_results; ++i) {
+        const uint64_t id = results.indices[i];
+        auto it = label_to_record_.find(id);
+        if (it == label_to_record_.end() || !it->second) continue;
+        const float magnitude =
+            normalize_ ? query_magnitude * it->second.GetReciprocalMagnitude()
+                       : query_magnitude;
+        exact.emplace_back(ComputeDistance(query, it->second, magnitude),
+                           static_cast<hnswlib::labeltype>(id));
+      }
+    }
+    const size_t keep = std::min(k, exact.size());
+    std::partial_sort(exact.begin(), exact.begin() + keep, exact.end());
+    for (size_t i = 0; i < keep; ++i) knn.push(exact[i]);
+    return knn;
   }
 
   // Callers rank and compare against a radius by score, so every result must

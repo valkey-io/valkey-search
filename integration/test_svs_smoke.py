@@ -405,6 +405,24 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
             assert built[key] == pytest.approx(exact[key], abs=tolerance), \
                 f"doc {i}"
 
+        # A KNN smaller than search.svs-sq8-rerank-candidates (default 20)
+        # re-ranks that many candidates with exact distances, so it scores
+        # like FLAT; with the re-rank off it returns SQ8's own scores.
+        def top(index, k=3):
+            return _score_map(client.execute_command(
+                "FT.SEARCH", index, f"*=>[KNN {k} @v $q]",
+                "PARAMS", "2", "q", _fp32(query), "DIALECT", "2",
+            ))
+
+        assert top("sq8") == pytest.approx(top("flat"), abs=1e-5)
+        client.config_set("search.svs-sq8-rerank-candidates", "0")
+        try:
+            plain = top("sq8")
+        finally:
+            client.config_set("search.svs-sq8-rerank-candidates", "20")
+        assert plain == pytest.approx({key: built[key] for key in plain},
+                                      abs=1e-6)
+
     @pytest.mark.parametrize("metric", ["IP", "COSINE"])
     def test_alpha_above_one_rejected_for_ip_cosine(self, metric):
         """IP and COSINE take 0 < ALPHA <= 1.0; checked at FT.CREATE."""

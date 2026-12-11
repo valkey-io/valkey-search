@@ -2130,6 +2130,88 @@ TEST_F(VectorSVSTest, Sq8ConversionRunsOnMaintenanceThreads) {
   }
 }
 
+// A converted SQ8 index re-ranks its candidates with exact distances. With
+// every vector a candidate it returns what FLAT returns; with the re-rank off
+// it returns SQ8's own scores. A filter still applies to the candidates.
+TEST_P(VectorSVSSq8MetricTest, RerankReturnsExactDistances) {
+  constexpr uint32_t kThreshold = 200;
+  constexpr size_t kNumVectors = 300;
+  const auto metric = GetParam();
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  auto index =
+      VectorSVS<float>::Create(Sq8Proto(kDimensions, metric, kThreshold),
+                               attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto flat = VectorFlat<float>::Create(
+      CreateFlatVectorIndexProto(kDimensions, metric, kNumVectors, kNumVectors),
+      "attribute_identifier_2", attribute_data_type, 0);
+  VMSDK_EXPECT_OK(flat);
+  auto vectors = RandomVectors(kNumVectors + 20, kDimensions);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**flat, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+
+  bool quantized_differs = false;
+  for (size_t q = kNumVectors; q < vectors.size(); ++q) {
+    const auto query = VectorToStr(vectors[q]);
+    auto expected = (*flat)->Search(query, 5, CancelNever());
+    VMSDK_EXPECT_OK(expected);
+    VMSDK_EXPECT_OK(candidates.SetValue(kNumVectors));
+    auto result = (*index)->Search(query, 5, CancelNever());
+    VMSDK_EXPECT_OK(result);
+    ASSERT_EQ(result->size(), expected->size());
+    for (size_t r = 0; r < result->size(); ++r) {
+      EXPECT_EQ((*result)[r].external_id, (*expected)[r].external_id)
+          << "query " << q << " rank " << r;
+      EXPECT_NEAR((*result)[r].distance, (*expected)[r].distance, 1e-5f)
+          << "query " << q << " rank " << r;
+    }
+    VMSDK_EXPECT_OK(candidates.SetValue(0));
+    auto plain = (*index)->Search(query, 5, CancelNever());
+    VMSDK_EXPECT_OK(plain);
+    ASSERT_EQ(plain->size(), expected->size());
+    for (size_t r = 0; r < plain->size(); ++r) {
+      if (std::abs((*plain)[r].distance - (*expected)[r].distance) > 1e-5f) {
+        quantized_differs = true;
+      }
+    }
+  }
+  EXPECT_TRUE(quantized_differs);
+
+  class OnlyKeyFive : public hnswlib::BaseFilterFunctor {
+   public:
+    explicit OnlyKeyFive(VectorBase *index) : index_(index) {}
+    bool operator()(hnswlib::labeltype id) override {
+      auto key = index_->GetKeyDuringSearch(id);
+      return key.ok() && *key == IndexToKey(5);
+    }
+
+   private:
+    VectorBase *index_;
+  };
+  VMSDK_EXPECT_OK(candidates.SetValue(kNumVectors));
+  const auto query = VectorToStr(vectors[kNumVectors]);
+  auto filtered = (*index)->Search(
+      query, 5, CancelNever(), std::make_unique<OnlyKeyFive>(AsBase(*index)));
+  VMSDK_EXPECT_OK(filtered);
+  ASSERT_EQ(filtered->size(), 1u);
+  EXPECT_EQ((*filtered)[0].external_id, IndexToKey(5));
+  auto all = (*flat)->Search(query, kNumVectors, CancelNever());
+  VMSDK_EXPECT_OK(all);
+  for (const auto &neighbor : *all) {
+    if (neighbor.external_id == IndexToKey(5)) {
+      EXPECT_NEAR((*filtered)[0].distance, neighbor.distance, 1e-5f);
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Metrics, VectorSVSSq8MetricTest,
     testing::Values(data_model::DISTANCE_METRIC_L2,

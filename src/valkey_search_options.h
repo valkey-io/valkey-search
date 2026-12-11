@@ -41,6 +41,9 @@ config::Number &GetWriterThreadCount();
 /// Threads SVS_VAMANA maintenance may use at once, across all
 /// indexes; 0 means the writer-thread count.
 config::Number &GetSvsMaintenanceThreads();
+/// Candidates an SVS_VAMANA SQ8 KNN search re-ranks with exact distances
+/// (0: off).
+config::Number &GetSvsSq8RerankCandidates();
 
 /// Return the configuration entry that allows the caller to control the
 /// number of utility threads

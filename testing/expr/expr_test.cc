@@ -213,9 +213,10 @@ TEST_F(ExprTest, NotOperatorRequiresOperand) {
 }
 
 TEST_F(ExprTest, LongOperatorChainsEvaluate) {
-  // `-` checks that the chain folds left: 1 - 49,999.
+  // `-` checks that the chain folds left: 1 - 49,999. The operand is `@one`,
+  // not `1`, so compile time does not depend on the number parser.
   constexpr int kTerms = 50000;
-  const std::vector<std::string> terms(kTerms, "1");
+  const std::vector<std::string> terms(kTerms, "@one");
   for (const bool fixed : {false, true}) {
     std::optional<options::ScopedMinimumRelease> minimum;
     if (fixed) {

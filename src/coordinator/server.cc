@@ -280,14 +280,11 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
     // belongs to the main thread, so only writes not yet applied cost a hop.
     if (ABSL_PREDICT_FALSE(
             search_operation->index_schema->HasQueuedMultiMutations())) {
-      // RunByMain drops a callback after shutdown starts; on_done would never
-      // run.
-      if (vmsdk::IsShuttingDown()) {
-        return absl::UnavailableError("the server is shutting down");
-      }
       vmsdk::RunByMain([this, search_operation = std::move(search_operation),
                         response, latency_sample = std::move(latency_sample),
-                        on_done = std::move(on_done)]() mutable {
+                        completion =
+                            CompleteArmOnDrop(std::move(on_done))]() mutable {
+        ArmCompletionCallback on_done = completion.Release();
         // A slow script or an RDB load runs this callback from inside the
         // event loop. Draining there would apply part of an unfinished
         // script, so search the index as it is, as without the queue check.

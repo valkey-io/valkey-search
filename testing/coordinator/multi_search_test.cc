@@ -199,6 +199,32 @@ TEST(MultiSearchProtoTest, ResponseRoundTrip) {
   EXPECT_EQ(decoded.sub_responses(0).response().neighbors(0).key(), "k0");
 }
 
+// An arm that waits for the main thread completes exactly once: with
+// UNAVAILABLE when RunByMain drops its callback unrun, and only through the
+// released callback when the callback runs.
+TEST(CompleteArmOnDropTest, DroppedCallbackCompletesWithUnavailable) {
+  std::vector<grpc::StatusCode> calls;
+  {
+    absl::AnyInvocable<void()> dropped =
+        [completion = CompleteArmOnDrop([&](grpc::Status status) {
+           calls.push_back(status.error_code());
+         })]() mutable { completion.Release()(grpc::Status::OK); };
+  }
+  EXPECT_THAT(calls, ::testing::ElementsAre(grpc::StatusCode::UNAVAILABLE));
+}
+
+TEST(CompleteArmOnDropTest, RunCallbackCompletesOnlyThroughReleasedCallback) {
+  std::vector<grpc::StatusCode> calls;
+  {
+    absl::AnyInvocable<void()> run =
+        [completion = CompleteArmOnDrop([&](grpc::Status status) {
+           calls.push_back(status.error_code());
+         })]() mutable { completion.Release()(grpc::Status::OK); };
+    run();
+  }
+  EXPECT_THAT(calls, ::testing::ElementsAre(grpc::StatusCode::OK));
+}
+
 // ---------------------------------------------------------------------------
 // Enqueue refusal: the reader thread pool rejects the search.
 //

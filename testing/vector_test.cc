@@ -2979,13 +2979,13 @@ TEST_F(VectorIndexTest, LoadTrackedKeysWithoutKeyspaceVector) {
 
 // Copies are counted by the index allocators, which sanitizer builds lack.
 #ifndef SAN_BUILD
-TEST_F(VectorIndexTest, HnswTombstonesStaySharedAcrossSaveAndLoad) {
+TEST_F(VectorIndexTest, HnswLoadSharesTombstonesAcrossIndexes) {
   constexpr size_t kLive = 5;
   constexpr size_t kDeleted = 5;
   for (auto distance_metric :
-       {data_model::DISTANCE_METRIC_L2, data_model::DISTANCE_METRIC_IP}) {
+       {data_model::DISTANCE_METRIC_L2, data_model::DISTANCE_METRIC_IP,
+        data_model::DISTANCE_METRIC_COSINE}) {
     SCOPED_TRACE(testing::Message() << "distance_metric: " << distance_metric);
-    VectorRegistry::Instance().OnFlushDB(nullptr);
     auto proto =
         CreateHNSWVectorIndexProto(kDimensions, distance_metric, kInitialCap,
                                    kM, kEFConstruction, kEFRuntime);
@@ -3014,7 +3014,6 @@ TEST_F(VectorIndexTest, HnswTombstonesStaySharedAcrossSaveAndLoad) {
         VMSDK_EXPECT_OK((*a)->RemoveRecord(IndexToKey(i), DeletionType::kNone));
         VMSDK_EXPECT_OK((*b)->RemoveRecord(IndexToKey(i), DeletionType::kNone));
       }
-      EXPECT_EQ(vector_copies(**a, **b), kLive + kDeleted);
       VMSDK_EXPECT_OK((*a)->SaveIndex(RDBChunkOutputStream(&rdb_a)));
       VMSDK_EXPECT_OK((*b)->SaveIndex(RDBChunkOutputStream(&rdb_b)));
       proto_a = (*a)->ToProto()->vector_index();

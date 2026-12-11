@@ -21,7 +21,11 @@ import valkey
 from valkey import Valkey
 from indexes import Index, KeyDataType, Numeric, Tag, Vector, float_to_bytes
 from utils import run_in_thread
-from valkey_search_test_case import LOGS_DIR, ValkeySearchTestCaseDebugMode
+from valkey_search_test_case import (
+    LOGS_DIR,
+    ValkeySearchTestCaseDebugMode,
+    is_sanitizer_enabled,
+)
 from valkeytestframework.util import waiters
 from valkeytestframework.conftest import resource_port_tracker  # noqa: F401
 
@@ -2044,24 +2048,38 @@ class TestVectorRegistryLifecycle(ValkeySearchTestCaseDebugMode):
         self.client.delete("outside:1")
         waiters.wait_for_equal(lambda: self.registry_stat("entry_cnt"), 0)
 
-    def test_tombstones_stay_shared_across_reload(self):
-        """Tombstones shared by two indexes stay shared after a reload (#1668)."""
+    @pytest.mark.skipif(
+        is_sanitizer_enabled(),
+        reason="sanitizer builds have no index allocator to count",
+    )
+    def test_reload_shares_tombstones_across_indexes(self):
+        """Two indexes restore their tombstones as one copy after a reload."""
+        baseline = self.registry_stat("active_allocations")
         indexes = [self.build_index(name=name) for name in ("idx_a", "idx_b")]
         for index in indexes:
-            index.create(self.client)
+            index.create(self.client, wait_for_backfill=True)
         for i in range(10):
             self.client.hset(f"doc:{i}", mapping={"vec": vector(i)})
         for i in range(5):
             self.client.delete(f"doc:{i}")
         for index in indexes:
             waiters.wait_for_equal(lambda: index.info(self.client).num_docs, 5)
+        waiters.wait_for_equal(lambda: self.registry_stat("entry_cnt"), 5)
         before = self.registry_stat("active_allocations")
 
         self.save_flush_restore()
         for index in indexes:
             waiters.wait_for_equal(lambda: index.info(self.client).num_docs, 5)
+        # Each index held its own copy of the 5 tombstones; the reload keeps one.
         waiters.wait_for_equal(
-            lambda: self.registry_stat("active_allocations"), before
+            lambda: self.registry_stat("active_allocations"), before - 5
+        )
+
+        for index in indexes:
+            index.drop(self.client)
+        self.client.flushall()
+        waiters.wait_for_equal(
+            lambda: self.registry_stat("active_allocations"), baseline
         )
 
     def test_rename_during_pending_unshare_keeps_vector(self):

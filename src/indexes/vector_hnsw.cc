@@ -134,8 +134,7 @@ absl::StatusOr<std::shared_ptr<VectorHNSW<T>>> VectorHNSW<T>::LoadFromRDB(
           ++keys_changed_since_save;
         }
       }
-      // Normalized tombstones are private per index (see AlgoDeleteRecord).
-      if (is_marked_deleted && !index->normalize_) {
+      if (is_marked_deleted) {
         return VectorRegistry::Instance().DedupTombstoneOnLoad(
             db_num, index->GetInternedAttributeIdentifier(), vector_data,
             static_cast<FixedSizeAllocator *>(allocator));

@@ -243,14 +243,16 @@ TEST_F(MRMWMutexTest, VerifyMayProlong) {
   thread_pool.Schedule(
       [&mrmw_mutex, &may_prolong_notification,
        &read_tasks_completed_notification, &in_prolong_read,
-       &may_prolong_release_notification]() {
+       &may_prolong_release_notification, &options]() {
         {
           ReaderMutexLock lock(&mrmw_mutex, true);
+          absl::SleepFor(options.read_quota_duration * 2);
+
           in_prolong_read = true;
           may_prolong_notification.Notify();
           read_tasks_completed_notification.WaitForNotification();
+          in_prolong_read = false;
         }
-        in_prolong_read = false;
         may_prolong_release_notification.Notify();
       },
       ThreadPool::Priority::kHigh);

@@ -62,23 +62,23 @@ description: Valkey Search Module INFO SEARCH
 | :--- | :---: | :--- |
 | search_query_queue_size | Count | Current reader thread pool queue size |
 | search_reader_resumed_cnt | Count | Times the reader thread pool was resumed |
-| search_used_read_cpu | Decimal fractions | Average CPU used by reader threads (-1 if unavailable) |
-| search_used_write_cpu | Decimal fractions | Average CPU used by writer threads (-1 if unavailable) |
+| search_used_read_cpu | Percent | Average CPU used by reader threads (-1 if unavailable) |
+| search_used_write_cpu | Percent | Average CPU used by writer threads (-1 if unavailable) |
 | search_worker_pool_suspend_cnt | Count | Times the worker thread pool was suspended |
 | search_writer_queue_size | Count | Current writer thread pool queue size |
 | search_writer_resumed_cnt | Count | Times the writer thread pool was resumed |
 | search_writer_suspension_expired_cnt | Count | Times writer suspension expired due to timeout |
 
-### search_vector_externing
+### search_vector_registry
 
 | Metric Name | Unit | Description |
 | :--- | :---: | :--- |
-| search_vector_externing_deferred_entry_cnt | Count | Deferred entries in vector externalization |
-| search_vector_externing_entry_count | Count | Total entries in the vector externalizer |
-| search_vector_externing_generated_value_cnt | Count | Generated values during vector externalization |
-| search_vector_externing_hash_extern_errors | Count | Errors during hash externalization |
-| search_vector_externing_lru_promote_cnt | Count | LRU promotions in vector externalization |
-| search_vector_externing_num_lru_entries | Count | Entries in the vector externalizer LRU cache |
+| search_vector_registry_dedup_cnt | Count | Vector updates that reused an already registered copy of an identical vector |
+| search_vector_registry_entry_cnt | Count | Vectors currently tracked by the vector registry |
+| search_vector_registry_pending_unshare_cnt | Count | Vectors queued to stop being shared with the engine, after their index was dropped |
+| search_vector_registry_shared_externally_cnt | Count | Vectors shared with the engine's hash field, so only one copy is kept in memory |
+| search_vector_registry_shared_externally_errors | Count | Failed attempts to share a vector with the engine's hash field |
+| search_vector_registry_sharing_active | Boolean | 1 if vector memory sharing with the engine is enabled, otherwise 0 |
 
 ### search_latency
 
@@ -116,7 +116,7 @@ These metrics are only available when cluster mode is enabled.
 
 ## Configurations
 
-The search module uses the Valkey configuration mechanism. Thus each of the named configuration below can be set on the `MODULE LODEX` command OR via the `CONFIG SET` command.
+The search module uses the Valkey configuration mechanism. Each configuration below can be set as a module load argument or with the `CONFIG SET` command. See [Configurables](search-configurables.md) for the full list.
 
 | Name | Type | Default Value | Description |
 | :--- | :---: | :---: | :--- |
@@ -128,7 +128,7 @@ The search module uses the Valkey configuration mechanism. Thus each of the name
 | search.max-worker-suspension-secs | Number | 60 | Controls how long the worker thread pool quiescing around a fork. Values > 0 are resumption timeouts if a fork runs too long. Values <=0 mean no quiescing. |
 | search.skip-rdb-load | Boolean | false | When enabled, loads index schemas from the RDB but ignores all stored index content. This initializes empty, functional indexes that are then repopulated from the underlying data source. Use this to ensure a clean index state or to recover from corrupted index. |
 | search.skip-corrupted-internal-update-entries | Boolean | false | Skip corrupted AOF entries during internal updates. May be useful for recovering from a corrupted AOF file. |
-| search.log-level | Enum | from core | Controls module log level verbosity: "debug", "verbose", "notice" or "warning". Default value is to fetch the log level from the core at startup. |
+| search.log-level | Enum | notice | Controls module log level verbosity: "debug", "verbose", "notice" or "warning". |
 | search.enable-partial-results | Boolean | true | Default option for delivering partial results when errors such as timeout occur. This applies a default behavior on commands which can be explicitly overridden by FT.INFO/FT.SEARCH commands using the SOMESHARDS (for partial results) option and the ALLSHARDS (for complete results) option. |
 | search.enable-consistent-results | Boolean | false | Default option for delivering consistent results when errors such as timeout occur. This applies a default behavior on commands which can be explicitly overridden by FT.INFO/FT.SEARCH commands using the CONSISTENT/INCONSISTENT option.|
 | search.search-result-background-cleanup | Boolean | false | Enable search result cleanup on background thread |
@@ -137,7 +137,7 @@ The search module uses the Valkey configuration mechanism. Thus each of the name
 | search.thread-pool-wait-time-samples | Number | 100 | Sample queue size for thread pool wait time tracking |
 | search.tag-min-prefix-length | Number | 2 | Minimum number of characters required before trailing `*` in TAG wildcard queries (length excludes `*`) |
 | search.max-term-expansions | Number | 200 | Maximum number of words to search in text operations (prefix, suffix, fuzzy) to limit memory usage |
-| search.search-result-buffer-multiplier | String | 1.5 | Multiplier for search result buffer size to handle rapid data changes. This ensures results are not dropped when concurrent mutations render in-flight data invalid before the response is sent. |
+| search.search-result-buffer-multiplier | String | 1.5 | Multiplier for search result buffer size to handle rapid data changes. This reduces, but does not prevent, results being dropped when concurrent mutations render in-flight data invalid before the response is sent. |
 | search.drain-mutation-queue-on-save | Boolean | false | Drain the mutation queue before RDB save. |
 | search.query-string-depth | Number | 1000 | Controls the depth of the query string parsing from the FT.SEARCH cmd |
 | search.query-string-terms-count | Number | 1000 | Controls the size of the query string parsing from the FT.SEARCH cmd (number of nodes in predicate tree) |
@@ -156,7 +156,7 @@ The search module uses the Valkey configuration mechanism. Thus each of the name
 | search.max-search-result-record-size | Number | 5242880 | Controls the max content size for a record in the search response |
 | search.max-search-result-fields-count | Number | 500 | Controls the max number of fields in the content of the search response |
 | search.backfill-batch-size | Number | 10240 | Controls the batch size for backfilling indexes |
-| search.coordinator-query-timeout-secs | Number | 120 | Controls the gRPC deadline timeout (in seconds) for distributed coordinator query operations. |
+| search.coordinator-query-timeout-secs | Number | 25 | Controls the gRPC deadline timeout (in seconds) for distributed coordinator query operations. |
 | search.max-indexes | Number | 1000 | Controls the maximum number of search indexes that can be created in the system |
 | search.async-fanout-threshold | Number | 30 | Controls the threshold for async fanout operations (minimum number of targets to use async) |
 | search.max-nonvector-search-results-fetched | Number | 100000 | Controls the maximum number of results to fetch in background threads before content fetching on non-vector (numeric/tag/text) query paths |

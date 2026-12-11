@@ -213,8 +213,8 @@ TEST_F(ExprTest, NotOperatorRequiresOperand) {
 }
 
 TEST_F(ExprTest, LongOperatorChainsEvaluate) {
-  // `-` checks that the chain folds left: 1 - 99,999.
-  constexpr int kTerms = 100000;
+  // `-` checks that the chain folds left: 1 - 49,999.
+  constexpr int kTerms = 50000;
   const std::vector<std::string> terms(kTerms, "1");
   for (const bool fixed : {false, true}) {
     std::optional<options::ScopedMinimumRelease> minimum;

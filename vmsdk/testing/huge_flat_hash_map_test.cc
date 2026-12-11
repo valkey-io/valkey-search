@@ -315,9 +315,9 @@ class NoRehashChecker {
   size_t samples_;
   size_t drains_ = 0;
   bool draining_ = false;
-  size_t cycles_;
-  size_t allocations_;
-  size_t capacity_;
+  size_t cycles_{0};
+  size_t allocations_{0};
+  size_t capacity_{0};
   absl::flat_hash_map<int64_t, const void *> sampled_;
 };
 

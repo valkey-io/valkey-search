@@ -8,6 +8,7 @@ FT.SEARCH <index> <query>
   [INKEYS <count> <key> [<key> ...]]
   [INORDER]
   [LIMIT <offset> <num>]
+  [LOCALONLY]
   [NOCONTENT]
   [PARAMS <count> <name> <value> [ <name> <value> ...]]
   [RETURN <count> <field> [AS <name>] <field> [AS <name>]...]
@@ -29,6 +30,7 @@ FT.SEARCH <index> <query>
 - `INCONSISTENT` (Optional): If specified, the command will generate a best-effort reply if the cluster remains inconsistent within the timeout interval.
 - `INKEYS <count> <key> [<key> ...]` (optional): Restricts results to the specified set of document keys. `<count>` is the number of keys that follow and must be a non-negative integer. Duplicate keys are deduplicated. If `<count>` is 0, no results are returned. The response count reflects only keys that match both the query and the INKEYS set. On a KNN query, the K nearest neighbors are chosen from the listed keys only.
 - `LIMIT <offset> <count>` (optional): Lets you choose a portion of the result. The first `<offset>` keys are skipped and only a maximum of `<count>` keys are included. The default is LIMIT 0 10, which returns at most 10 keys.
+- `LOCALONLY` (optional): Skips cluster fanout and searches only the data on the contacted node. In cluster mode, `FT.SEARCH` must run locally inside `MULTI`/`EXEC` or a Lua script. Specify `LOCALONLY` or route the query for a single-slot index to the node that owns that slot.
 - `NOCONTENT` (optional): When present, only the resulting key names are returned, no key values are included.
 - `PARAMS <count> <name> <value> [<name> <value> ...]` (optional): `count` is the number of arguments, i.e., twice the number of name/value pairs. Parameters that the query does not use are ignored. See [Search - query language](../topics/search-query.md) for details.
 - `RETURN <count> <field> [AS <name>] <field> [AS <name>] ...` (optional): Specifies the fields you want to retrieve from your documents, along with any renaming for the returned values. `count` is the number of arguments that follow, including each `AS` and its name. For example, `RETURN 4 color AS c city` returns two fields. By default, all fields are returned unless the `NOCONTENT` option is set, in which case no fields are returned. If `count` is 0, it behaves the same as `NOCONTENT`. If `RETURN` is given more than once, only the last one applies when `search.emulate-release` is 1.3.0 or later; with the default setting (1.0.0), the fields of all the `RETURN` clauses are combined and any `RETURN 0` acts as `NOCONTENT`. See [COMPATIBILITY.md](../../COMPATIBILITY.md).

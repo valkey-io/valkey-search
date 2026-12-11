@@ -10,7 +10,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/strings/str_cat.h"
 #include "src/utils/scanner.h"
@@ -383,24 +385,51 @@ absl::StatusOr<const FunctionTableEntry *> FunctionCall::LookUpAndValidate(
 //    LorOps    ||
 //
 
+// One precedence level of left-associative operators: `a + b - c` is
+// `(a + b) - c`. The operators sit in a list, not in nested nodes, so that a
+// long chain cannot overflow the stack. Right-associative `^` (1.3.0) is a
+// one-step node whose right operand is the next `^`.
 struct Dyadic : Expression {
   using ValueFunc = Value (*)(const Value &, const Value &);
-  Dyadic(ExprPtr lexpr, ExprPtr rexpr, ValueFunc func, absl::string_view name,
-         bool short_circuit = false)
-      : lexpr_(std::move(lexpr)),
-        rexpr_(std::move(rexpr)),
-        func_(func),
-        name_(name),
-        short_circuit_(short_circuit) {}
+  // One operator and its right operand.
+  struct Step {
+    ExprPtr rexpr;
+    ValueFunc func;
+    absl::string_view name;
+    bool short_circuit = false;
+  };
+  Dyadic(ExprPtr lexpr, std::vector<Step> steps)
+      : lexpr_(std::move(lexpr)), steps_(std::move(steps)) {}
   Value Evaluate(EvalContext &ctx, const Record &record) const override {
-    auto lvalue = lexpr_->Evaluate(ctx, record);
+    Value value = lexpr_->Evaluate(ctx, record);
+    for (const Step &step : steps_) {
+      value = Apply(step, value, ctx, record);
+    }
+    return value;
+  }
+  // Every dyadic operator yields a number: arithmetic, and the 0/1 of a
+  // comparison or a logical operator.
+  Type GetResultType() const override { return Type::kNumber; }
+  void Dump(std::ostream &os) const override {
+    os << std::string(steps_.size(), '(');
+    lexpr_->Dump(os);
+    for (const Step &step : steps_) {
+      os << step.name;
+      step.rexpr->Dump(os);
+      os << ')';
+    }
+  }
+
+ private:
+  static Value Apply(const Step &step, const Value &lvalue, EvalContext &ctx,
+                     const Record &record) {
     if (lvalue.IsError()) {
       return lvalue;
     }
     // Operands are evaluated left to right, as Redisearch does: a missing
     // left operand ends the evaluation before the right one is looked at, so
     // an error there cannot outrank it. `&&` is exempt, as below.
-    const bool logical_and = name_ == "&&";
+    const bool logical_and = step.name == "&&";
     if (!logical_and && lvalue.IsMissing() && MissingPropagates()) {
       return Value::Missing();
     }
@@ -408,16 +437,16 @@ struct Dyadic : Expression {
     // side does not decide the answer, so an error there goes unnoticed:
     // `0 && (@n < 'abc')` is 0. AsBool always has a result, and reads a nil
     // as false.
-    if (short_circuit_) {
+    if (step.short_circuit) {
       const bool left = *lvalue.AsBool();
-      if (name_ == "&&" && !left) {
+      if (step.name == "&&" && !left) {
         return Value(false);
       }
-      if (name_ == "||" && left) {
+      if (step.name == "||" && left) {
         return Value(true);
       }
     }
-    auto rvalue = rexpr_->Evaluate(ctx, record);
+    auto rvalue = step.rexpr->Evaluate(ctx, record);
     if (rvalue.IsError()) {
       return rvalue;
     }
@@ -436,25 +465,10 @@ struct Dyadic : Expression {
     if (!logical_and && rvalue.IsMissing() && MissingPropagates()) {
       return Value::Missing();
     }
-    return (*func_)(lvalue, rvalue);
+    return (*step.func)(lvalue, rvalue);
   }
-  // Every dyadic operator yields a number: arithmetic, and the 0/1 of a
-  // comparison or a logical operator.
-  Type GetResultType() const override { return Type::kNumber; }
-  void Dump(std::ostream &os) const override {
-    os << '(';
-    lexpr_->Dump(os);
-    os << name_;
-    rexpr_->Dump(os);
-    os << ')';
-  }
-
- private:
   ExprPtr lexpr_;
-  ExprPtr rexpr_;
-  ValueFunc func_;
-  absl::string_view name_;
-  bool short_circuit_;
+  std::vector<Step> steps_;
 };
 
 bool IsIdentifierChar(int c) {
@@ -523,6 +537,7 @@ struct Compiler {
       DBG << "Dyadic Failed first: " << ops[0].name << "\n";
       return nullptr;
     }
+    std::vector<Dyadic::Step> steps;
     while (s_.SkipWhiteSpacePeekByte() != EOF) {
       s = s_;
       bool found = false;
@@ -538,16 +553,18 @@ struct Compiler {
           } else {
             DBG << "Dyadic: " << lvalue << ' ' << op.name << ' ' << rvalue
                 << " Remaining: '" << s_.GetUnscanned() << "'\n";
-            auto func = SelectFunc(op, lvalue->GetResultType(),
+            // The left operand of a later operator is the chain so far, a
+            // number.
+            auto func = SelectFunc(op,
+                                   steps.empty() ? lvalue->GetResultType()
+                                                 : Expression::Type::kNumber,
                                    rvalue->GetResultType());
             const bool short_circuit =
                 (op.name == "&&" || op.name == "||") &&
                 VALKEY_SEARCH_COMPATIBILITY_FIX(
                     1, 3, 0, "expr_short_circuit", [] { return true; },
                     [] { return false; });
-            lvalue =
-                std::make_unique<Dyadic>(std::move(lvalue), std::move(rvalue),
-                                         func, op.name, short_circuit);
+            steps.push_back({std::move(rvalue), func, op.name, short_circuit});
             s = s_;
             found = true;
             break;
@@ -559,7 +576,10 @@ struct Compiler {
         break;
       }
     }
-    return lvalue;
+    if (steps.empty()) {
+      return lvalue;
+    }
+    return std::make_unique<Dyadic>(std::move(lvalue), std::move(steps));
   }
 
   absl::StatusOr<ExprPtr> ParseParameter(CompileContext &ctx) {
@@ -862,8 +882,9 @@ struct Compiler {
       if (!rvalue) {
         return absl::InvalidArgumentError("Invalid or missing expression");
       }
-      lvalue = std::make_unique<Dyadic>(std::move(lvalue), std::move(rvalue),
-                                        &FuncPower, "^");
+      std::vector<Dyadic::Step> steps;
+      steps.push_back({std::move(rvalue), &FuncPower, "^"});
+      lvalue = std::make_unique<Dyadic>(std::move(lvalue), std::move(steps));
     }
     return lvalue;
   }

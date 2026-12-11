@@ -101,6 +101,7 @@ std::string CustomSinkFormatter(const absl::LogEntry& entry) {
 }
 
 TEST_F(LogTest, SinkOptions) {
+  custom_formatter_used = 0;
   RedisModuleCtx ctx;
   VMSDK_EXPECT_OK(InitLogging(&ctx, "DEBUG"));
   SetSinkFormatter(CustomSinkFormatter);
@@ -108,14 +109,15 @@ TEST_F(LogTest, SinkOptions) {
     ThreadPool thread_pool("test-pool-", 5);
     thread_pool.StartWorkers();
     RedisModuleCtx fake_ctxes[10];
-    for (int i = 0; i < 10; ++i) {
-      EXPECT_CALL(
-          *kMockRedisModule,
-          Log(&fake_ctxes[i], testing::StrEq(REDISMODULE_LOGLEVEL_WARNING),
-              testing::_));
+    for (auto& fake_ctxe : fake_ctxes) {
+      EXPECT_CALL(*kMockRedisModule,
+                  Log(&fake_ctxe, testing::StrEq(REDISMODULE_LOGLEVEL_WARNING),
+                      testing::_));
+    }
+    for (auto& fake_ctxe : fake_ctxes) {
       thread_pool.Schedule(
-          [&fake_ctxes, i]() mutable {
-            VMSDK_LOG(NOTICE, &fake_ctxes[i]) << "s1, expected";
+          [&fake_ctxes, &fake_ctxe]() mutable {
+            VMSDK_LOG(NOTICE, &fake_ctxe) << "s1, expected";
           },
           ThreadPool::Priority::kHigh);
     }

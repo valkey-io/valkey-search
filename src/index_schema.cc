@@ -1156,7 +1156,7 @@ void IndexSchema::ProcessSingleMutationAsync(ValkeyModuleCtx *ctx,
       if (!mutation_record.has_value()) {
         break;
       }
-      SyncProcessMutation(ctx, mutation_record.value(), key);
+      SyncProcessMutation(ctx, mutation_record->attributes, key);
     } while (true);
   }
 
@@ -2403,9 +2403,8 @@ bool IndexSchema::InTrackedMutationRecords(
   return true;
 }
 
-// This function is used to compute how much memory will be allocated
-// in approximate as a result of ingestion.
-size_t IndexSchema::ComputeWeightedBufferSize(
+// Computes the approximate memory impact of a queued ingestion mutation.
+size_t IndexSchema::ComputeWeightedMemory(
     const MutatedAttributes &attributes) const {
   size_t total = 0;
   for (const auto &[alias, attr_data] : attributes) {
@@ -2418,6 +2417,26 @@ size_t IndexSchema::ComputeWeightedBufferSize(
     total += data_size * weight;
   }
   return total / 100;
+}
+
+void IndexSchema::UpdateWeightedMemory(DocumentMutation &mutation,
+                                       size_t memory) {
+  if (!ValkeyModule_IncrExternalMemory || !ValkeyModule_DecrExternalMemory) {
+    if (mutation.weighted_buffer) {
+      mutation.weighted_buffer->resize(memory);
+    } else if (memory != 0) {
+      mutation.weighted_buffer = std::make_unique<std::vector<uint8_t>>(memory);
+    }
+    return;
+  }
+  if (memory > mutation.weighted_memory) {
+    CHECK_EQ(ValkeyModule_IncrExternalMemory(memory - mutation.weighted_memory),
+             VALKEYMODULE_OK);
+  } else if (memory < mutation.weighted_memory) {
+    CHECK_EQ(ValkeyModule_DecrExternalMemory(mutation.weighted_memory - memory),
+             VALKEYMODULE_OK);
+  }
+  mutation.weighted_memory = memory;
 }
 
 // Returns true if the inserted key not exists otherwise false
@@ -2436,10 +2455,8 @@ bool IndexSchema::TrackMutatedRecord(ValkeyModuleCtx *ctx, const Key &key,
     itr->second.from_multi = from_multi;
     itr->second.sequence_number = sequence_number;
     itr->second.document_score = document_score;
-    // Allocate memory buffer proportional to data size and mutation weights
-    // Buffer is freed when the mutation record is erased.
-    itr->second.weighted_buffer.resize(
-        ComputeWeightedBufferSize(itr->second.attributes.value()));
+    UpdateWeightedMemory(itr->second,
+                         ComputeWeightedMemory(itr->second.attributes.value()));
     if (ABSL_PREDICT_TRUE(block_client)) {
       vmsdk::BlockedClient blocked_client(ctx, true,
                                           GetBlockedCategoryFromProto());
@@ -2463,10 +2480,8 @@ bool IndexSchema::TrackMutatedRecord(ValkeyModuleCtx *ctx, const Key &key,
     itr->second.attributes.value()[mutated_attribute.first] =
         std::move(mutated_attribute.second);
   }
-  // Allocate memory buffer proportional to data size and mutation weights
-  // Buffer is freed when the mutation record is erased.
-  itr->second.weighted_buffer.resize(
-      ComputeWeightedBufferSize(itr->second.attributes.value()));
+  UpdateWeightedMemory(itr->second,
+                       ComputeWeightedMemory(itr->second.attributes.value()));
 
   if (ABSL_PREDICT_TRUE(block_client) &&
       ABSL_PREDICT_TRUE(!itr->second.from_multi)) {
@@ -2509,6 +2524,7 @@ void IndexSchema::MarkAsDestructing() {
   absl::flat_hash_map<indexes::VectorBase *, std::vector<InternedStringPtr>>
       pending_keys_by_index;
   for (auto &[key, mutation] : tracked_mutated_records_) {
+    UpdateWeightedMemory(mutation, 0);
     if (mutation.attributes) {
       for (const auto &[alias, attr_data] : *mutation.attributes) {
         if (attr_data.IsVector()) {
@@ -2532,7 +2548,21 @@ void IndexSchema::MarkAsDestructing() {
   is_destructing_ = true;
 }
 
-std::optional<IndexSchema::MutatedAttributes>
+IndexSchema::InFlightMutation::InFlightMutation(DocumentMutation &queued)
+    : attributes(std::move(queued.attributes.value())),
+      weighted_memory_(std::exchange(queued.weighted_memory, 0)),
+      weighted_buffer_(std::move(queued.weighted_buffer)) {
+  queued.attributes.reset();
+}
+
+IndexSchema::InFlightMutation::~InFlightMutation() {
+  if (weighted_memory_ != 0) {
+    CHECK_EQ(ValkeyModule_DecrExternalMemory(weighted_memory_),
+             VALKEYMODULE_OK);
+  }
+}
+
+std::optional<IndexSchema::InFlightMutation>
 IndexSchema::ConsumeTrackedMutatedAttribute(const Key &key, bool first_time) {
   std::vector<std::unique_ptr<query::SearchParameters>> queries_to_notify;
   {
@@ -2554,10 +2584,7 @@ IndexSchema::ConsumeTrackedMutatedAttribute(const Key &key, bool first_time) {
       auto &key_info = index_key_info_[key];
       key_info.mutation_sequence_number_ = itr->second.sequence_number;
       key_info.document_score = itr->second.document_score;
-      // Track entry is now first consumed
-      auto mutated_attributes = std::move(itr->second.attributes.value());
-      itr->second.attributes = std::nullopt;
-      return mutated_attributes;
+      return std::optional<InFlightMutation>(std::in_place, itr->second);
     }
   }
   // Reschedule waiting queries outside the lock via ResolveContent

@@ -1635,7 +1635,7 @@ class CursorAggregateResult : public Cursor {
  public:
   CursorAggregateResult(std::unique_ptr<AggregateParameters> parameters,
                         RecordSet records)
-      : Cursor(parameters->index_schema_name, parameters->index_schema,
+      : Cursor(parameters->index_schema->GetName(), parameters->index_schema,
                *parameters->cursor_options),
         parameters_(std::move(parameters)),
         records_(std::move(records)) {

@@ -46,10 +46,10 @@ The module also has developer-only configurations, intended for testing and diag
 | search.max-timeout-ms                         | Number | 60000 | Controls the maximum allowed TIMEOUT value, in milliseconds, for FT.SEARCH, FT.AGGREGATE and FT.HYBRID. Range: 1 to 60000. |
 | search.max-vector-attributes                  | Number | 1000 | Deprecated alias of `search.max-attributes`; used instead of it only when explicitly set. Range: 1 to 10000. |
 | search.max-vector-dimensions                  | Number | 32768 | Controls the max dimensions for vector indices. Range: 1 to 64000. |
-| search.max-vector-ef-construction             | Number | 1000000 | Controls the max EF construction parameter for HNSW and the max `CONSTRUCTION_WINDOW_SIZE` for SVS_VAMANA. Range: 1 to 1000000. |
-| search.max-vector-ef-runtime                  | Number | 1000000 | Maximum `EF_RUNTIME` accepted for HNSW fields and query overrides, and the max `SEARCH_WINDOW_SIZE` for SVS_VAMANA. Range: 1 to 1000000. |
+| search.max-vector-ef-construction             | Number | 1000000 | Controls the max EF construction parameter for HNSW algorithm. Range: 1 to 1000000. |
+| search.max-vector-ef-runtime                  | Number | 1000000 | Maximum `EF_RUNTIME` accepted for HNSW fields and query overrides. Range: 1 to 1000000. |
 | search.max-vector-knn                         | Number | 10000 | Controls the max KNN parameter for vector search. Range: 1 to 100000. |
-| search.max-vector-m                           | Number | 2000000 | Controls the max M parameter for HNSW and the max `GRAPH_MAX_DEGREE` for SVS_VAMANA. Range: 2 to 2000000. |
+| search.max-vector-m                           | Number | 2000000 | Controls the max M parameter for HNSW algorithm. Range: 2 to 2000000. |
 | search.max-worker-suspension-secs             | Number | 60 | Max time in seconds that worker thread pool is suspended after fork started. Range: 0 to 3600. |
 | search.proximity-inorder-compat-mode          | Boolean | no | Controls proximity iterator's inorder/overlap violation check logic (compatibility mode) |
 | search.query-string-bytes                     | Number | 10240 | Controls the length of the query string for FT.SEARCH command. Range: 1 to 4294967295. |

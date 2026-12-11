@@ -34,6 +34,7 @@
 #include "src/indexes/bfloat16.h"
 #include "src/indexes/fp16.h"
 #include "src/indexes/index_base.h"
+#include "src/indexes/scoring/scorer.h"
 #include "src/indexes/vector_base.h"
 #include "src/metrics.h"
 #include "src/query/search.h"
@@ -1164,8 +1165,15 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
         const float magnitude =
             normalize_ ? query_magnitude * it->second.GetReciprocalMagnitude()
                        : query_magnitude;
-        exact.emplace_back(ComputeDistance(query, it->second, magnitude),
-                           static_cast<hnswlib::labeltype>(id));
+        float distance = ComputeDistance(query, it->second, magnitude);
+        // A finite COSINE vector whose squared norm overflows float has a
+        // reciprocal magnitude of 0, so its exact distance is inf * 0. It
+        // keeps SVS's own score, as without the re-rank.
+        if (scoring::IsNaN(distance) || scoring::IsInf(distance)) {
+          distance =
+              SvsToDistance(this->distance_metric_, results.distances[i]);
+        }
+        exact.emplace_back(distance, static_cast<hnswlib::labeltype>(id));
       }
     }
     const size_t keep = std::min(k, exact.size());

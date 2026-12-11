@@ -49,6 +49,7 @@
 #include "src/attribute_data_type.h"
 #include "src/index_schema.pb.h"
 #include "src/indexes/index_base.h"
+#include "src/indexes/scoring/scorer.h"
 #include "src/indexes/svs_index.pb.h"
 #include "src/indexes/svs_limits.h"
 #include "src/indexes/vector_base.h"
@@ -2279,6 +2280,43 @@ TEST_P(VectorSVSSq8MetricTest, RerankCoversSmallIndex) {
   }
 }
 
+// A finite COSINE vector whose squared norm overflows float has no usable
+// magnitude, so its exact distance would be NaN. Re-ranked results keep
+// SVS's score for it, so every returned score is finite.
+TEST_F(VectorSVSTest, RerankKeepsScoresFiniteForHugeCosineVectors) {
+  constexpr uint32_t kThreshold = 10;
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  VMSDK_EXPECT_OK(candidates.SetValue(20));
+  auto index = VectorSVS<float>::Create(
+      Sq8Proto(kDimensions, data_model::DISTANCE_METRIC_COSINE, kThreshold),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = RandomVectors(kThreshold, kDimensions);
+  std::vector<float> huge(kDimensions, 0.0f);
+  huge[0] = 1e20f;
+  vectors.push_back(huge);
+  for (size_t i = 0; i < vectors.size(); ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+  auto result =
+      (*index)->Search(VectorToStr(huge), vectors.size(), CancelNever());
+  VMSDK_EXPECT_OK(result);
+  ASSERT_EQ(result->size(), vectors.size());
+  bool found_huge = false;
+  for (const auto &neighbor : *result) {
+    EXPECT_FALSE(scoring::IsNaN(neighbor.distance) ||
+                 scoring::IsInf(neighbor.distance))
+        << neighbor.external_id->Str();
+    if (neighbor.external_id == IndexToKey(kThreshold)) found_huge = true;
+  }
+  EXPECT_TRUE(found_huge);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Metrics, VectorSVSSq8MetricTest,
     testing::Values(data_model::DISTANCE_METRIC_L2,
@@ -2300,6 +2338,12 @@ struct Sq8Scores {
 Sq8Scores ScoreSq8AgainstFlat(data_model::DistanceMetric metric,
                               const std::vector<std::vector<float>> &docs,
                               const std::vector<float> &query) {
+  // The re-rank would replace the quantized scores these tests check.
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  VMSDK_EXPECT_OK(candidates.SetValue(0));
   const int dims = query.size();
   auto svs =
       VectorSVS<float>::Create(Sq8Proto(dims, metric, docs.size()), "svs",

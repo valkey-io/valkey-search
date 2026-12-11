@@ -351,12 +351,10 @@ int VectorFlat<T>::RespondWithInfoImpl(ValkeyModuleCtx *ctx) const {
   ValkeyModule_ReplyWithSimpleString(ctx, "algorithm");
   ValkeyModule_ReplyWithArray(ctx, 4);
   ValkeyModule_ReplyWithSimpleString(ctx, "name");
-  ValkeyModule_ReplyWithSimpleString(
-      ctx,
-      std::string(LookupKeyByValue(
-                      *kVectorAlgoByStr,
-                      data_model::VectorIndex::AlgorithmCase::kFlatAlgorithm))
-          .c_str());
+  vmsdk::ReplyWithSimpleString(
+      ctx, std::string(LookupKeyByValue(
+               *kVectorAlgoByStr,
+               data_model::VectorIndex::AlgorithmCase::kFlatAlgorithm)));
   ValkeyModule_ReplyWithSimpleString(ctx, "block_size");
   ValkeyModule_ReplyWithLongLong(ctx, block_size_);
 

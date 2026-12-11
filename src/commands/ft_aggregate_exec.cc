@@ -1400,7 +1400,7 @@ void SerializeValueToResp(ValkeyModuleCtx *ctx, const expr::Value &value) {
 
 bool ReplyWithValue(ValkeyModuleCtx *ctx,
                     data_model::AttributeDataType data_type,
-                    std::string_view name, indexes::IndexerType indexer_type,
+                    const std::string &name, indexes::IndexerType indexer_type,
                     const expr::Value &value, int dialect) {
   if (value.IsNil()) {
     // 1.3.0 fix: a field the key never had stays out of the reply, but
@@ -1412,7 +1412,7 @@ bool ReplyWithValue(ValkeyModuleCtx *ctx,
           if (value.IsMissing()) {
             return false;
           }
-          ValkeyModule_ReplyWithSimpleString(ctx, name.data());
+          vmsdk::ReplyWithSimpleString(ctx, name);
           ValkeyModule_ReplyWithNull(ctx);
           return true;
         },
@@ -1421,13 +1421,13 @@ bool ReplyWithValue(ValkeyModuleCtx *ctx,
 
   // Handle array values with RESP array serialization
   if (value.IsArray()) {
-    ValkeyModule_ReplyWithSimpleString(ctx, name.data());
+    vmsdk::ReplyWithSimpleString(ctx, name);
     SerializeArrayToResp(ctx, value.GetArray());
     return true;
   }
 
   if (data_type == data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH) {
-    ValkeyModule_ReplyWithSimpleString(ctx, name.data());
+    vmsdk::ReplyWithSimpleString(ctx, name);
     // Guarded by IsNil() check above; AsStringView always succeeds here.
     auto value_sv = *value.AsStringView();
     ValkeyModule_ReplyWithStringBuffer(ctx, value_sv.data(), value_sv.size());
@@ -1436,7 +1436,7 @@ bool ReplyWithValue(ValkeyModuleCtx *ctx,
       indexes::AssertValidIndexerType(indexer_type);
     }
     std::string_view value_view = *value.AsStringView();
-    ValkeyModule_ReplyWithSimpleString(ctx, name.data());
+    vmsdk::ReplyWithSimpleString(ctx, name);
     if (dialect == 2) {
       ValkeyModule_ReplyWithStringBuffer(ctx, value_view.data(),
                                          value_view.size());

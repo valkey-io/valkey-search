@@ -161,6 +161,12 @@ TEST_F(UtilsTest, IsRealUserClient) {
   }
 }
 
+TEST_F(UtilsTest, ReplyWithSimpleStringEscapesCrLf) {
+  ValkeyModuleCtx fake_ctx;
+  ReplyWithSimpleString(&fake_ctx, "a\r\n+b\rc\nd\te\\f");
+  EXPECT_EQ(fake_ctx.reply_capture.GetReply(), "+a\\r\\n+b\\rc\\nd\te\\f\r\n");
+}
+
 TEST_F(UtilsTest, DisplayAsSIBytes) {
   std::vector<std::pair<size_t, std::string>> testcases{
       {0.0, "0"},

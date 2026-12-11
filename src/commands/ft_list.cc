@@ -18,6 +18,7 @@
 #include "src/valkey_search_options.h"
 #include "vmsdk/src/command_parser.h"
 #include "vmsdk/src/status/status_macros.h"
+#include "vmsdk/src/utils.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search {
@@ -57,7 +58,7 @@ absl::Status FTListCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
 
   ValkeyModule_ReplyWithArray(ctx, names.size());
   for (const auto &name : names) {
-    ValkeyModule_ReplyWithSimpleString(ctx, name.c_str());
+    vmsdk::ReplyWithSimpleString(ctx, name);
   }
   return absl::OkStatus();
 }

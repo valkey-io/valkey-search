@@ -1479,7 +1479,7 @@ void IndexSchema::RespondWithInfo(ValkeyModuleCtx *ctx) const {
   }
   ValkeyModule_ReplyWithArray(ctx, arrSize);
   ValkeyModule_ReplyWithSimpleString(ctx, "index_name");
-  ValkeyModule_ReplyWithSimpleString(ctx, name_.data());
+  vmsdk::ReplyWithSimpleString(ctx, name_);
 
   ValkeyModule_ReplyWithSimpleString(ctx, "index_definition");
   int index_def_size = score_info_fixed ? 8 : 6;
@@ -1488,26 +1488,24 @@ void IndexSchema::RespondWithInfo(ValkeyModuleCtx *ctx) const {
   }
   ValkeyModule_ReplyWithArray(ctx, index_def_size);
   ValkeyModule_ReplyWithSimpleString(ctx, "key_type");
-  ValkeyModule_ReplyWithSimpleString(ctx,
-                                     attribute_data_type_->ToString().c_str());
+  vmsdk::ReplyWithSimpleString(ctx, attribute_data_type_->ToString());
   ValkeyModule_ReplyWithSimpleString(ctx, "prefixes");
   ValkeyModule_ReplyWithArray(ctx, subscribed_key_prefixes_.size());
   for (const auto &prefix : subscribed_key_prefixes_) {
-    ValkeyModule_ReplyWithSimpleString(ctx, prefix.c_str());
+    vmsdk::ReplyWithSimpleString(ctx, prefix);
   }
   // Emitted between prefixes and default_score, and only when the index has
   // one, because that is where and when Redis emits it.
   if (compiled_filter_) {
     ValkeyModule_ReplyWithSimpleString(ctx, "filter");
-    ValkeyModule_ReplyWithSimpleString(ctx, filter_expression_str_.c_str());
+    vmsdk::ReplyWithSimpleString(ctx, filter_expression_str_);
   }
   ValkeyModule_ReplyWithSimpleString(ctx, "default_score");
   if (score_info_fixed) {
     ValkeyModule_ReplyWithDouble(ctx, static_cast<double>(score_));
 
     ValkeyModule_ReplyWithSimpleString(ctx, "score_field");
-    ValkeyModule_ReplyWithSimpleString(
-        ctx, score_field_.has_value() ? score_field_.value().c_str() : "");
+    vmsdk::ReplyWithSimpleString(ctx, score_field_.value_or(""));
   } else {
     ValkeyModule_ReplyWithCString(ctx, "1");
   }
@@ -1561,32 +1559,31 @@ void IndexSchema::RespondWithInfo(ValkeyModuleCtx *ctx) const {
                                            : 0))
                .c_str());
   ValkeyModule_ReplyWithSimpleString(ctx, "state");
-  ValkeyModule_ReplyWithSimpleString(ctx, GetStateForInfo().data());
+  vmsdk::ReplyWithSimpleString(ctx, std::string(GetStateForInfo()));
 
   // Add text-related schema fields
   if (text_index_schema_) {
     ValkeyModule_ReplyWithSimpleString(ctx, "punctuation");
-    ValkeyModule_ReplyWithSimpleString(ctx, punctuation_.c_str());
+    vmsdk::ReplyWithSimpleString(ctx, punctuation_);
 
     ValkeyModule_ReplyWithSimpleString(ctx, "stop_words");
     ValkeyModule_ReplyWithArray(ctx, stop_words_.size());
     for (const auto &stop_word : stop_words_) {
-      ValkeyModule_ReplyWithSimpleString(ctx, stop_word.c_str());
+      vmsdk::ReplyWithSimpleString(ctx, stop_word);
     }
 
     ValkeyModule_ReplyWithSimpleString(ctx, "with_offsets");
-    ValkeyModule_ReplyWithSimpleString(ctx, with_offsets_ ? "1" : "0");
+    vmsdk::ReplyWithSimpleString(ctx, with_offsets_ ? "1" : "0");
 
     ValkeyModule_ReplyWithSimpleString(ctx, "min_stem_size");
     ValkeyModule_ReplyWithLongLong(ctx, min_stem_size_);
   }
 
   ValkeyModule_ReplyWithSimpleString(ctx, "language");
-  ValkeyModule_ReplyWithSimpleString(
+  vmsdk::ReplyWithSimpleString(
       ctx,
       std::string(
-          indexes::text::LanguageRegistry::Instance().Get(language_)->Name())
-          .c_str());
+          indexes::text::LanguageRegistry::Instance().Get(language_)->Name()));
 }
 
 std::unique_ptr<data_model::IndexSchema> IndexSchema::ToProto() const {

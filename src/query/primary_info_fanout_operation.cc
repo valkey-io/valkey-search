@@ -10,6 +10,7 @@
 #include "src/coordinator/metadata_manager.h"
 #include "src/schema_manager.h"
 #include "vmsdk/src/info.h"
+#include "vmsdk/src/utils.h"
 
 namespace valkey_search::query::primary_info_fanout {
 
@@ -133,7 +134,7 @@ int PrimaryInfoFanoutOperation::GenerateReply(ValkeyModuleCtx* ctx,
   ValkeyModule_ReplyWithSimpleString(ctx, "mode");
   ValkeyModule_ReplyWithSimpleString(ctx, "primary");
   ValkeyModule_ReplyWithSimpleString(ctx, "index_name");
-  ValkeyModule_ReplyWithSimpleString(ctx, index_name_.c_str());
+  vmsdk::ReplyWithSimpleString(ctx, index_name_);
   ValkeyModule_ReplyWithSimpleString(ctx, "num_docs");
   ValkeyModule_ReplyWithCString(ctx, std::to_string(num_docs_).c_str());
   ValkeyModule_ReplyWithSimpleString(ctx, "num_records");
@@ -146,9 +147,9 @@ int PrimaryInfoFanoutOperation::GenerateReply(ValkeyModuleCtx* ctx,
   for (const auto& [alias, data] : attribute_data_) {
     ValkeyModule_ReplyWithArray(ctx, 8);
     ValkeyModule_ReplyWithSimpleString(ctx, "identifier");
-    ValkeyModule_ReplyWithSimpleString(ctx, data.identifier.c_str());
+    vmsdk::ReplyWithSimpleString(ctx, data.identifier);
     ValkeyModule_ReplyWithSimpleString(ctx, "attribute");
-    ValkeyModule_ReplyWithSimpleString(ctx, alias.c_str());
+    vmsdk::ReplyWithSimpleString(ctx, alias);
     ValkeyModule_ReplyWithSimpleString(ctx, "user_indexed_memory");
     ValkeyModule_ReplyWithLongLong(ctx, data.user_indexed_memory);
     ValkeyModule_ReplyWithSimpleString(ctx, "num_records");

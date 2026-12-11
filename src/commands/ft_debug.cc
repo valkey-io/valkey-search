@@ -21,6 +21,7 @@
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/module_config.h"
 #include "vmsdk/src/status/status_macros.h"
+#include "vmsdk/src/utils.h"
 
 extern vmsdk::module::Options options;  // Declared in module_loader.cc
 namespace valkey_search {
@@ -139,7 +140,7 @@ absl::Status PausePointControlCmd(ValkeyModuleCtx *ctx,
     if (result.ok()) {
       ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(*result));
     } else {
-      ValkeyModule_ReplyWithSimpleString(ctx, result.status().message().data());
+      vmsdk::ReplyWithSimpleString(ctx, std::string(result.status().message()));
     }
   } else if (keyword == "SET" || keyword == "RESET") {
     vmsdk::debug::PausePointControl(point, keyword == "SET");

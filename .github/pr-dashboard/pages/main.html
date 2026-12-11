@@ -9,8 +9,12 @@
 </head>
 <body>
 <nav class="site" id="nav" aria-label="Dashboards"></nav>
-<!-- The page's words: edit them here. Every statement comes from the project's own text (repository description,
-     README.md, the "Valkey Search - Overview" documentation page linked below); keep it that way. First the project, then the dashboards.
+<!-- The page's words: edit them here. Every statement comes from the project's own text (repository description;
+     README.md for complex queries, ANN (HNSW) and exact KNN, standalone and cluster mode, and hybrid results in one
+     ranked list (with docs/commands/ft.hybrid.md); the documentation page linked below, valkey.io/topics/search/,
+     for indexes that update as keys change; docs/topics/search-query.md for full-text, prefix, suffix and fuzzy
+     matching and numeric and tag queries; the FT.AGGREGATE and FT.CURSOR command pages for aggregations and
+     cursors); keep it that way. First the project, then the dashboards.
      The script sets only the source link's href. The Dev portal sentence lives in the freshLine(...) call in the script below. -->
 <header class="intro">
 <p class="eyebrow">A Valkey module</p>
@@ -18,9 +22,12 @@
 <p class="lede">High-performance search for Valkey.</p>
 <p class="actions"><a class="cta" href="https://valkey.io/topics/search/">Read the documentation</a>
 <a class="srclink" id="src">Source code on GitHub</a></p>
-<p class="summary">Valkey Search lets you create indexes on data stored in Valkey and query it with complex filters.
-Indexes update automatically when the keys they cover change. It supports vector search (ANN with HNSW, exact KNN),
-Numeric, Tag and Text indexes, hybrid queries, Valkey Hash and Valkey-JSON data, and standalone or cluster mode.</p>
+<p class="summary">Valkey Search enables complex queries on data stored in Valkey in cluster and standalone mode, with
+indexes that update automatically as keys change. Query vectors with approximate nearest neighbor search (HNSW) or
+exact K-nearest neighbors. Find keywords and phrases with full-text queries that support prefix, suffix and fuzzy
+matching, or filter by range or exact value with numeric and tag queries. Combine vector and non-vector queries with
+hybrid search that generates results in a single ranked list. Group and summarize results with aggregations and
+page through them with cursors.</p>
 </header>
 
 <section class="dashsec" aria-labelledby="dashHead">

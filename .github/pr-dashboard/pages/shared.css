@@ -98,6 +98,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 th.wrap-head { white-space: normal; }
 .nowrap { white-space: nowrap; }
 .star { color: var(--warn); font-size: 13px; margin: 0 2px 0 1px; cursor: help; }
+#starKey .star { cursor: default; }  /* the key has no tooltip */
 /* Expandable per-person rows (reviewers and authors). --stats: number of stat columns after the name;
    --stat-min: their narrowest width (authors has 9 columns, so it takes 52px to fit at 768 px). */
 .people-head, details.person > summary { display: grid; gap: 8px; align-items: center;

@@ -92,7 +92,8 @@ is `mergeable` CONFLICTING; UNKNOWN shows as "merge check pending" and is not co
 
 In a reviewer's own column, ★ marks that the author was active after that reviewer's latest review
 (`new_author_activity()`), by the "author active after" rule. It is not shown on a draft, before a
-first review, or on a dismissed review.
+first review, or on a dismissed review. Above the queues, the page shows a short key for the star; the full
+definition stays in the "What do these columns mean?" legend.
 
 ## Page
 

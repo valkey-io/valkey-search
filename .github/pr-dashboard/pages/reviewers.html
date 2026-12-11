@@ -21,8 +21,10 @@
 </div>
 
 <h2>Reviewer queues</h2>
-<p class="sub">One row per human reviewer (AI reviewers are excluded). Expand a person to see their PRs in the same columns as All open PRs, plus their own review and the other reviewers. Hover the review pill for dates.</p>
+<p class="sub">One row per human reviewer (AI reviewers are excluded). Expand a person to see their PRs in the same columns as All open PRs, plus their own review and the other reviewers.</p>
 <p class="sub warn" id="poolsNote" hidden>The reviewer pools file (<code>.github/reviewer-pools.json</code>) could not be read, so everyone is listed under "Not in a pool", every current approval shows as &check; reviewer, and no PR is Waiting on merge.</p>
+<!-- A key for the star the expanded rows show (starCell); the full definition is the legend's "★ (star)" entry. -->
+<p class="sub" id="starKey"><span class="star" role="img" aria-label="Star">&#9733;</span> The author has pushed or commented since this reviewer's last review.</p>
 <details class="legend"><summary>What do these columns mean?</summary><dl>
   <dt>Awaiting</dt><dd>PRs on this person's queue that they have not approved. An approver who is re-requested is not counted as awaiting; their "&lt;login&gt;'s review" pill reads "approved, re-requested".</dd>
   <dt>Requested now</dt><dd>Awaiting PRs where GitHub lists them as a requested reviewer right now.</dd>

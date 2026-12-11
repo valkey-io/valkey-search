@@ -174,6 +174,26 @@ console.log(JSON.stringify([theirReviewCell(rows[1]), theirReviewCell(rows[2]), 
             self.assertNotIn("starCell", read_src(name))
         self.assertIn("<dt>&#9733; (star)</dt>", read_src("reviewers.html"))
 
+    def test_star_key_above_the_queues(self):
+        """One visible key for the star, outside the collapsed legend, before the queue rows, in the rows' glyph and class."""
+        src = read_src("reviewers.html")
+        self.assertEqual(src.count('id="starKey"'), 1, 'expected exactly one id="starKey" in reviewers.html')
+        # The <p> attributes in either order, and a line break allowed before the star span.
+        keys = re.findall(r'<p(?=[^>]*\bclass="sub")(?=[^>]*\bid="starKey")[^>]*>\s*<span class="star"[^>]*>([^<]*)</span>', src)
+        self.assertEqual(len(keys), 1, 'expected one <p class="sub" id="starKey"> starting with a <span class="star">')
+        para = re.search(r'<p(?=[^>]*\bid="starKey")[^>]*>.*?</p>', src, re.S)
+        self.assertIsNotNone(para, "starKey paragraph not found in reviewers.html")
+        self.assertNotIn("style=", para.group(0))  # styled in shared.css
+        glyph = re.search(r'function starCell.*?<span class="star"[^>]*>(\\u[0-9a-f]{4})</span>`', src, re.S)
+        self.assertIsNotNone(glyph, "starCell's star span (a \\uXXXX glyph) not found in reviewers.html")
+        self.assertEqual(html.unescape(keys[0]), glyph.group(1).encode().decode("unicode_escape"))
+        key = src.index('id="starKey"')
+        legend = re.search(r'<details class="legend">.*?</details>', src, re.S)
+        self.assertFalse(legend.start() <= key < legend.end())
+        self.assertLess(key, src.index('<div id="people">'))
+        for name in ("authors.html", "backports.html", "main.html"):
+            self.assertNotIn("starKey", read_src(name))
+
     @needs_node
     def test_stale_approval_reads_stale_and_is_muted(self):
         p = g.shape(node(reviews=[review(user("fp1"), "APPROVED", D(5)), review(user("mt1"), "APPROVED", D(7))],
@@ -237,7 +257,8 @@ class StatusColumnTest(unittest.TestCase):
                       "unsuccessful checks", ", re-requested", "not requested now", "requested, date unknown",
                       "&lt;login&gt;'s review", "<dt>Durations</dt>", "<dt>Other reviewers</dt>",
                       '<dt>Durations</dt><dd>Every age, idle time, wait and "N ago" on the page is the exact time since the event as of the page\'s generation time (the "Generated" line), cut down to whole hours under a day ("4h", "&lt;1h" under an hour), then whole days ("1d", "120d").</dd>',
-                      "plus their own review and the other reviewers. Hover the review pill for dates.",
+                      # Ends at </p>: the owner removed the hover note and wants nothing in its place (the legend explains each hover).
+                      "plus their own review and the other reviewers.</p>",
                       "over awaiting, requested-now, non-draft PRs with a known date.",
                       "GitHub reports the head commit's check rollup as successful", "CI needs action",
                       "<h3>PRs by whose turn</h3>", "Each open PR has exactly one turn", "<dt>Status</dt>",
@@ -451,6 +472,11 @@ class HomeTest(unittest.TestCase):
         sec = src[start:src.index("</section>", start)]
         for el in ('id="sub"', 'id="stale"', 'id="panels"'):
             self.assertIn(el, sec)
+        # The summary paragraph: once, inside the intro, before the Dev portal (its words are not pinned).
+        intro = re.search(r'<header class="intro">.*?</header>', src, re.S)
+        self.assertEqual(src.count('<p class="summary">'), 1)
+        self.assertIn('<p class="summary">', intro.group(0))
+        self.assertLess(intro.end(), start)
         self.assertIn("a.cta:focus-visible", read_src("shared.css"))
 
     @needs_node

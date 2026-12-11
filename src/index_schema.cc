@@ -74,8 +74,6 @@ void ResolveContent(std::unique_ptr<SearchParameters> params);
 namespace valkey_search {
 
 namespace {
-constexpr size_t kMaxTextFieldsCount{64};
-
 ABSL_CONST_INIT absl::Mutex huge_map_migration_mutex(absl::kConstInit);
 // Schemas whose hash maps may need migration, served in order by server cron.
 std::deque<std::weak_ptr<IndexSchema>> &HugeMapMigrationRequests()

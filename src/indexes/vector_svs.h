@@ -220,10 +220,13 @@ class VectorSVS : public VectorType<T>,
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   // Up to `count` nearest neighbors of `query` as (distance, label), shared by
   // Search and SearchRange. `filter` may be null and is not consumed.
+  // `sq8_rerank` lets a converted SQ8 index re-rank its candidates with exact
+  // distances (search.svs-sq8-rerank-candidates).
   absl::StatusOr<std::priority_queue<std::pair<float, hnswlib::labeltype>>>
   SearchKnn(absl::string_view query, uint64_t count,
             hnswlib::BaseFilterFunctor *filter,
-            std::optional<size_t> ef_runtime) ABSL_NO_THREAD_SAFETY_ANALYSIS;
+            std::optional<size_t> ef_runtime,
+            bool sq8_rerank) ABSL_NO_THREAD_SAFETY_ANALYSIS;
 
   // Adds one vector, building the index from it when there is no handle yet
   // (writer lock only for that first build, double-checked).

@@ -2210,6 +2210,73 @@ TEST_P(VectorSVSSq8MetricTest, RerankReturnsExactDistances) {
       EXPECT_NEAR((*filtered)[0].distance, neighbor.distance, 1e-5f);
     }
   }
+
+  // A range query keeps SVS's own scores, also when its cap is below the
+  // candidate count: the radius applies to the distances SVS computes.
+  for (size_t q = kNumVectors; q < vectors.size(); ++q) {
+    const auto range_query = VectorToStr(vectors[q]);
+    auto exact = (*flat)->Search(range_query, 2, CancelNever());
+    VMSDK_EXPECT_OK(exact);
+    ASSERT_EQ(exact->size(), 2u);
+    const RangeQuery range{
+        .radius = ((*exact)[0].distance + (*exact)[1].distance) / 2,
+        .probe_limit = 3};
+    std::vector<std::vector<Neighbor>> results;
+    for (const int value : {0, 20}) {
+      VMSDK_EXPECT_OK(candidates.SetValue(value));
+      auto result = (*index)->SearchRange(range_query, range, CancelNever());
+      VMSDK_EXPECT_OK(result);
+      results.push_back(std::move(result->neighbors));
+    }
+    ASSERT_EQ(results[0].size(), results[1].size()) << "query " << q;
+    for (size_t r = 0; r < results[0].size(); ++r) {
+      EXPECT_EQ(results[0][r].external_id, results[1][r].external_id)
+          << "query " << q << " rank " << r;
+      EXPECT_EQ(results[0][r].distance, results[1][r].distance)
+          << "query " << q << " rank " << r;
+    }
+  }
+}
+
+// An index holding no more vectors than the candidate count still re-ranks,
+// so a KNN over all of it returns exact distances.
+TEST_P(VectorSVSSq8MetricTest, RerankCoversSmallIndex) {
+  constexpr uint32_t kThreshold = 10;
+  constexpr size_t kNumVectors = 12;
+  const auto metric = GetParam();
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  VMSDK_EXPECT_OK(candidates.SetValue(20));
+  auto index =
+      VectorSVS<float>::Create(Sq8Proto(kDimensions, metric, kThreshold),
+                               attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto flat = VectorFlat<float>::Create(
+      CreateFlatVectorIndexProto(kDimensions, metric, kNumVectors, kNumVectors),
+      "attribute_identifier_2", attribute_data_type, 0);
+  VMSDK_EXPECT_OK(flat);
+  auto vectors = RandomVectors(kNumVectors + 1, kDimensions);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**flat, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+  const auto query = VectorToStr(vectors[kNumVectors]);
+  auto result = (*index)->Search(query, kNumVectors, CancelNever());
+  VMSDK_EXPECT_OK(result);
+  auto expected = (*flat)->Search(query, kNumVectors, CancelNever());
+  VMSDK_EXPECT_OK(expected);
+  ASSERT_EQ(result->size(), expected->size());
+  for (size_t r = 0; r < result->size(); ++r) {
+    EXPECT_EQ((*result)[r].external_id, (*expected)[r].external_id)
+        << "rank " << r;
+    EXPECT_NEAR((*result)[r].distance, (*expected)[r].distance, 1e-5f)
+        << "rank " << r;
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

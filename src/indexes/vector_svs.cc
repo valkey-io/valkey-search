@@ -1068,7 +1068,7 @@ template <typename T>
 absl::StatusOr<std::priority_queue<std::pair<float, hnswlib::labeltype>>>
 VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
                         hnswlib::BaseFilterFunctor* filter,
-                        std::optional<size_t> ef_runtime) {
+                        std::optional<size_t> ef_runtime, bool sq8_rerank) {
   std::priority_queue<std::pair<float, hnswlib::labeltype>> knn;
   // Unimplemented, not FailedPrecondition: fan-out reads the latter as a
   // cluster consistency failure and would replace the reason.
@@ -1113,12 +1113,16 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
   // and re-ranking them with exact distances from the stored vectors reaches
   // a given recall with a much smaller search window. Before the conversion
   // the index is uncompressed and already exact.
-  const size_t rerank =
-      build_config_.compression == data_model::SVS_COMPRESSION_SQ8 &&
+  const size_t candidates =
+      sq8_rerank &&
+              build_config_.compression == data_model::SVS_COMPRESSION_SQ8 &&
               !compression_pending_.load(std::memory_order_acquire)
           ? static_cast<size_t>(options::GetSvsSq8RerankCandidates().GetValue())
           : 0;
-  const size_t fetch = rerank > k ? std::min(rerank, live) : k;
+  // Re-ranks even when the index holds no more than k vectors, so the scores
+  // don't depend on the index size.
+  const bool rerank = candidates > k;
+  const size_t fetch = rerank ? std::min(candidates, live) : k;
 
   ScopedSvsError err;
   const size_t effective_window = std::max<size_t>(
@@ -1143,7 +1147,7 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
     ++Metrics::GetStats().svs_search_exceptions_cnt;
     return SvsErrorToStatus(err.get(), "index_search_topk");
   }
-  if (fetch > k) {
+  if (rerank) {
     // Exact distances, as the base class computes them for pre-filtered
     // search.
     const float query_magnitude =
@@ -1187,7 +1191,8 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::Search(
     std::optional<size_t> ef_runtime, bool enable_partial_results) {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   VMSDK_ASSIGN_OR_RETURN(auto knn,
-                         SearchKnn(query, count, filter.get(), ef_runtime));
+                         SearchKnn(query, count, filter.get(), ef_runtime,
+                                   /*sq8_rerank=*/true));
   // SVS can't be cancelled mid-search and polls the token too rarely for its
   // periodic deadline check, so check the deadline now that it has returned.
   // Without partial results, a timed-out query reports the timeout.
@@ -1241,8 +1246,10 @@ absl::StatusOr<RangeResult> VectorSVS<T>::SearchRange(
   if (this->normalize_ && radius >= 2.0f) {
     return exact_scan(RangeFallback::kCosineFullRadius);
   }
-  VMSDK_ASSIGN_OR_RETURN(auto knn, SearchKnn(query, max_candidates,
-                                             range.filter, range.ef_runtime));
+  // Not re-ranked: the radius applies to the scores SVS computes.
+  VMSDK_ASSIGN_OR_RETURN(
+      auto knn, SearchKnn(query, max_candidates, range.filter, range.ef_runtime,
+                          /*sq8_rerank=*/false));
   // As in Search: check the deadline now that SVS has returned. A timed-out
   // query keeps the candidates SVS found and skips the exhaustive scan; the
   // caller reports the timeout unless partial results are enabled.

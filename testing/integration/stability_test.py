@@ -219,8 +219,8 @@ class StabilityTests(parameterized.TestCase):
                 "loglevel": "debug",
                 "enable-debug-command": "yes",
                 "repl-diskless-load": config.repl_diskless_load,
-                # tripled, for slow machines
-                "cluster-node-timeout": "45000",
+                # Must stay below the 30s failover wait (wait_for_new_primary).
+                "cluster-node-timeout": "15000",
             },
             {
                 f"{valkey_search_path}": "--reader-threads 2 --writer-threads 5 --log-level notice"

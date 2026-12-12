@@ -160,6 +160,12 @@ footer { margin-top: 32px; color: var(--muted); font-size: 12px; }
   .intro h1 { font-size: 32px; }
   .lede { font-size: 17px; margin-bottom: 22px; }
   .people-head { display: none; }
+  /* Author View keeps its sort: the column headings become a wrapping row of buttons under a "Sort by" label. */
+  #authorsHead { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 4px 0 8px; }
+  #authorsHead::before { content: "Sort by"; flex-basis: 100%; }
+  #authorsHead button { display: inline-flex; align-items: center; min-height: 32px; padding: 0 10px;
+                        border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
+  #authorsHead [aria-sort] button { color: var(--fg); border-color: var(--link); }
   details.person > summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   details.person > summary .who { grid-column: 1 / -1; }
   .stat { display: flex; flex-direction: column; }

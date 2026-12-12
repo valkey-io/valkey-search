@@ -415,6 +415,21 @@ console.log(JSON.stringify(out));"""
                       "they never overlap and add up to Open PRs. Failing / conflicted can overlap any of them, drafts included."):
             assert_page_says(self, src, label)
 
+    def test_sort_buttons_stay_on_narrow_screens(self):
+        # Inside @media (max-width: 760px): the people-head headers are hidden (Review Tracking's is decorative), but
+        # Author View's #authorsHead, which holds the sort buttons, is shown as a row of buttons and never hidden.
+        css = read_src("shared.css")
+        start = css.index("@media (max-width: 760px) {")
+        block = re.sub(r"/\*.*?\*/", "", css[css.index("{", start) + 1:css.index("\n}", start)], flags=re.S)
+        rules = {sel.strip(): body for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", block)}
+        self.assertIn("display: none", rules[".people-head"])
+        self.assertIn("display: flex", rules["#authorsHead"])
+        for sel, body in rules.items():
+            if "#authorsHead" in sel:
+                self.assertNotIn("display: none", body, sel)
+        self.assertIn('<div class="people-head" id="authorsHead">', read_src("authors.html"))
+        self.assertIn('<div class="people-head" aria-hidden="true">', reviewers_src())
+
     def test_authors_legend_says_bots_are_left_out(self):
         src = read_src("authors.html")
         self.assertIn("<dt>Reviewers</dt><dd>Every human reviewer of the PR", src)

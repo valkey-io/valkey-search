@@ -47,6 +47,7 @@ class BackportPageTest(unittest.TestCase):
     def test_pools_note(self):
         """The note above Open sweep PRs shows only when an open sweep's rows were shaped without the pools file."""
         self.assertEqual(bp.open_sweep_rows([], set(), None, None, "o", "r", NOW), ([], False))  # no open sweep
+        self.assertIn('id="poolsNote" hidden', read_src("backports.html"))  # the fake DOM makes any id on demand
         for pools, missing in ((([], ["maint"]), False), (None, True)):
             with mock.patch.object(generate, "fetch_pools", lambda *a, pools=pools: pools):
                 d = bp.build(raw_fixture(), NOW, token="t", owner="o", repo="r", fetch=fake_fetch)

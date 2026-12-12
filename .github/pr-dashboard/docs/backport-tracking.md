@@ -111,7 +111,7 @@ failure fails the run.
 | `perRelease.<release>` | the release summary, with `states` counts by state key |
 | `rows` | one per tracked pair, with `state`, `boardStatus` and the sweep that lists it |
 | `sweepFixes`, `openSweeps`, `recent`, `sweeps`, `reverts` | the other tables |
-| `poolsMissing` | true when an open sweep's rows were shaped without the reviewer pools file (it could not be read) |
+| `poolsMissing` | true when an open sweep's rows were shaped without the reviewer pools file (it was not read) |
 
 `backports.py --raw <file>` also writes the answers `fetch_raw()` read (the searches, the boards and the comments).
 The source PRs, open sweep PRs and pools file that `build()` reads afterwards are not in it.

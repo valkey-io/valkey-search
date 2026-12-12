@@ -60,6 +60,8 @@ The module also has developer-only configurations, intended for testing and diag
 | search.search-result-buffer-multiplier        | Number (decimal) | 1.5 | Multiplier for search result buffer size allocation. Range: 1.0 to 1000.0. |
 | search.skip-corrupted-internal-update-entries | Boolean | no | Skip corrupted AOF entries during internal updates |
 | search.skip-rdb-load                          | Boolean | no | Skip loading vector index data from RDB file |
+| search.svs-maintenance-threads                | Number | 0 | Threads SVS_VAMANA maintenance may use at once, across all indexes: compaction and the `SQ8` conversion (which block their index) take all of them, consolidation half; 0 follows `writer-threads`, 1 runs it single-threaded. Range: 0 to 1024. |
+| search.svs-sq8-rerank-candidates              | Number | 20 | On an `SVS_VAMANA` index with `COMPRESSION SQ8`, once converted, a KNN search asks SVS for this many candidates, or `K` if larger, and re-ranks them with exact distances from the stored vectors; the search window is at least this many. 0 turns it off. Range: 0 to 4096, the bound of `SEARCH_WINDOW_SIZE`. |
 | search.tag-min-prefix-length                  | Number | 2 | Minimum number of characters required before trailing `*` in TAG wildcard queries (length excludes `*`). Range: 0 to 4294967295. |
 | search.thread-pool-wait-time-samples          | Number | 100 | Sample queue size for thread pool wait time tracking. Range: 10 to 10000. |
 | search.use-coordinator                        | Boolean | no | Controls whether this instance uses the coordinator. Can be set only as a module load argument; it is not visible to `CONFIG GET` or `CONFIG SET`. |

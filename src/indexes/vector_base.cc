@@ -244,7 +244,8 @@ VectorBase::~VectorBase() {
 absl::StatusOr<RecordResult> VectorBase::AddRecord(const InternedStringPtr &key,
                                                    AttributeData &&data) {
   CHECK(data.IsVector());
-  if (!IsValidSizeVector(data.GetLength())) {
+  if (!IsValidSizeVector(data.GetLength()) ||
+      !IsValidVectorData(data.GetStringView())) {
     return RecordResult::kInvalidData;
   }
   auto vector_record = data.ConsumeVector();
@@ -289,7 +290,8 @@ absl::StatusOr<InternedStringPtr> VectorBase::GetKeyDuringSearch(
 absl::StatusOr<RecordResult> VectorBase::ModifyRecord(
     const InternedStringPtr &key, AttributeData &&data) {
   CHECK(data.IsVector());
-  if (!IsValidSizeVector(data.GetLength())) {
+  if (!IsValidSizeVector(data.GetLength()) ||
+      !IsValidVectorData(data.GetStringView())) {
     [[maybe_unused]] auto res =
         RemoveRecord(key, indexes::DeletionType::kRecord);
     return RecordResult::kInvalidData;
@@ -509,10 +511,18 @@ absl::Status VectorBase::LoadTrackedKeys(
           .magnitude = tracked_key_metadata.magnitude()}});
     key_by_internal_id_.insert(
         {tracked_key_metadata.internal_id(), interned_key});
-    auto &saved_vector = GetVectorLockFree(tracked_key_metadata.internal_id());
-    auto shared = ShareIfUnchangedSinceSave(
-        ctx, attribute_data_type, interned_key,
-        absl::string_view(saved_vector.GetRawVector(), GetVectorDataSize()));
+    // An index that keeps its vectors outside its records (SVS) creates an
+    // empty record here; with no saved copy to compare, the keyspace vector
+    // is shared as long as the key still holds a valid one.
+    auto &saved_vector =
+        GetOrCreateVectorLockFree(tracked_key_metadata.internal_id());
+    std::optional<absl::string_view> saved;
+    if (saved_vector) {
+      saved =
+          absl::string_view(saved_vector.GetRawVector(), GetVectorDataSize());
+    }
+    auto shared = ShareIfUnchangedSinceSave(ctx, attribute_data_type,
+                                            interned_key, saved);
     if (!shared) {
       // Keep the saved vector, which matches the node's graph edges; the
       // queued change re-indexes or removes the key after the load.
@@ -529,7 +539,7 @@ absl::Status VectorBase::LoadTrackedKeys(
            "applied after the load";
   }
   inc_id_ = GetMaxLoadedLabel() + 1;
-  return absl::OkStatus();
+  return OnTrackedKeysLoaded();
 }
 
 absl::StatusOr<TrackedKeys> VectorBase::LoadKeyLabels(
@@ -562,7 +572,8 @@ void VectorBase::AdoptTrackedKeys(TrackedKeys &&tracked_keys) {
 
 std::optional<VectorRecord> VectorBase::ShareIfUnchangedSinceSave(
     ValkeyModuleCtx *ctx, const AttributeDataType *attribute_data_type,
-    const InternedStringPtr &key, absl::string_view saved) const {
+    const InternedStringPtr &key,
+    std::optional<absl::string_view> saved) const {
   auto key_str = vmsdk::MakeUniqueValkeyString(key->Str());
   auto key_obj = vmsdk::MakeUniqueValkeyOpenKey(
       ctx, key_str.get(), VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_READ);
@@ -593,7 +604,7 @@ std::optional<VectorRecord> VectorBase::ShareIfUnchangedSinceSave(
                         CalcReciprocalMagnitude(vector, GetVectorDataType()));
     comparable = absl::string_view(normalized.data(), normalized.size());
   }
-  if (comparable != saved) {
+  if (saved.has_value() && comparable != *saved) {
     return std::nullopt;
   }
   return VectorRegistry::Instance()

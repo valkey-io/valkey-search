@@ -11,6 +11,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "src/indexes/svs_limits.h"
 #include "valkey_search.h"
 #include "version.h"
 #include "vmsdk/src/concurrency.h"
@@ -146,6 +147,32 @@ static auto writer_threads_count =
               UpdateThreadPoolCount(
                   ValkeySearch::Instance().GetWriterThreadPool(), new_value);
             })
+        .Build();
+
+/// Register the "--svs-maintenance-threads" flag: how many threads SVS_VAMANA
+/// maintenance (consolidation, compaction, SQ8 conversion) may use at once,
+/// across all indexes. 0 follows --writer-threads; 1 runs it single-threaded.
+constexpr absl::string_view kSvsMaintenanceThreadsConfig{
+    "svs-maintenance-threads"};
+static auto svs_maintenance_threads =
+    config::NumberBuilder(kSvsMaintenanceThreadsConfig,  // name
+                          0,                             // default
+                          0,                             // min
+                          kMaxThreadsCount)              // max
+        .Build();
+
+/// Register the "--svs-sq8-rerank-candidates" flag: on a converted
+/// SVS_VAMANA SQ8 index, a KNN search asks SVS for this many candidates, or k
+/// if larger, and re-ranks them with exact distances from the stored vectors
+/// before returning the top k. 0 turns it off. At most the SVS search window
+/// bound, since the search window is raised to the candidate count.
+constexpr absl::string_view kSvsSq8RerankCandidatesConfig{
+    "svs-sq8-rerank-candidates"};
+static auto svs_sq8_rerank_candidates =
+    config::NumberBuilder(kSvsSq8RerankCandidatesConfig,     // name
+                          20,                                // default
+                          0,                                 // min
+                          indexes::kMaxSVSSearchWindowSize)  // max
         .Build();
 
 /// Register the "--utility-threads" flag. Controls the utility thread pool
@@ -664,6 +691,14 @@ vmsdk::config::Number &GetReaderThreadCount() {
 
 vmsdk::config::Number &GetWriterThreadCount() {
   return dynamic_cast<vmsdk::config::Number &>(*writer_threads_count);
+}
+
+vmsdk::config::Number &GetSvsMaintenanceThreads() {
+  return dynamic_cast<vmsdk::config::Number &>(*svs_maintenance_threads);
+}
+
+vmsdk::config::Number &GetSvsSq8RerankCandidates() {
+  return dynamic_cast<vmsdk::config::Number &>(*svs_sq8_rerank_candidates);
 }
 
 vmsdk::config::Number &GetUtilityThreadCount() {

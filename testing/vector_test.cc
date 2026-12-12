@@ -4704,12 +4704,26 @@ TEST_F(VectorIndexTest, HnswConcurrentToProtoAndResizeNoDeadlock) {
                     .ok());
   }
 
+  absl::Notification reader_ready;
+  absl::Notification modify_ready;
+  absl::Notification add_ready;
+  absl::Notification start_gate;
+  absl::Notification reader_running;
   std::atomic<bool> writers_done{false};
+  std::atomic<int> to_proto_calls{0};
   std::atomic<int> failures{0};
 
   // Thread 1 (simulating main thread): ToProto() + GetCapacity() continuously.
   std::thread to_proto_thread([&]() {
+    reader_ready.Notify();
+    start_gate.WaitForNotification();
     size_t prev_cap = kInitialCap;
+    bool notified_running = false;
+    absl::Cleanup ensure_reader_notified = [&]() {
+      if (!notified_running) {
+        reader_running.Notify();
+      }
+    };
     while (!writers_done.load(std::memory_order_relaxed)) {
       const size_t cap = (*index)->GetCapacity();
       if (cap < prev_cap) {
@@ -4726,13 +4740,23 @@ TEST_F(VectorIndexTest, HnswConcurrentToProtoAndResizeNoDeadlock) {
           proto->vector_index().hnsw_algorithm().ef_runtime() != kEFRuntime) {
         ++failures;
       }
+      to_proto_calls.fetch_add(1, std::memory_order_relaxed);
+      if (!notified_running) {
+        reader_running.Notify();
+        notified_running = true;
+      }
     }
   });
 
   // Thread 2 (writer): ModifyRecord() -> IsVectorUnchanged() (resize_mutex_ R
   // -> key_to_metadata_mutex_ W).
   std::thread modify_thread([&]() {
+    modify_ready.Notify();
+    start_gate.WaitForNotification();
     for (int iter = 0; iter < kModifyIters; ++iter) {
+      if (iter == kModifyIters / 2) {
+        reader_running.WaitForNotification();
+      }
       const int idx = iter % kInitialCap;
       const auto &vec =
           vectors[(iter & 1) ? idx : (kInitialCap + kAddedKeys + idx)];
@@ -4748,7 +4772,12 @@ TEST_F(VectorIndexTest, HnswConcurrentToProtoAndResizeNoDeadlock) {
 
   // Thread 3 (writer): AddRecord() -> ResizeIfFull() (resize_mutex_ W).
   std::thread add_thread([&]() {
+    add_ready.Notify();
+    start_gate.WaitForNotification();
     for (int i = 0; i < kAddedKeys; ++i) {
+      if (i == kAddedKeys / 2) {
+        reader_running.WaitForNotification();
+      }
       auto key = IndexToKey(kInitialCap + i);
       if (!(*index)
                ->AddRecord(
@@ -4760,11 +4789,17 @@ TEST_F(VectorIndexTest, HnswConcurrentToProtoAndResizeNoDeadlock) {
     }
   });
 
+  reader_ready.WaitForNotification();
+  modify_ready.WaitForNotification();
+  add_ready.WaitForNotification();
+  start_gate.Notify();
+
   modify_thread.join();
   add_thread.join();
   writers_done.store(true, std::memory_order_relaxed);
   to_proto_thread.join();
 
+  EXPECT_GT(to_proto_calls.load(), 0);
   EXPECT_EQ(failures.load(), 0);
   EXPECT_GE((*index)->GetCapacity(),
             static_cast<size_t>(kInitialCap + kAddedKeys));

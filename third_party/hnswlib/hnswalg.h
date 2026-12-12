@@ -1030,7 +1030,7 @@ class HierarchicalNSW
   size_t indexFileSize() const {
     size_t size = 0;
     size += sizeof(offsetLevel0_);
-    size += sizeof(size_t);
+    size += sizeof(max_elements_);
     size += sizeof(cur_element_count_);
     size += sizeof(serialize_size_data_per_element_);
     size += sizeof(label_offset_);

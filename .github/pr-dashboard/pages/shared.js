@@ -27,11 +27,11 @@ const STAGE_TIP = {
 const STATUS_LEGEND = `<p>Status shows who needs to act next. Every PR has exactly one status. The rules are checked in the order below and the first one that fits wins.</p>
 <p><b>Draft</b> means the author is still working on it.</p>
 <p><b>Waiting on merge</b> means a maintainer has approved the current code, nobody is requesting changes, and no review feedback has come in since that approval. CI results and merge conflicts are shown in the Checks column.</p>
-<p><b>Waiting on author</b> means a reviewer is requesting changes or has left review comments without approving, and the author has not pushed a commit or replied since. A merge commit does not count as an answer.</p>
+<p><b>Waiting on author</b> means a reviewer is requesting changes or has left review comments without approving, and the author has not pushed a commit or replied since the newest of that feedback. A merge commit does not count as an answer.</p>
 <p><b>Needs first review</b> means no person other than the author has submitted a review yet.</p>
-<p><b>Waiting on reviewer</b> covers everything else. Most often the author has answered the feedback, or the code changed after it was approved, or the only approvals are from people who are not maintainers.</p>
+<p><b>Waiting on reviewer</b> covers everything else. For example, the author has answered the feedback, the code changed after it was approved, or the only approvals are from people who are not maintainers.</p>
 <p>Only reviews submitted on GitHub count as reviewer feedback. A plain comment on the PR does not count as a review. A comment from the author does count as their answer to feedback.</p>
-<p>After the status you may see approval tags. There is one tag for each kind of reviewer who has approved the current code. The tags are <b>&check; maintainer</b>, <b>&check; first pass</b> and <b>&check; reviewer</b>, where reviewer means someone outside both pools. An approval stops counting when a new commit is pushed, unless that commit is only a merge. The reviewer's pill then turns grey and reads "approved, stale".</p>
+<p>After the status you may see approval tags. There is one tag for each kind of reviewer who has approved the current code. The tags are <b>&check; maintainer</b>, <b>&check; first pass</b> and <b>&check; reviewer</b>, where reviewer means someone outside both pools. An approval stops counting when a new commit is pushed, unless that commit is only a merge. The reviewer's pill then turns grey and reads "approved, stale". A stale approval does not add a tag. Hover its pill to see when the approval was given. The hover also says "code changed since".</p>
 <p>Hover a status to see why it applies. Hover a tag to see who approved and when.</p>`;
 // Approval tags (data.json "approvals"): a standing approval with no non-merge commit after it.
 // TAG_ORDER is generate.APPROVAL_TAGS (a test checks it, and the keys of TAG_LABEL and TAG_WHO).
@@ -76,7 +76,7 @@ function checksCell(p) {
 function stageCell(p) {
   const tags = TAG_ORDER.filter(k => p.approvals.includes(k)).map(k => {
     const who = p.reviewers.filter(r => r.approvalTag === k).map(r => `${r.login} approved ${dur(since(r.statusAt))} ago`);
-    return `<span class="pill ok" title="${esc(`${who.join(". ")}. No commits other than merge commits came since, so this approval from ${TAG_WHO[k]} still counts.`)}">${TAG_LABEL[k]}</span>`;
+    return `<span class="pill ok" title="${esc(`${who.join(". ")}. No commits other than merge commits came after ${who.length > 1 ? "them, so these approvals" : "it, so this approval"} from ${TAG_WHO[k]} still ${who.length > 1 ? "count" : "counts"}.`)}">${TAG_LABEL[k]}</span>`;
   });
   return `<span class="pill ${STAGE_CLASS[p.stage]}" title="${esc(STAGE_TIP[p.stage])}">${esc(STAGE_LABEL[p.stage])}</span>` + tags.join("");
 }

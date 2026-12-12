@@ -18,14 +18,14 @@
 <details class="legend"><summary>What do these columns mean?</summary><dl>
   <dt>Open PRs</dt><dd>The author's open PRs, drafts included.</dd>
   <dt>Waiting on author</dt><dd>PRs whose status is Waiting on author. A reviewer has left feedback that the author has not answered yet, so these are the author's own to-do.</dd>
-  <dt>Waiting on reviewer</dt><dd>PRs whose status is Waiting on reviewer. Most often the author has answered the feedback, or the code changed after it was approved, or the only approvals are from people who are not maintainers.</dd>
+  <dt>Waiting on reviewer</dt><dd>PRs whose status is Waiting on reviewer. For example, the author has answered the feedback, the code changed after it was approved, or the only approvals are from people who are not maintainers.</dd>
   <dt>Needs first review</dt><dd>PRs that are not drafts and on which no person other than the author has submitted a review yet.</dd>
   <dt>Waiting on merge</dt><dd>PRs where a maintainer has approved the current code, nobody is requesting changes, and no review feedback has come in since that approval.</dd>
   <dt>Drafts</dt><dd>Open PRs that are drafts.</dd>
   <dt>Failing / conflicted</dt><dd>PRs whose CI is failing or that have a merge conflict. A PR with both counts once.</dd>
   <dt>Overlaps</dt><dd>Waiting on author, Waiting on reviewer, Needs first review, Waiting on merge and Drafts are the five statuses. They never overlap and add up to Open PRs. Failing / conflicted can overlap any of them, drafts included.</dd>
   <dt>Oldest / median age</dt><dd>Oldest is the time since the author opened their oldest open PR. Median age is the median over all their open PRs. Both include drafts.</dd>
-  <dt>Expanded rows</dt><dd><p>Each expanded row has the same columns as All open PRs on Review Tracking, without Author. Those are PR, Title, Age, Idle, Reviewers, Checks and Status. The oldest PR comes first.</p><p>The turn and approval filters above the list keep only the PRs that match, and only the authors who have one.</p></dd>
+  <dt>Expanded rows</dt><dd><p>Each expanded row has the same columns as All open PRs on Review Tracking, without Author. Those are PR, Title, Age, Idle, Reviewers, Checks and Status. The oldest PR comes first.</p><p>The "Whose turn" and approval filters above the list keep only the PRs that match, and only the authors who have one.</p></dd>
   <dt>Durations</dt><dd><p>Every age and idle time on the page is measured from the event to the time the page was generated, shown in the "Generated" line.</p><p>Under a day it is rounded down to whole hours, such as "4h", or "&lt;1h" under an hour. From one day on it is rounded down to whole days, such as "1d" or "120d".</p></dd>
   <dt>Status</dt><dd id="statusLegend"></dd>
   <dt>Reviewers</dt><dd><p>Every human reviewer of the PR with their status, as on Review Tracking. Bot and AI reviewers are left out on both pages.</p><p>The status reads not reviewed, commented, changes requested, approved, "approved, stale" or dismissed. A stale approval is grey because a commit other than a merge commit came after it.</p><p>", re-requested" is added when GitHub asked them again after their latest review. "(auto)" marks an auto-assigned reviewer.</p></dd>
@@ -63,6 +63,7 @@ const ROOT = "../";
 </script>
 <script src="../assets/shared.js"></script>
 <script>
+$("statusLegend").innerHTML = STATUS_LEGEND;
 siteNav("Author View");
 freshLine(`Open pull requests in <a href="https://github.com/${esc(DATA.repo)}/pulls">${esc(DATA.repo)}</a>, by author.`);
 
@@ -71,7 +72,6 @@ const AUTHOR_HEAD = ["PR", "Title", "Age", "Idle", "Reviewers", "Checks", "Statu
 // The turn and approval filters: a PR matches when its turn and tags match both.
 const prMatches = p => matchesTurnTag(p, $("fStage").value, $("fTag").value);
 fillTurnTagFilters();
-$("statusLegend").innerHTML = STATUS_LEGEND;
 function authorHtml(a) {
   const rows = a.prs.filter(n => prMatches(prByNum[n])).map(n => {
     const p = prByNum[n], c = prCells(p);

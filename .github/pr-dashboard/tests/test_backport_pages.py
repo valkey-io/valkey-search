@@ -84,6 +84,7 @@ class BackportPageTest(unittest.TestCase):
         self.assertIn("</b> suggested<", got["cards"])
         self.assertIn("</b> sweep merged<", got["cards"])
         self.assertNotIn("not on the board", got["cards"])
+        self.assertNotIn("no board status", got["cards"])
         self.assertNotIn("board status not Done", got["cards"])
         self.assertNotIn("board status is not Done", got["cards"])
         self.assertIn("the board was not read", got["cards"])
@@ -93,6 +94,7 @@ class BackportPageTest(unittest.TestCase):
         tips = backports_page(d, js)
         for t in tips.values():
             self.assertNotIn("not on the board", t)
+            self.assertNotIn("no board status", t)
             self.assertNotIn("is not Done", t)
             self.assertIn("board was not read", t)
 
@@ -114,7 +116,7 @@ class BackportPageTest(unittest.TestCase):
         self.assertEqual((got["top"].count("<tr>"), got["more"].count("<tr>")), (20, 6))
         self.assertFalse(got["fold"])
         self.assertEqual(got["btn"], "Show 6 more (26 in all)")
-        self.assertIn("not in an open or merged sweep (listed in closed sweep #52)", got["tip"])
+        self.assertIn('No open sweep lists it, and no merged sweep lists it under "Applied". Closed sweep #52 listed it', got["tip"])
 
     @needs_node
     def test_hostile_release_name_in_the_table_headers(self):

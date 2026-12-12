@@ -238,6 +238,7 @@ class StatusColumnTest(unittest.TestCase):
         self.assertIn("${esc(STAGE_LABEL[p.stage])}", page)  # the turn pill reads the label from stageLabels
         p = {"stage": "merge", "approvals": ["first-pass", "maintainer"], "reviewers": [
             {"login": "mt1", "approvalTag": "maintainer", "statusAt": "2026-12-08T00:00:00Z"},
+            {"login": "mt2", "approvalTag": "maintainer", "statusAt": "2026-12-09T00:00:00Z"},
             {"login": "fp1", "approvalTag": "first-pass", "statusAt": "2026-12-09T20:00:00Z"},
             {"login": "fp2", "approvalTag": None, "statusAt": "2026-12-01T00:00:00Z"}]}
         got = reviewers_page(f"console.log(JSON.stringify([stageCell({json.dumps(p)}), stageCell({{stage: 'first', approvals: [], reviewers: []}})]));")
@@ -245,8 +246,8 @@ class StatusColumnTest(unittest.TestCase):
         # One turn pill, then the tags in display order (maintainer first) whatever order the data lists them in.
         self.assertEqual([(c, t) for c, _, t in pills], [("ok", "Waiting on merge"), ("ok", "\u2713 maintainer"),
                                                          ("ok", "\u2713 first pass")])
-        self.assertEqual(pills[1][1], "mt1 approved 2d ago. No commits other than merge commits came since, so this approval from the maintainer pool still counts.")
-        self.assertEqual(pills[2][1], "fp1 approved 4h ago. No commits other than merge commits came since, so this approval from the first-pass pool still counts.")
+        self.assertEqual(pills[1][1], "mt1 approved 2d ago. mt2 approved 1d ago. No commits other than merge commits came after them, so these approvals from the maintainer pool still count.")
+        self.assertEqual(pills[2][1], "fp1 approved 4h ago. No commits other than merge commits came after it, so this approval from the first-pass pool still counts.")
         self.assertEqual(got[0].count('class="pill'), 3)  # the stale fp2 approval gives no tag
         self.assertEqual(re.findall(r">([^<]*)</span>", got[1]), ["Needs first review"])
 
@@ -261,11 +262,11 @@ class StatusColumnTest(unittest.TestCase):
                       "plus their own review and the other reviewers.</p>",
                       "Oldest and median are taken over awaiting PRs that are requested now, are not drafts and have a known date.",
                       "GitHub reports the head commit's check rollup as successful", "CI needs action",
-                      "<h3>PRs by whose turn</h3>", "Each open PR has exactly one turn", "<dt>Status</dt>",
+                      "<h3>PRs by whose turn</h3>", "Each open PR has exactly one status", "<dt>Status</dt>",
                       '<button type="button">Status</button>', "No current approval", "Any turn"):
             assert_page_says(self, page, label)
 
-    def test_pages_say_plain_comments_are_not_feedback(self):
+    def test_plain_comments_rule_is_not_repeated(self):
         js = read_src("shared.js")
         self.assertIn("needs first review (non-draft)", js)
         for page in ("shared.js", "reviewers.html", "authors.html"):
@@ -283,6 +284,17 @@ class StatusColumnTest(unittest.TestCase):
         for tip in lines:
             self.assertNotRegex(tip, r"acts? next|;", tip)
             self.assertEqual(tip.count(". "), 0, tip)
+
+    def test_legends_have_no_semicolons(self):
+        """The owner finds clauses stitched with semicolons hard to read. HTML entities such as &lt; are not prose."""
+        legend = re.search(r"const STATUS_LEGEND = `(.*?)`;", read_src("shared.js"), re.S).group(1)
+        texts = {"STATUS_LEGEND": legend}
+        for page in ("reviewers.html", "authors.html", "backports.html"):
+            for i, block in enumerate(re.findall(r'<details class="legend".*?</details>', read_src(page), re.S)):
+                texts[f"{page} legend {i}"] = block
+        self.assertEqual(len(texts), 5)
+        for name, text in texts.items():
+            self.assertNotIn(";", re.sub(r"&#?\w+;", "", text), name)
 
     @needs_node
     def test_status_legend_is_shared_and_says_the_comments_rule_once(self):

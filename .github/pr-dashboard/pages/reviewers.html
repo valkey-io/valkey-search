@@ -31,7 +31,7 @@
   <dt>Oldest / median wait</dt><dd>The wait is the time since their latest review request. When no request event was read, the time of their auto-assign comment is used instead. Oldest and median are taken over awaiting PRs that are requested now, are not drafts and have a known date.</dd>
   <dt>Auto / manual</dt><dd>Auto counts PRs where the reviewer auto-assign comment named this person. Manual counts PRs where they were requested or are reviewing some other way.</dd>
   <dt>Failing / conflicted</dt><dd>Awaiting PRs whose CI is failing or that have a merge conflict.</dd>
-  <dt>Expanded rows</dt><dd>Each expanded row has the same columns as All open PRs, which are PR, Title, Author, Age, Idle, Checks and Status. Two columns are added, &lt;login&gt;'s review and Other reviewers. The first is named after the reviewer, for example "Aksha1812's review".</dd>
+  <dt>Expanded rows</dt><dd>Each expanded row has the columns of All open PRs, except that two columns take the place of Reviewers. The shared columns are PR, Title, Author, Age, Idle, Checks and Status. The two others are &lt;login&gt;'s review and Other reviewers. The first is named after the reviewer, for example "Aksha1812's review".</dd>
   <dt>Durations</dt><dd><p>Every age, idle time, wait and "N ago" on the page is measured from the event to the time the page was generated, shown in the "Generated" line.</p><p>Under a day it is rounded down to whole hours, such as "4h", or "&lt;1h" under an hour. From one day on it is rounded down to whole days, such as "1d" or "120d".</p></dd>
   <dt>&lt;login&gt;'s review</dt><dd><p>This column is named after the reviewer. It shows one pill for this person's standing review. The pill reads not reviewed, commented, changes requested, approved or dismissed.</p><p>", re-requested" is added when GitHub lists them as requested now and that request is later than their latest review. When no request event was read, their auto-assign comment counts as the request.</p><p>Hover the pill to see when they reviewed, when they were requested, and whether they were auto-assigned or assigned manually. For a dismissed review, the time shown is when it was submitted.</p></dd>
   <dt>&#9733; (star)</dt><dd><p>The star appears only after the pill in the &lt;login&gt;'s review column. It means the PR author pushed a commit or commented after this reviewer's latest review. Merge commits do not count. Replies in review threads count as comments.</p><p>There is no star on drafts, before a first review, or when the review was dismissed. Hover the star to see what the author did and when.</p></dd>
@@ -74,6 +74,7 @@ const ROOT = "../";
 </script>
 <script src="../assets/shared.js"></script>
 <script>
+$("statusLegend").innerHTML = STATUS_LEGEND;
 siteNav("Review Tracking");
 // Header, freshness and top-level stats (shared.js).
 freshLine(`Open pull requests in <a href="https://github.com/${esc(DATA.repo)}/pulls">${esc(DATA.repo)}</a>.`);
@@ -90,9 +91,9 @@ function bars(el, entries) {
 }
 bars("stages", STAGE_ORDER.map(k => [STAGE_LABEL[k], SUMMARY.stages[k], STAGE_CLASS[k] === "mute" ? "muted" : STAGE_CLASS[k]]));
 const T = SUMMARY.approvalTags;
-$("stageNote").textContent = `Each open PR has exactly one turn; the turns add up to ${STAGE_ORDER.reduce((a, k) => a + SUMMARY.stages[k], 0)}. `
-  + `Approval tags come on top of the turn, and a PR can have more than one: `
-  + TAG_ORDER.map(k => `${TAG_LABEL[k]} ${T[k]}`).join(", ") + ` (${nPRsHave(SUMMARY.approvalTagsMaintainerAndOther)} \u2713 maintainer and another tag).`;
+$("stageNote").textContent = `Each open PR has exactly one status. The statuses add up to ${STAGE_ORDER.reduce((a, k) => a + SUMMARY.stages[k], 0)}. `
+  + `Approval tags come on top of the status, and a PR can have more than one. `
+  + `The tag counts are ${andList(TAG_ORDER.map(k => `${TAG_LABEL[k]} ${T[k]}`))}. ${nPRsHave(SUMMARY.approvalTagsMaintainerAndOther)} \u2713 maintainer and another tag.`;
 // Idle: one stacked bar of non-overlapping ranges, then one labelled row per range.
 const R = SUMMARY.idleHumanRanges;
 const IDLE = [["<=7d", "7 days or less", "ok"], ["7-14d", "7 to 14 days", "info"], ["14-30d", "14 to 30 days", "warn"], [">30d", "over 30 days", "bad"]];
@@ -180,7 +181,6 @@ for (const p of DATA.prs) {
   p.idleSort = since(p.lastHumanActivityAt) ?? -Infinity;
 }
 fillTurnTagFilters();
-$("statusLegend").innerHTML = STATUS_LEGEND;
 const heads = [...document.querySelectorAll("#prs th[data-k]")];
 const sortState = {key: "ageSort", dir: -1};
 function render() {

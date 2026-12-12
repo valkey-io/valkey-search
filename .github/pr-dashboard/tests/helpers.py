@@ -231,10 +231,13 @@ FAKE_DOM = """globalThis.FAKE = (() => {
     offsetLeft: 0, clientWidth: 300, scrollLeft: 0,
     querySelector(sel) { this.queried = sel; return {offsetLeft: 400, offsetWidth: 60}; }});
   const els = {}, tbody = el();
-  // HEADS (optional, set before this): [[num, key, label]] header cells; FAKE.click(label) clicks one.
-  const heads = (globalThis.HEADS || []).map(([num, k, label]) => { const h = {label, dataset: {k},
-    classList: {contains: c => c === "num" && !!num}, setAttribute(a, v) { h[a] = v; }, removeAttribute(a) { delete h[a]; }};
-    h.querySelector = () => ({addEventListener: (e, f) => { h.click = f; }}); return h; });
+  // HEADS (optional, set before this): [[num, key, label]] header cells; FAKE.click(label) clicks one. HEAD_TAG
+  // (optional): their tagName, "TH" by default. A cell's button keeps its attributes (h.button).
+  const attrs = o => Object.assign(o, {setAttribute(a, v) { o[a] = v; }, removeAttribute(a) { delete o[a]; }});
+  const heads = (globalThis.HEADS || []).map(([num, k, label]) => { const h = attrs({label, dataset: {k},
+    tagName: globalThis.HEAD_TAG || "TH", classList: {contains: c => c === "num" && !!num}});
+    h.button = attrs({textContent: label, addEventListener: (e, f) => { h.click = f; }});
+    h.querySelector = () => h.button; return h; });
   globalThis.document = {getElementById: id => els[id] ??= el(), querySelectorAll: () => heads, querySelector: () => tbody};
   return {els, tbody, heads, click: label => heads.find(h => h.label === label).click()};
 })();

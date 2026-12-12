@@ -328,6 +328,29 @@ class AuthorViewTest(unittest.TestCase):
     """Author View: one row per author, the expanded PRs, filters, sort and labels."""
 
     @needs_node
+    def test_sort_state_in_button_name(self):
+        """The Author View headings are not th, so the active sort and its direction are in the button's name;
+        a th heading (Review Tracking) gets no aria-label: aria-sort already says it there."""
+        heads = re.findall(r'<div( class="num")? data-k="(\w+)"><button type="button">([^<]+)</button>',
+                           read_src("authors.html"))
+        data = {k: author_data()[k] for k in g.SITE_PAGES[2][2]}
+        body = r"""
+const names = () => Object.fromEntries(FAKE.heads.filter(h => h.button["aria-label"]).map(h => [h.label, h.button["aria-label"]]));
+const out = {initial: names(), sort: FAKE.heads.find(h => h["aria-sort"]).label};
+FAKE.click("Open PRs"); out.flipped = names(); FAKE.click("Oldest"); out.moved = names();
+console.log(JSON.stringify(out));"""
+        got = run_page("authors.html", data, body, pre=f"globalThis.HEADS = {json.dumps(heads)}; globalThis.HEAD_TAG = 'DIV';\n")
+        self.assertEqual((got["initial"], got["sort"]), ({"Open PRs": "Open PRs, sorted descending"}, "Open PRs"))
+        self.assertEqual(got["flipped"], {"Open PRs": "Open PRs, sorted ascending"})
+        self.assertEqual(got["moved"], {"Oldest": "Oldest, sorted descending"})
+        th = re.findall(r'<th( class="num")? data-k="(\w+)"><button type="button">([^<]+)</button>', read_src("reviewers.html"))
+        body = r"""FAKE.click("Age");
+console.log(JSON.stringify(FAKE.heads.map(h => [h.label, h["aria-sort"] || null, h.button["aria-label"] || null])));"""
+        got = run_page("reviewers.html", {k: v for k, v in site_data().items() if k not in ("authors", "backports")}, body, pre=f"globalThis.HEADS = {json.dumps(th)};\n")
+        self.assertEqual([g_ for g_ in got if g_[1]], [["Age", "ascending", None]])
+        self.assertFalse([g_ for g_ in got if g_[2]])
+
+    @needs_node
     def test_authors_page(self):
         heads = re.findall(r'<div( class="num")? data-k="(\w+)"><button type="button">([^<]+)</button>',
                            read_src("authors.html"))

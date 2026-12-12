@@ -175,9 +175,17 @@ function sortable(heads, st, draw) {
     });
   }
 }
+// aria-sort is exposed only on table headers, so a heading that is not a th (Author View) also names the active
+// sort in its button's accessible name.
 function markSort(heads, st) {
   for (const th of heads) {
-    if (th.dataset.k === st.key) th.setAttribute("aria-sort", st.dir > 0 ? "ascending" : "descending");
-    else th.removeAttribute("aria-sort");
+    const dir = st.dir > 0 ? "ascending" : "descending", b = th.tagName === "TH" ? null : th.querySelector("button");
+    if (th.dataset.k === st.key) {
+      th.setAttribute("aria-sort", dir);
+      if (b) b.setAttribute("aria-label", `${b.textContent.trim()}, sorted ${dir}`);
+    } else {
+      th.removeAttribute("aria-sort");
+      if (b) b.removeAttribute("aria-label");
+    }
   }
 }

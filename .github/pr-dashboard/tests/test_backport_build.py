@@ -133,6 +133,7 @@ class BuildTest(unittest.TestCase):
             with mock.patch.object(generate, "fetch_pools", lambda *a: pools):
                 d = bp.build(raw_fixture(), NOW, token=token, owner="o", repo="r", fetch=fetch)
             (p,) = [p for p in d["openSweeps"] if p["number"] == 51]
+            self.assertIs(d["poolsMissing"], pools is None or token is None)
             return p["stage"], p["approvals"], [r["approvalTag"] for r in p["reviewers"]]
 
         self.assertEqual(row(([], ["maint"])), ("merge", ["maintainer"], ["maintainer"]))

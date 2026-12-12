@@ -79,6 +79,7 @@
 
 <h2>Open sweep PRs</h2>
 <p class="sub">Open "[backport] Backport sweep for &lt;release&gt;" PRs by the bot, in the same cells as the All open PRs table of Review Tracking (Status: whose turn, then the approval tags). Source PRs: how many the body lists under Applied (and under Needs attention or Skipped).</p>
+<p class="sub warn" id="poolsNote" hidden>The reviewer pools file (<code>.github/reviewer-pools.json</code>) could not be read, so every current approval on these PRs shows as &check; reviewer and none is Waiting on merge.</p>
 <div class="wrap"><table id="open">
   <thead><tr><th class="num">PR</th><th>Release</th><th>Title</th><th class="num">Age</th><th class="num">Idle</th><th>Reviewers</th><th>Checks</th><th>Status</th><th>Source PRs</th></tr></thead>
   <tbody></tbody>
@@ -311,6 +312,7 @@ if (DATA.sweepFixes.length) {
 }
 
 // Open sweeps: the shared cells, so the Status cell follows Review Tracking.
+$("poolsNote").hidden = !DATA.poolsMissing;
 document.querySelector("#open tbody").innerHTML = DATA.openSweeps.length ? DATA.openSweeps.map(p => { const c = prCells(p);
   const extra = [p.attention.length ? `${p.attention.length} need attention` : "", p.skipped.length ? `${p.skipped.length} skipped` : "",
     p.fixes.length ? `${p.fixes.length} sweep fix PR (${p.fixes.map(sweepLink).join(", ")})` : ""].filter(Boolean).join(", ");

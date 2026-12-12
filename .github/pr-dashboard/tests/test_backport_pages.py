@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 from helpers import (  # noqa: E402  (helpers puts the generators on sys.path)
     EL, NOW, TABLES_JS, TEST_BOARDS, all_boards_renamed, backports_page, board_warning, boards_patch, bp_panel, fake_fetch,
@@ -41,6 +42,17 @@ class BackportPageTest(unittest.TestCase):
         self.assertNotIn("Waiting to be backported", page)
         self.assertIn('id="how"', page)
         self.assertNotIn("by hand)", page)
+
+    @needs_node
+    def test_pools_note(self):
+        """The note above Open sweep PRs shows only when an open sweep's rows were shaped without the pools file."""
+        self.assertEqual(bp.open_sweep_rows([], set(), None, None, "o", "r", NOW), ([], False))  # no open sweep
+        for pools, missing in ((([], ["maint"]), False), (None, True)):
+            with mock.patch.object(generate, "fetch_pools", lambda *a, pools=pools: pools):
+                d = bp.build(raw_fixture(), NOW, token="t", owner="o", repo="r", fetch=fake_fetch)
+            self.assertTrue(d["openSweeps"])
+            self.assertIs(d["poolsMissing"], missing)
+            self.assertIs(backports_page(d, "console.log(JSON.stringify(FAKE.els.poolsNote.hidden));"), not missing)
 
     @needs_node
     def test_release_summaries_and_notes(self):

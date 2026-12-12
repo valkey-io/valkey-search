@@ -675,10 +675,10 @@ def source_rows(states, sources, gh):
 def open_sweep_rows(sweeps, fix_keys, fetch, token, owner, repo, now):
     """The open sweep PRs as the reviewers page shapes them (generate.shape), plus their release and the source PRs
     their body lists. Reads, only when a sweep is open: the reviewer pools file (when there is a token) and the open
-    sweep PRs by number with generate.PR_FIELDS."""
+    sweep PRs by number with generate.PR_FIELDS. Returns (rows, pools missing: rows were shaped without the pools)."""
     open_nums = [s["number"] for s in sweeps if s["state"] == "open"]
     if not open_nums:
-        return []
+        return [], False
     by_num = {s["number"]: s for s in sweeps}
     pools = generate.fetch_pools(token, owner, repo) if token else None
     fp, mt = pools or ([], [])
@@ -695,7 +695,7 @@ def open_sweep_rows(sweeps, fix_keys, fetch, token, owner, repo, now):
         p["attention"] = [r["number"] for r in sw["rows"]["attention"]]
         p["skipped"] = [r["number"] for r in sw["rows"]["skipped"]]
         out.append(p)
-    return out
+    return out, pools is None
 
 
 def done_recently(row, now):
@@ -759,7 +759,7 @@ def build(raw, now, token=None, owner=None, repo=None, fetch=None):
     sources.update(fetch(need, SOURCE_FIELDS) if need else {})
     states = classify(sweeps, reverts, status, sources, sugg)
     rows, fixes = source_rows(states, sources, gh)
-    open_prs = open_sweep_rows(sweeps, {(f["number"], f["release"]) for f in fixes}, fetch, token, owner, repo, now)
+    open_prs, pools_missing = open_sweep_rows(sweeps, {(f["number"], f["release"]) for f in fixes}, fetch, token, owner, repo, now)
     recent = recently_backported(rows, now)
     releases, per = per_release(raw, rows, fixes, sweeps, reverts, status, board_problems, recent, now)
     unfinished = [r for r in rows if r["state"] != "backported"]
@@ -784,7 +784,7 @@ def build(raw, now, token=None, owner=None, repo=None, fetch=None):
         },
         "processChecked": PROCESS_CHECKED,
         "releases": releases, "perRelease": per, "rows": rows, "sweepFixes": fixes,
-        "openSweeps": open_prs, "recent": [{"number": r["number"], "release": r["release"]} for r in recent],
+        "openSweeps": open_prs, "poolsMissing": pools_missing, "recent": [{"number": r["number"], "release": r["release"]} for r in recent],
         "sweeps": [{k: v for k, v in s.items() if k != "rows"} | {"counts": {k: len(v) for k, v in s["rows"].items()}}
                    for s in sorted(sweeps, key=lambda s: s["number"])],
         "reverts": reverts, "stageLabels": generate.STAGES,

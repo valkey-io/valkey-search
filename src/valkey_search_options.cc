@@ -160,10 +160,10 @@ static auto svs_maintenance_threads =
                           kMaxThreadsCount)              // max
         .Build();
 
-/// Register the "--svs-sq8-rerank-candidates" flag: on an SVS_VAMANA SQ8
-/// index, a KNN search asks SVS for this many candidates and re-ranks them
-/// with exact distances from the stored vectors before returning the top k.
-/// 0 turns it off.
+/// Register the "--svs-sq8-rerank-candidates" flag: on a converted
+/// SVS_VAMANA SQ8 index, a KNN search asks SVS for this many candidates, or k
+/// if larger, and re-ranks them with exact distances from the stored vectors
+/// before returning the top k. 0 turns it off.
 constexpr absl::string_view kSvsSq8RerankCandidatesConfig{
     "svs-sq8-rerank-candidates"};
 static auto svs_sq8_rerank_candidates =

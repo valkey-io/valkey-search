@@ -21,7 +21,8 @@ numbers.
   `backports.py` (Backport Tracking). Python 3.9 or later, standard library only.
 - `pages/`: the HTML templates and the CSS and JavaScript every page shares.
 - `tests/`: `unittest` tests. The tests that run page JavaScript need `node`; without it they are
-  skipped locally and fail on GitHub Actions.
+  skipped locally and fail on GitHub Actions. `.github/workflows/pr-dashboard-tests.yml` runs them on every
+  pull request that changes `.github/pr-dashboard/` or either dashboard workflow.
 - `docs/`: design notes.
 
 The workflow is `.github/workflows/pr-review-dashboard.yml`.

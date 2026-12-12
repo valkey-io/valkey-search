@@ -1,0 +1,32 @@
+# PR Dashboard Tests
+#
+# Runs the PR review dashboard's unit tests (.github/pr-dashboard/tests) on a
+# pull request that changes the dashboard or its workflows, so a change is
+# tested before it merges and not only by the next scheduled deploy.
+# Reads nothing but the checkout: no secrets, no deployment.
+
+name: PR Dashboard Tests
+
+on:
+  pull_request:
+    paths:
+      - '.github/pr-dashboard/**'
+      - '.github/workflows/pr-review-dashboard.yml'
+      - '.github/workflows/pr-dashboard-tests.yml'
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/pr-dashboard
+
+      # The page tests run in node, which ubuntu-latest has.
+      - name: Test generator
+        run: python3 -m unittest discover -s .github/pr-dashboard/tests

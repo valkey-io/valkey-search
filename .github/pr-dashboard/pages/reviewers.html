@@ -98,7 +98,7 @@ $("stageNote").textContent = `Each open PR has exactly one status. The statuses 
 const R = SUMMARY.idleHumanRanges;
 const IDLE = [["<=7d", "7 days or less", "ok"], ["7-14d", "7 to 14 days", "info"], ["14-30d", "14 to 30 days", "warn"], [">30d", "over 30 days", "bad"]];
 const rangeSum = IDLE.reduce((a, [k]) => a + R[k], 0);
-$("idle").innerHTML = `<div class="stack" role="img" aria-label="${IDLE.map(([k, l]) => `${l}: ${R[k]}`).join(", ")}; total ${rangeSum}">`
+$("idle").innerHTML = `<div class="stack" role="img" aria-label="${IDLE.map(([k, l]) => `${l}: ${R[k]}`).join(", ")}, total ${rangeSum}">`
   + IDLE.map(([k, l, c]) => `<div style="width:${100 * R[k] / Math.max(1, rangeSum)}%;background:var(--${c})" title="${l}: ${R[k]}"></div>`).join("") + `</div>`
   + IDLE.map(([k, l, c]) => `<div class="bar" role="group" aria-label="${l}: ${R[k]}"><div><span class="sw" style="background:var(--${c})"></span>${l}</div>
     <div class="track"><div class="fill" style="width:${100 * R[k] / Math.max(1, SUMMARY.open)}%;background:var(--${c})"></div></div><div class="n">${R[k]}</div></div>`).join("")
@@ -148,7 +148,7 @@ function personHtml(u) {
     const p = prByNum[r.number], c = prCells(p);
     return `<tr>${c.pr}${c.title}${c.author}${c.age}${c.idle}${theirReviewCell(r)}<td>${reviewerCell(p, u.login)}</td>${c.checks}${c.stage}</tr>`;
   }).join("");
-  const waitNote = u.unknownWait ? ` (${u.unknownWait} with no request date)` : "";
+  const waitNote = u.unknownWait ? `, ${u.unknownWait} of them with no request date` : "";
   return `<details class="person"><summary>
       <div class="who">${esc(u.login)}</div>
       ${stat("awaiting", u.awaiting, u.awaiting >= 20 ? "bad" : u.awaiting >= 10 ? "warn" : "")}

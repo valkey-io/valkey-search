@@ -144,9 +144,9 @@ class BackportPageTest(unittest.TestCase):
         self.assertEqual(sorted((n, rel) for rel, ns in st["rel"].items() for n in ns or []), sorted(unfinished))
         self.assertEqual(sorted(st["all"]), sorted({n for n, _ in unfinished}))
         self.assertEqual(st["rel"]["1.0"], None)  # nothing outstanding: no table
-        self.assertIn("Nothing outstanding: every tracked pair of 1.0 has board status Done.", got["sections"])
+        self.assertIn("Nothing is outstanding. Every tracked pair of 1.0 has board status Done.", got["sections"])
         self.assertEqual(len(unfinished), d["overview"]["unfinished"])
-        self.assertIn(f"{len(unfinished)} (source PR, release) pairs: 4 in 1.3, 1 in 1.2, 1 in 1.1 and 0 in 1.0", got["totals"])
+        self.assertIn(f"{len(unfinished)} (source PR, release) pairs, with 4 in 1.3, 1 in 1.2, 1 in 1.1 and 0 in 1.0.", got["totals"])
         self.assertIn(f"one row for each of the {len(set(st['all']))} source PRs", got["totals"])
         self.assertEqual(st["count"], f"{len(unfinished)} of {len(unfinished)} pairs, {len(st['all'])} of {len(st['all'])} source PRs")
         # Release columns newest first, no Target release column; #1: backported on 1.3 (grey), suggested on 1.1;
@@ -180,7 +180,7 @@ class BackportPageTest(unittest.TestCase):
         st = got["start"]
         self.assertEqual(sum(len(v or []) for v in st["rel"].values()), d["overview"]["unfinished"])
         self.assertEqual(st["rel"]["1.0"], [9])
-        self.assertNotIn("Nothing outstanding", got["sections"])
+        self.assertNotIn("Nothing is outstanding", got["sections"])
         self.assertIn("board not read", got["sections"])
         self.assertNotIn(">backported<", st["allHtml"])  # without the boards nothing is backported
 
@@ -311,10 +311,10 @@ class HomeBackportsTest(unittest.TestCase):
         gen = r"from its data generated \d{4}-\d\d-\d\d \d\d:\d\d UTC"
         for raw, words, note in (
                 (raw_fixture(eligibility=EL), "not backported yet (board status not Done)", gen + r"\.$"),
-                (raw_fixture("HTTP 403", eligibility=EL), "tracked (boards not read", gen + r" \(boards not read: HTTP 403\)\.$"),
+                (raw_fixture("HTTP 403", eligibility=EL), "tracked (boards not read", gen + r"\. The boards were not read \(HTTP 403\)\.$"),
                 # Every board read, none passed the format check ("Done" renamed): no boardError, no board used.
                 (all_boards_renamed(raw_fixture(eligibility=EL)), "tracked (boards not read",
-                 gen + "; no board was used: see the note on Backport Tracking\\.$")):
+                 gen + "\\. No board was used\\. See the note on Backport Tracking\\.$")):
             main, page, d = self.main_and_backports(raw)
             n = main["nums"][0][0]
             # The per-release tables' rows added up: the main page's number.
@@ -362,7 +362,7 @@ class HomeBackportsTest(unittest.TestCase):
             self.assertIn("not read, so ", main["note"])
             got = backports_page(d, "console.log(JSON.stringify({t: FAKE.els.unfinTitle.textContent, s: FAKE.els.unfinSub.textContent}));")
             self.assertEqual(got["t"], label[0].upper() + label[1:])
-            self.assertIn(f"plus every tracked pair of {' and '.join(unread)}: ", got["s"])
+            self.assertIn(f"plus every tracked pair of {' and '.join(unread)}. ", got["s"])
             self.assertIn("so the page cannot say which of those are Done", got["s"])
         # Every board read, and none read: the wording of before.
         main, _, _ = self.main_and_backports(raw_fixture(eligibility=EL))

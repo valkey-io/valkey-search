@@ -47,7 +47,7 @@ const ROOT = "./";
 <script>
 siteNav("Home");
 $("src").href = `https://github.com/${DATA.repo}`;
-freshLine(`For contributors and maintainers: where the open pull requests and the backports of <a href="https://github.com/${esc(DATA.repo)}/pulls">${esc(DATA.repo)}</a> stand.`);
+freshLine(`For contributors and maintainers, this shows where the open pull requests and the backports of <a href="https://github.com/${esc(DATA.repo)}/pulls">${esc(DATA.repo)}</a> stand.`);
 // The backports page's own numbers (backports/data.json of the same run), or null when that page's data was missing.
 const BP = DATA.backports, BS = BP && BP.overview;
 // The backports number: the rows of Backport Tracking's per-release tables added up. With every board read it is
@@ -55,7 +55,7 @@ const BP = DATA.backports, BS = BP && BP.overview;
 // with none read it is every tracked pair. [number, short label, the page's whole label, note on unread boards or ""].
 const unread = BS && !BS.boardsRead ? BS.unreadBoards : [];
 const bpNumber = !BS ? null : BS.anyBoardRead ? [BS.unfinished, BP_UNFINISHED.split(" (")[0], bpUnfinishedLabel(unread), !unread.length ? ""
-    : `board${unread.length > 1 ? "s" : ""} ${andList(unread)} not read, so ${unread.length > 1 ? "their" : "its"} pairs count here whatever their board status`]
+    : `The board${unread.length > 1 ? "s" : ""} of ${andList(unread)} ${unread.length > 1 ? "were" : "was"} not read, so ${unread.length > 1 ? "their" : "its"} pairs count here whatever their board status`]
   : [BS.unfinished, "tracked backports", "tracked (boards not read, so Done pairs are included)", ""];
 // One number: [value, label, tooltip]. The label is the linked page's own counted term; details go in the tooltip.
 const num = ([v, label, tip]) => `<div class="hn"${tip ? ` title="${esc(tip)}"` : ""}><b>${v}</b><span>${esc(label)}</span></div>`;
@@ -64,8 +64,8 @@ const rev = ["open", "first", "reviewer", "medianAge"].map(card).map(([, v, k]) 
 const bpNums = !BS ? null : [
   [bpNumber[0], bpNumber[1], bpNumber[2]],
   [BS.suggested, BS.boardsRead ? "suggested, waiting on a maintainer" : "suggested",
-   BS.boardsRead ? "Pairs in state suggested: the bot's comment names the release, no sweep lists it and the PR is not on the release board"
-     : "Pairs in state suggested: the bot's comment names the release and no sweep lists it; where a board was not read, the page cannot say whether the PR is on it"],
+   BS.boardsRead ? "Pairs in state suggested. The bot's comment names the release, no sweep lists it, and the page found no board status for the PR"
+     : "Pairs in state suggested. The bot's comment names the release and no sweep lists it. Where a board was not read, the page cannot say whether the PR is on it"],
   [BS.openSweeps, BS.openSweeps === 1 ? "open sweep PR" : "open sweep PRs", ""],
 ];
 const authorNums = [[DATA.authors.length, "authors with open PRs", "Every author with an open PR, bots included"],
@@ -74,14 +74,14 @@ const authorNums = [[DATA.authors.length, "authors with open PRs", "Every author
 const panel = (path, name, what, nums, tail = "") => `<a class="dpanel" href="${href(path)}"><span class="dname">${name}</span>`
   + `<span class="dwhat">${what}</span>` + (typeof nums === "string" ? `<span class="dmissing">${nums}</span>` : `<span class="nums">${nums.map(num).join("")}</span>`)
   + tail + "</a>";
-$("panels").innerHTML = panel("reviewers/", "Review Tracking", "For reviewers: each reviewer's queue and every open PR, with whose turn it is.", rev)
+$("panels").innerHTML = panel("reviewers/", "Review Tracking", "For reviewers: each reviewer's queue and every open PR with its status.", rev)
   + panel("backports/", "Backport Tracking", "For backporters: per release, which merged PRs still need backporting and where each one stands.",
     bpNums || "Its numbers were not available when this page was built.", '<span class="dnote" id="bpNote"></span>')
   + panel("authors/", "Author View", "For authors: your open PRs and how the review of each is going.", authorNums);
 $("bpNote").textContent = !BS ? "The backports data of this run could not be read, so no backports number is shown."
   : `${BS.anyBoardRead ? "Not backported yet" : "Tracked"} is the number of rows in the per-release tables of Backport Tracking added up, from its data generated ${BP.generatedAt}`
-    + (BP.boardError ? ` (boards not read: ${BP.boardError}).` : bpNumber[3] ? `; ${bpNumber[3]}.`
-      : BS.anyBoardRead ? "." : "; no board was used: see the note on Backport Tracking.");
+    + (BP.boardError ? `. The boards were not read (${BP.boardError}).` : bpNumber[3] ? `. ${bpNumber[3]}.`
+      : BS.anyBoardRead ? "." : ". No board was used. See the note on Backport Tracking.");
 $("foot").innerHTML = `Definitions: <code>.github/pr-dashboard/docs/overview.md</code>. Raw data: <a href="${ROOT}data.json">data.json</a>.`;
 </script>
 </body>

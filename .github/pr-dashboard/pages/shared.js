@@ -140,13 +140,13 @@ const cards = !SUMMARY ? [] : [
   ["oldest", SUMMARY.oldest ? `<a href="${esc(SUMMARY.oldest.url)}">${dur(SUMMARY.oldest.ageSeconds)}</a>` : "-", SUMMARY.oldest ? `oldest (#${SUMMARY.oldest.number})` : "oldest"],
   ...STAGE_ORDER.map(k => [k, SUMMARY.stages[k], TURN_CARD_LABEL[k]]),
   ["failingCI", SUMMARY.failing, `failing CI (${SUMMARY.failingAndConflict} also conflicted)`],
-  ["conflicts", SUMMARY.conflicts, "merge conflicts" + (SUMMARY.mergePending ? ` (+${SUMMARY.mergePending} pending)` : "") + ` (${SUMMARY.failingAndConflict} also failing CI)`],
+  ["conflicts", SUMMARY.conflicts, `merge conflicts (${SUMMARY.mergePending ? `+${SUMMARY.mergePending} pending, ` : ""}${SUMMARY.failingAndConflict} also failing CI)`],
   ["medianIdle", dur(SUMMARY.medianIdleHumanSeconds), "median idle (human)"],
 ];
 const card = key => cards.find(c => c[0] === key);
 // Said under the cards on every page that shows them.
 const CARDS_NOTE = !SUMMARY ? "" : `Each card counts PRs on its own, so one PR can be in several cards (for example failing CI and a merge conflict, or no human review and failing CI). `
-  + `Drafts, the three "waiting on" cards and needs first review are turns: they never overlap and add up to the ${nPRs(SUMMARY.open).replace(/ /, " open ")}. `
+  + `Drafts, the three "waiting on" cards and needs first review are statuses. They never overlap and add up to the ${nPRs(SUMMARY.open).replace(/ /, " open ")}. `
   + `The approval tags are counted under "PRs by whose turn".`;
 // Every card, then the sentence under them.
 function drawCards() {

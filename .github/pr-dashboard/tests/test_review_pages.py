@@ -433,7 +433,7 @@ console.log(JSON.stringify(out));"""
         self.assertIn("author%3Aalice", rows[0])
         self.assertIn('<a href="https://github.com/alice">alice</a>', rows[0])
         self.assertNotIn("<a href", rows[4].split("<table")[0].split("</summary>")[1])
-        self.assertIn("by valkeyrie-ops:", rows[4])
+        self.assertIn("by valkeyrie-ops, ", rows[4])
 
     @needs_node
     def test_authors_page_hostile_login_singular_and_case(self):

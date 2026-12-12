@@ -265,16 +265,18 @@ class StatusColumnTest(unittest.TestCase):
                       '<button type="button">Status</button>', "No current approval", "Any turn"):
             assert_page_says(self, page, label)
 
-    def test_pages_say_plain_comments_are_not_read(self):
+    def test_pages_say_plain_comments_are_not_feedback(self):
         js = read_src("shared.js")
         tips = re.search(r"const STAGE_TIP = \{(.*?)\n\};", js, re.S).group(1)
         for key in ("first", "merge", "author"):
             line = re.search(rf"^  {key}: (.*)$", tips, re.M).group(1)
-            self.assertIn("plain PR comments are not read", line, key)
+            self.assertIn("plain PR comments do not count as feedback or as a review", line, key)
         self.assertIn("GitHub review", re.search(r"^  first: (.*)$", tips, re.M).group(1))
         self.assertIn("needs first review (no human GitHub review, non-draft; PR comments not read)", js)
-        self.assertIn("plain PR comments are not read", read_src("reviewers.html"))
-        self.assertEqual(read_src("authors.html").count("plain PR comments are not read"), 3)
+        self.assertIn("plain PR comments do not count as feedback or as a review, though the author's own comment still counts as their answer", read_src("reviewers.html"))
+        self.assertEqual(read_src("authors.html").count("plain PR comments do not count as feedback or as a review"), 3)
+        for page in ("shared.js", "reviewers.html", "authors.html"):
+            self.assertNotIn("plain PR comments are not read", read_src(page), page)
         # The rule itself is in one place.
         src = read_src("generate.py", "generator")
         self.assertEqual(src.count('("Commented", "Changes requested")'), 1)

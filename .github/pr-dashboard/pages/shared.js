@@ -17,9 +17,9 @@ const STAGE_ORDER = Object.keys(DATA.stageLabels);
 const STAGE_CLASS = {draft: "mute", author: "warn", first: "bad", merge: "ok", reviewer: "info"};
 const STAGE_TIP = {
   draft: "The PR is a draft. The author acts next.",
-  author: "A reviewer's GitHub review (a comment or a change request) is newer than the author's latest commit, comment or review (and, when a maintainer approved the current code, newer than that approval or a change request stands); plain PR comments are not read. The author acts next.",
-  first: "No human has submitted a GitHub review of this PR yet; plain PR comments are not read. Reviewers act next.",
-  merge: "A maintainer-pool reviewer approved the current code, no change request stands and no GitHub review (a comment or a change request) is newer than that approval; plain PR comments are not read. Whoever merges acts next; CI and conflicts are in Checks.",
+  author: "A reviewer's GitHub review (a comment or a change request) is newer than the author's latest commit, comment or review (and, when a maintainer approved the current code, newer than that approval or a change request stands); plain PR comments do not count as feedback or as a review. The author acts next.",
+  first: "No human has submitted a GitHub review of this PR yet; plain PR comments do not count as feedback or as a review. Reviewers act next.",
+  merge: "A maintainer-pool reviewer approved the current code, no change request stands and no GitHub review (a comment or a change request) is newer than that approval; plain PR comments do not count as feedback or as a review. Whoever merges acts next; CI and conflicts are in Checks.",
   reviewer: "The author answered the feedback, the code changed after the approvals, or only a non-maintainer approved. Reviewers act next.",
 };
 // Approval tags (data.json "approvals"): a standing approval with no non-merge commit after it.

@@ -11,6 +11,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "src/indexes/svs_limits.h"
 #include "valkey_search.h"
 #include "version.h"
 #include "vmsdk/src/concurrency.h"
@@ -163,14 +164,15 @@ static auto svs_maintenance_threads =
 /// Register the "--svs-sq8-rerank-candidates" flag: on a converted
 /// SVS_VAMANA SQ8 index, a KNN search asks SVS for this many candidates, or k
 /// if larger, and re-ranks them with exact distances from the stored vectors
-/// before returning the top k. 0 turns it off.
+/// before returning the top k. 0 turns it off. At most the SVS search window
+/// bound, since the search window is raised to the candidate count.
 constexpr absl::string_view kSvsSq8RerankCandidatesConfig{
     "svs-sq8-rerank-candidates"};
 static auto svs_sq8_rerank_candidates =
-    config::NumberBuilder(kSvsSq8RerankCandidatesConfig,  // name
-                          20,                             // default
-                          0,                              // min
-                          10000)                          // max
+    config::NumberBuilder(kSvsSq8RerankCandidatesConfig,     // name
+                          20,                                // default
+                          0,                                 // min
+                          indexes::kMaxSVSSearchWindowSize)  // max
         .Build();
 
 /// Register the "--utility-threads" flag. Controls the utility thread pool

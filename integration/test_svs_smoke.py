@@ -15,6 +15,7 @@ import struct
 
 import pytest
 from valkey.client import Valkey
+from valkey.exceptions import ResponseError
 from valkeytestframework.util import waiters
 
 from ft_info_parser import FTInfoParser
@@ -430,6 +431,20 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
             client.config_set("search.svs-sq8-rerank-candidates", "20")
         assert plain == pytest.approx({key: built[key] for key in plain},
                                       abs=1e-6)
+
+    def test_sq8_rerank_candidates_share_the_search_window_bound(self):
+        """The candidate count raises the search window, so it is bounded
+        like SEARCH_WINDOW_SIZE."""
+        client: Valkey = self.server.get_new_client()
+        name = "search.svs-sq8-rerank-candidates"
+        try:
+            client.config_set(name, "4096")
+            assert client.config_get(name)[name] == "4096"
+            with pytest.raises(ResponseError):
+                client.config_set(name, "4097")
+            assert client.config_get(name)[name] == "4096"
+        finally:
+            client.config_set(name, "20")
 
     @pytest.mark.parametrize("metric", ["IP", "COSINE"])
     def test_alpha_above_one_rejected_for_ip_cosine(self, metric):

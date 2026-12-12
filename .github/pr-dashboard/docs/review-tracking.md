@@ -117,8 +117,8 @@ definition stays in the "What do these columns mean?" legend.
 | `prs` | `shape()`, one per open PR, with its reviewer rows from `reviewer_rows()` |
 
 Reviewer rows also carry fields the page does not show: `move` and `moveWhy` (whose move it is, from
-`whose_move()`), the activity fields from `activity_since_review()`, and `lastHuman` (who and what set
-Idle). No page uses them; they are in `data.json` for tools that read it.
+`whose_move()`) and the activity fields from `activity_since_review()`. Each PR also carries `lastHuman`
+(who and what set Idle). No page uses them; they are in `data.json` for tools that read it.
 
 ## Known limits
 
@@ -127,4 +127,5 @@ Idle). No page uses them; they are in `data.json` for tools that read it.
 - Review-request events past the newest 100 are not read; that person's wait then falls back to the
   auto-assign comment or is unknown.
 - A dismissed review's dismissal time is not read, only when it was submitted.
-- Plain PR comments do not change the turn.
+- A plain PR comment is never feedback; only GitHub reviews are. The author's comment after feedback
+  counts as an answer and hands the turn back to the reviewers.

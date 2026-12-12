@@ -95,7 +95,8 @@ failure fails the run.
   counts of the sweep body's tables).
 - **Recently backported**: pairs set to Done in the last 30 days (`RECENT_DAYS`), and Done pairs whose
   only sweeps were closed unmerged; the newest 20 (`RECENT_SHOWN`) show, the rest behind one button.
-- One text filter and one state filter apply to every table.
+- One text filter and one state filter apply to All releases and the per-release tables. Open sweep PRs
+  and Recently backported are not filtered.
 
 ## data.json
 

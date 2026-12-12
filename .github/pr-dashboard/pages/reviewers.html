@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>valkey-search Review Tracking</title>
+<link rel="stylesheet" href="../assets/shared.css">
+</head>
+<body>
+<nav class="site" id="nav" aria-label="Dashboards"></nav>
+<h1>valkey-search Review Tracking</h1>
+<p class="sub" id="sub"></p>
+<p class="stale" id="stale" role="alert" hidden></p>
+
+<div class="cards" id="cards"></div>
+<p class="sub" id="cardsNote" style="margin:8px 0 0;font-size:12px"></p>
+<div class="row">
+  <div class="panel"><h3>PRs by whose turn</h3><div id="stages"></div><p class="note" id="stageNote"></p></div>
+  <div class="panel"><h3>Idle (human activity)</h3><div id="idle"></div><p class="note" id="idleNote"></p></div>
+</div>
+
+<h2>Reviewer queues</h2>
+<p class="sub">One row per human reviewer (AI reviewers are excluded). Expand a person to see their PRs in the same columns as All open PRs, plus their own review and the other reviewers.</p>
+<p class="sub warn" id="poolsNote" hidden>The reviewer pools file (<code>.github/reviewer-pools.json</code>) could not be read, so everyone is listed under "Not in a pool", every current approval shows as &check; reviewer, and no PR is Waiting on merge.</p>
+<!-- A key for the star the expanded rows show (starCell); the full definition is the legend's "★ (star)" entry. -->
+<p class="sub" id="starKey"><span class="star" role="img" aria-label="Star">&#9733;</span> The author has pushed or commented since this reviewer's last review.</p>
+<details class="legend"><summary>What do these columns mean?</summary><dl>
+  <dt>Awaiting</dt><dd>PRs on this person's queue that they have not approved. An approver who is re-requested is not counted as awaiting; their "&lt;login&gt;'s review" pill reads "approved, re-requested".</dd>
+  <dt>Requested now</dt><dd>Awaiting PRs where GitHub lists them as a requested reviewer right now.</dd>
+  <dt>Oldest / median wait</dt><dd>Time since their latest review request, or their auto-assign comment when no request event was read, over awaiting, requested-now, non-draft PRs with a known date.</dd>
+  <dt>Auto / manual</dt><dd>Auto: named by the reviewer auto-assign comment. Manual: requested or reviewing some other way.</dd>
+  <dt>Failing / conflicted</dt><dd>Awaiting PRs whose CI is failing or that have a merge conflict.</dd>
+  <dt>Expanded rows</dt><dd>The same columns as All open PRs (PR, Title, Author, Age, Idle, Checks, Status), plus &lt;login&gt;'s review (named after the reviewer, for example "Aksha1812's review") and Other reviewers.</dd>
+  <dt>Durations</dt><dd>Every age, idle time, wait and "N ago" on the page is the exact time since the event as of the page's generation time (the "Generated" line), cut down to whole hours under a day ("4h", "&lt;1h" under an hour), then whole days ("1d", "120d").</dd>
+  <dt>&lt;login&gt;'s review</dt><dd>The column named after the reviewer. One pill for this person's standing review: not reviewed, commented, changes requested, approved or dismissed, with ", re-requested" added when GitHub lists them as requested now and that request (or their auto-assign comment, when no request event was read) is later than their latest review. Hover it for the time of that review (for a dismissed review, when it was submitted), when they were requested, and whether they were auto-assigned or assigned manually.</dd>
+  <dt>&#9733; (star)</dt><dd>Only after the pill in the &lt;login&gt;'s review column: the PR author pushed a commit (not a merge commit) or commented (including replies in review threads) after this reviewer's latest review. None on drafts, before a first review, or when their review was dismissed. Hover it for what the author did and when.</dd>
+  <dt>Other reviewers</dt><dd>Every other reviewer on the PR, shown as in the Reviewers column of All open PRs; "none" when there is no other.</dd>
+  <dt>Status</dt><dd>First the turn pill, exactly one per PR, saying who acts next (the first rule that applies): <b>Draft</b> (the author); <b>Waiting on merge</b> (a maintainer-pool reviewer has a current approval, nobody's standing review is a change request, and no comment review or change request is later than the latest such approval; CI and conflicts stay in Checks); <b>Waiting on author</b> (a human reviewer's standing review is a comment or a change request, and the author has made no commit, comment or review since the newest of those reviews); <b>Needs first review</b> (no human has submitted a GitHub review yet); <b>Waiting on reviewer</b> (everything else: the author answered the feedback, the code changed after the approvals, or only a non-maintainer approved). Only GitHub reviews count as a reviewer's feedback or review here: plain PR comments are not read by these rules. Then one tag per kind of current approval: <b>&check; maintainer</b>, <b>&check; first pass</b>, <b>&check; reviewer</b> (not in a pool). An approval is current when no commit other than a merge commit is later than it; otherwise it is stale and gives no tag, and that reviewer's pill reads "approved, stale" in grey, with when it was given and "code changed since" in its tooltip. Hover a pill for the rule, or for who approved and when.</dd>
+  <dt>CI pills</dt><dd>CI passing, CI failing, CI running, no CI: GitHub's check rollup for the head commit. CI failing (N): N unsuccessful checks (failed, timed out, cancelled, startup failure or action required, plus failed or errored status contexts). CI needs action (N): every unsuccessful check is waiting for someone to act (for example DCO); still counted as failing CI in the cards and filters.</dd>
+  <dt>Merge pills</dt><dd>merge conflict: GitHub says the PR conflicts with its base. merge check pending: GitHub has not finished computing that yet.</dd>
+</dl></details>
+<div class="people-head" aria-hidden="true"><div>Reviewer</div><div>Awaiting</div><div>Requested now</div><div>Oldest wait</div><div>Median wait</div><div>Auto</div><div>Manual</div><div>Failing / conflicted (awaiting)</div></div>
+<div id="people"></div>
+
+<h2>All open PRs</h2>
+<div class="filters">
+  <input type="search" id="q" aria-label="Filter PRs by number, title, author or reviewer" placeholder="Filter: #number, title, author or reviewer">
+  <select id="fStage" aria-label="Whose turn"><option value="">Any turn</option></select>
+  <select id="fTag" aria-label="Approval tag"><option value="">Any approvals</option><option value="none">No current approval</option></select>
+  <select id="fChecks" aria-label="Checks"><option value="">Any checks</option><option value="pass">CI passing</option><option value="fail">CI failing</option><option value="pending">CI running</option><option value="none">No CI</option><option value="conflict">Merge conflict</option></select>
+  <label><input type="checkbox" id="fDraft" checked> include drafts</label>
+  <span class="count" id="count" aria-live="polite"></span>
+</div>
+<div class="wrap"><table id="prs">
+  <thead><tr>
+    <th class="num" data-k="number"><button type="button">PR</button></th>
+    <th data-k="title"><button type="button">Title</button></th>
+    <th data-k="author"><button type="button">Author</button></th>
+    <th class="num" data-k="ageSort"><button type="button">Age</button></th>
+    <th class="num" data-k="idleSort"><button type="button">Idle</button></th>
+    <th data-k="reviewersText"><button type="button">Reviewers</button></th>
+    <th data-k="checksRank"><button type="button">Checks</button></th>
+    <th data-k="stageRank"><button type="button">Status</button></th>
+  </tr></thead>
+  <tbody></tbody>
+</table></div>
+
+<footer id="foot"></footer>
+
+<script>
+const DATA = /*__DATA__*/null;
+const ROOT = "../";
+</script>
+<script src="../assets/shared.js"></script>
+<script>
+siteNav("Review Tracking");
+// Header, freshness and top-level stats (shared.js).
+freshLine(`Open pull requests in <a href="https://github.com/${esc(DATA.repo)}/pulls">${esc(DATA.repo)}</a>.`);
+$("poolsNote").hidden = !DATA.poolsMissing;
+
+drawCards();
+
+// Bars are scaled to the number of open PRs, so they read as shares.
+function bars(el, entries) {
+  const total = Math.max(1, SUMMARY.open);
+  $(el).innerHTML = entries.map(([k, n, color]) => `<div class="bar" role="group" aria-label="${esc(k)}: ${n}"><div>${esc(k)}</div>
+    <div class="track"><div class="fill" style="width:${100 * n / total}%;background:var(--${color})"></div></div>
+    <div class="n">${n}</div></div>`).join("");
+}
+bars("stages", STAGE_ORDER.map(k => [STAGE_LABEL[k], SUMMARY.stages[k], STAGE_CLASS[k] === "mute" ? "muted" : STAGE_CLASS[k]]));
+const T = SUMMARY.approvalTags;
+$("stageNote").textContent = `Each open PR has exactly one turn; the turns add up to ${STAGE_ORDER.reduce((a, k) => a + SUMMARY.stages[k], 0)}. `
+  + `Approval tags come on top of the turn, and a PR can have more than one: `
+  + TAG_ORDER.map(k => `${TAG_LABEL[k]} ${T[k]}`).join(", ") + ` (${nPRsHave(SUMMARY.approvalTagsMaintainerAndOther)} \u2713 maintainer and another tag).`;
+// Idle: one stacked bar of non-overlapping ranges, then one labelled row per range.
+const R = SUMMARY.idleHumanRanges;
+const IDLE = [["<=7d", "7 days or less", "ok"], ["7-14d", "7 to 14 days", "info"], ["14-30d", "14 to 30 days", "warn"], [">30d", "over 30 days", "bad"]];
+const rangeSum = IDLE.reduce((a, [k]) => a + R[k], 0);
+$("idle").innerHTML = `<div class="stack" role="img" aria-label="${IDLE.map(([k, l]) => `${l}: ${R[k]}`).join(", ")}; total ${rangeSum}">`
+  + IDLE.map(([k, l, c]) => `<div style="width:${100 * R[k] / Math.max(1, rangeSum)}%;background:var(--${c})" title="${l}: ${R[k]}"></div>`).join("") + `</div>`
+  + IDLE.map(([k, l, c]) => `<div class="bar" role="group" aria-label="${l}: ${R[k]}"><div><span class="sw" style="background:var(--${c})"></span>${l}</div>
+    <div class="track"><div class="fill" style="width:${100 * R[k] / Math.max(1, SUMMARY.open)}%;background:var(--${c})"></div></div><div class="n">${R[k]}</div></div>`).join("")
+  + `<div class="bar total"><div>Total</div><div></div><div class="n">${rangeSum}</div></div>`;
+$("idleNote").textContent = `Each open PR is in exactly one range, so the ranges add up to the ${nPRs(SUMMARY.open).replace(/ /, " open ")}. `
+  + `More than 14 days: ${SUMMARY.idleHuman[">14d"]}. Idle = time since the latest non-bot review, non-bot comment or head commit, or since the PR was opened.`;
+
+// Reviewer queues.
+// x: exact seconds (from since()).
+const ago = x => x == null ? "" : ` ${dur(x)} ago`;
+function reviewStatus(r) {
+  if (r.status === "Approved") return ["ok", "Approved" + ago(since(r.statusAt)) + (r.staleApproval ? ", code changed since" : "")];
+  if (r.status === "Changes requested") return ["bad", "Changes requested" + ago(since(r.statusAt))];
+  if (r.status === "Commented") return ["info", "Commented" + ago(since(r.statusAt))];
+  // The query reads when the dismissed review was submitted, not when it was dismissed.
+  if (r.dismissed) return ["mute", "Review dismissed" + (r.statusAt == null ? "" : ` (submitted ${dur(since(r.statusAt))} ago)`)];
+  return ["mute", "Not reviewed yet"];
+}
+function requestText(r) {
+  if (r.requestedNow) {
+    // "re-requested" only when the request is later than their latest review.
+    if (r.waitDays == null) return "requested, date unknown";
+    if (r.reRequested) return `re-requested${ago(since(r.requestedAt))}`;
+    return `requested${ago(since(r.requestedAt))}` + (r.lastReviewDays != null ? ", not after their latest review" : "");
+  }
+  return r.reviewed ? "" : "not requested now";
+}
+// Their review: one pill (revLabel) in the Reviewers-column style; the detail is its tooltip.
+function theirReviewCell(r) {
+  const tip = [reviewStatus(r)[1], requestText(r), r.via === "auto" ? "auto-assigned" : "assigned manually"].filter(Boolean).join(" \u00b7 ");
+  return `<td><span class="nowrap"><span class="pill ${revClass(r)}" title="${esc(tip)}">${revLabel(r)}</span>${starCell(r)}</span></td>`;
+}
+// The star: the PR author was active after this reviewer's latest review (newAuthorActivity in data.json).
+const ACT = {commit: "pushed", comment: "commented", review: "replied in a review thread"};
+function starCell(r) {
+  if (!r.newAuthorActivity) return "";
+  const also = r.newAuthorActivityAlso.map(([k, t]) => `also ${ACT[k]} ${dur(since(t))} ago`);
+  const tip = [`author ${ACT[r.newAuthorActivityKind]} ${dur(since(r.newAuthorActivityAt))} ago, after this review`, ...also].join("; ");
+  return `<span class="star" role="img" aria-label="new author activity since this review" title="${esc(tip)}">\u2605</span>`;
+}
+// Per-reviewer header: the review column is named after the reviewer ("<login>'s review").
+const personHead = login => ["PR", "Title", "Author", "Age", "Idle", `${esc(login)}'s review`, "Other reviewers", "Checks", "Status"];
+const REVIEW_COL = 5;  // the "<login>'s review" header may wrap so the column is as wide as its pills
+function personHtml(u) {
+  const rows = u.prs.map(r => {
+    const p = prByNum[r.number], c = prCells(p);
+    return `<tr>${c.pr}${c.title}${c.author}${c.age}${c.idle}${theirReviewCell(r)}<td>${reviewerCell(p, u.login)}</td>${c.checks}${c.stage}</tr>`;
+  }).join("");
+  const waitNote = u.unknownWait ? ` (${u.unknownWait} with no request date)` : "";
+  return `<details class="person"><summary>
+      <div class="who">${esc(u.login)}</div>
+      ${stat("awaiting", u.awaiting, u.awaiting >= 20 ? "bad" : u.awaiting >= 10 ? "warn" : "")}
+      ${stat("requested now", u.requestedNow)}
+      ${stat("oldest wait", dur(u.oldestWaitSeconds))}
+      ${stat("median wait", dur(u.medianWaitSeconds))}
+      ${stat("auto", u.auto)}${stat("manual", u.manual)}
+      ${stat("failing / conflicted", u.unhealthy, u.unhealthy ? "bad" : "")}
+    </summary><div class="inner">
+      <p><a href="https://github.com/${esc(DATA.repo)}/pulls?q=${encodeURIComponent("is:open is:pr review-requested:" + u.login)}">Open ${esc(u.login)}'s review requests on GitHub</a>
+        (${u.requestedNow} awaiting and requested now${waitNote}) &middot; ${nPRs(u.total)} on their queue</p>
+      <div class="wrap"><table class="ptable" aria-label="${esc(u.login)}'s PRs"><thead><tr>${personHead(u.login).map((h, i) => `<th${NUM_HEAD.has(h) ? ' class="num"' : i === REVIEW_COL ? ' class="wrap-head"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>
+    </div></details>`;
+}
+const POOL_TITLE = {"first-pass": "First-pass pool", maintainer: "Maintainer pool", other: "Not in a pool"};
+$("people").innerHTML = ["first-pass", "maintainer", "other"].map(pool => {
+  const us = DATA.people.filter(u => u.pool === pool);
+  return us.length ? `<div class="poolhdr">${POOL_TITLE[pool]}</div>` + us.map(personHtml).join("") : "";
+}).join("");
+
+// All-PRs table: sortable and filterable.
+for (const p of DATA.prs) {
+  p.reviewersText = p.reviewers.map(r => r.login).join(" ").toLowerCase();
+  p.checksRank = {fail: 0, pending: 1, none: 2, pass: 3}[p.checks] - (p.conflict ? 0.5 : 0);
+  // Status sorts by turn in rule order, then by the strongest tag (TAG_ORDER, then none): a fraction below 1.
+  const tags = TAG_ORDER.length + 1;
+  p.stageRank = STAGE_ORDER.indexOf(p.stage) + (TAG_ORDER.findIndex(k => p.approvals.includes(k)) + tags) % tags / tags;
+  // Sort on the exact seconds the cells print, not the rounded ...Days fields. No idle timestamp sorts lowest.
+  p.ageSort = since(p.createdAt);
+  p.idleSort = since(p.lastHumanActivityAt) ?? -Infinity;
+}
+fillTurnTagFilters();
+const heads = [...document.querySelectorAll("#prs th[data-k]")];
+const sortState = {key: "ageSort", dir: -1};
+function render() {
+  const raw = $("q").value.trim().toLowerCase();
+  const numOnly = raw.startsWith("#");
+  const q = numOnly ? raw.slice(1) : raw;
+  const fStage = $("fStage").value, fTag = $("fTag").value, fChecks = $("fChecks").value, drafts = $("fDraft").checked;
+  const rows = DATA.prs.filter(p =>
+    (drafts || !p.draft) &&
+    matchesTurnTag(p, fStage, fTag) &&
+    (!fChecks || (fChecks === "conflict" ? p.conflict : p.checks === fChecks)) &&
+    (!q || String(p.number).startsWith(q) || (!numOnly && (p.title.toLowerCase().includes(q) ||
+           p.author.toLowerCase().includes(q) || p.reviewersText.includes(q)))));
+  rows.sort(byKey(sortState, (a, b) => a.number - b.number));
+  document.querySelector("#prs tbody").innerHTML = rows.length ? rows.map(p => { const c = prCells(p);
+    return `<tr>${c.pr}${c.title}${c.author}${c.age}${c.idle}<td>${reviewerCell(p)}</td>${c.checks}${c.stage}</tr>`; }).join("")
+    : `<tr><td colspan="8" class="mute">No PRs match these filters.</td></tr>`;
+  $("count").textContent = `${rows.length} of ${DATA.prs.length} PRs`;
+  markSort(heads, sortState);
+}
+sortable(heads, sortState, render);
+["q", "fStage", "fTag", "fChecks", "fDraft"].forEach(id => $(id).addEventListener("input", render));
+render();
+$("foot").innerHTML = prFooter("review-tracking.md");
+</script>
+</body>
+</html>

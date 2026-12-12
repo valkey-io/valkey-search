@@ -1,0 +1,78 @@
+# PR Review Dashboard
+#
+# Builds a static site about the valkey-io/valkey-search open pull requests
+# (a main page, the reviewers, authors and backports pages, shared assets and
+# data.json; layout in .github/pr-dashboard/README.md) and deploys it to
+# GitHub Pages.
+# Data is read from TARGET_REPO through the API; the checkout supplies only
+# the generator code.
+# Needs Pages set to "GitHub Actions"; see .github/pr-dashboard/README.md.
+
+name: PR Review Dashboard
+
+on:
+  schedule:
+    # Off the hour, when scheduled runs are delayed or dropped most.
+    - cron: '7,27,47 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    # Runs in valkey-io/valkey-search only, so forks with Actions enabled
+    # do not try to deploy Pages three times an hour.
+    if: github.repository == 'valkey-io/valkey-search'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/pr-dashboard
+
+      - name: Test generator
+        run: python3 -m unittest discover -s .github/pr-dashboard/tests
+
+      # Backports first: generate.py then reads _site/backports/data.json and puts that page's numbers on the
+      # main page, so one run gives one consistent site. A missing or empty PROJECT_READER secret gives the
+      # documented page without the boards; any other failure fails the run and the last good site stays up.
+      # PROJECT_READER is an optional repository secret: a token that can read the valkey-io release project
+      # boards. A personal access token with read:project works as it is; a GitHub App needs a step here that
+      # mints an installation token on every run, because those expire after an hour.
+      - name: Generate backports page
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: valkey-io/valkey-search
+          PROJECT_TOKEN: ${{ secrets.PROJECT_READER }}
+        run: python3 .github/pr-dashboard/generator/backports.py --out _site
+
+      - name: Generate site
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: valkey-io/valkey-search
+        run: python3 .github/pr-dashboard/generator/generate.py --out _site
+
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

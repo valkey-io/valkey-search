@@ -1,0 +1,179 @@
+/* Styles shared by every page of the dashboard site (main, reviewers, authors). */
+:root {
+  --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --line: #d1d9e0; --card: #f6f8fa;
+  --link: #0969da; --ok: #1a7f37; --bad: #cf222e; --warn: #9a6700; --info: #8250df;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --line: #3d444d; --card: #151b23;
+    --link: #4493f8; --ok: #3fb950; --bad: #f85149; --warn: #d29922; --info: #ab7df8;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 24px; background: var(--bg); color: var(--fg);
+       font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+p a, footer a { text-decoration: underline; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 17px; margin: 32px 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.sub { color: var(--muted); margin: 0 0 16px; }
+.stale { color: var(--bad); font-weight: 600; margin: 0 0 12px; }
+/* Tabs, as under a GitHub repository name: one row on a thin line, the current page underlined in the link colour.
+   On a narrow screen the row scrolls inside the bar, never the page. The negative top margin keeps the tab padding from pushing the title down by its full height. */
+nav.site { display: flex; gap: 2px; margin: -8px 0 12px; font-size: 13px; border-bottom: 1px solid var(--line);
+           overflow-x: auto; scrollbar-width: none; }
+nav.site a { padding: 6px 12px 7px; color: var(--muted); white-space: nowrap; border-radius: 6px 6px 0 0; }
+nav.site a:hover { color: var(--fg); background: var(--card); text-decoration: none; }
+nav.site a:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+nav.site a[aria-current=page] { color: var(--fg); font-weight: 600; box-shadow: inset 0 -2px 0 var(--link); }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 10px; }
+.card .v { font-size: 24px; font-weight: 600; }
+.card .k { color: var(--muted); font-size: 11px; }
+.links { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; margin: 0 0 8px; }
+.links a { display: block; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px; color: var(--fg); text-decoration: none; }
+.links a:hover { border-color: var(--link); }
+.links a:focus-visible { outline: 2px solid var(--link); }
+.links b { display: block; font-size: 16px; color: var(--link); margin-bottom: 4px; }
+.links span { color: var(--muted); }
+/* Home, top: what Valkey Search is, plain on the page background, the documentation link as the page's main action.
+   The button's text is the page background on the link colour: 4.5:1 or more in both schemes. */
+.intro { margin: 56px 0 0; }
+.eyebrow { margin: 0 0 8px; color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; }
+.intro h1 { font-size: 36px; line-height: 1.1; margin: 0 0 12px; letter-spacing: -.01em; }
+.lede { font-size: 20px; margin: 0 0 28px; max-width: 640px; }
+.intro .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; margin: 0; }
+a.cta { display: inline-block; background: var(--link); color: var(--bg); font-weight: 600; font-size: 15px;
+        padding: 10px 20px; border-radius: 8px; text-decoration: none; }
+a.cta:hover { text-decoration: underline; }
+a.srclink { font-weight: 600; }
+a.cta:focus-visible, a.srclink:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; }
+.intro .summary { color: var(--muted); font-size: 15px; max-width: 760px; margin: 28px 0 0; }
+/* Home, underneath: the Dev portal, for contributors. One panel per dashboard, the whole panel a link, all three the
+   same size (three in a row on wide screens), lighter than the top. */
+.dashsec { margin-top: 56px; }
+.dashsec h2 { margin-top: 0; }
+.dash { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); grid-auto-rows: 1fr; gap: 12px; margin: 12px 0 0; }
+.dpanel { display: flex; flex-direction: column; gap: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+          padding: 14px 16px; color: var(--fg); text-decoration: none; min-width: 0; }
+a.dpanel:hover { border-color: var(--link); text-decoration: none; }
+a.dpanel:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.dname { font-size: 15px; font-weight: 600; color: var(--link); }
+.dwhat { color: var(--muted); font-size: 13px; }
+.nums { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px 16px; margin-top: 8px; }
+.hn { display: flex; flex-direction: column; min-width: 0; }
+.hn b { font-size: 20px; font-weight: 600; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.hn span { color: var(--muted); font-size: 12px; max-width: 150px; }
+.dmissing { color: var(--muted); margin-top: 12px; }
+.dnote { color: var(--muted); font-size: 12px; margin-top: auto; padding-top: 14px; }  /* Backport Tracking's note, at its foot */
+.row { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 16px; }
+.panel { flex: 1 1 280px; min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.panel h3 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 600; }
+.panel .note { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
+.bar { display: grid; grid-template-columns: minmax(80px, 130px) 1fr 36px; align-items: center; gap: 8px; margin: 3px 0; }
+.bar .track { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; height: 10px; overflow: hidden; }
+.bar .fill { height: 100%; }
+.bar .n { text-align: right; font-variant-numeric: tabular-nums; }
+.bar.total { border-top: 1px solid var(--line); padding-top: 3px; font-weight: 600; }
+.stack { display: flex; height: 14px; border-radius: 4px; overflow: hidden; border: 1px solid var(--line); margin: 2px 0 8px; }
+.sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 6px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+th button, .people-head button { all: unset; cursor: pointer; }
+th button:hover, .people-head button:hover { color: var(--fg); }
+th button:focus-visible, .people-head button:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+[aria-sort=ascending] button::after { content: " \25B2"; }
+[aria-sort=descending] button::after { content: " \25BC"; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.wrap { overflow-x: auto; }
+.pill { display: inline-block; padding: 0 7px; border-radius: 10px; font-size: 12px; line-height: 18px;
+        border: 1px solid currentColor; white-space: nowrap; margin: 1px 2px 1px 0; }
+.ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+.info { color: var(--info); } .mute { color: var(--muted); }
+.pr-title { min-width: 110px; max-width: 520px; overflow-wrap: anywhere; }
+/* Backport Tracking's tables have up to four release columns: keep titles readable, the table scrolls in its box. */
+#allTbl .pr-title, .relsec .pr-title { min-width: 140px; }
+th.wrap-head { white-space: normal; }
+.nowrap { white-space: nowrap; }
+.star { color: var(--warn); font-size: 13px; margin: 0 2px 0 1px; cursor: help; }
+#starKey .star { cursor: default; }  /* the key has no tooltip */
+/* Expandable per-person rows (reviewers and authors). --stats: number of stat columns after the name;
+   --stat-min: their narrowest width (authors has 9 columns, so it takes 52px to fit at 768 px). */
+.people-head, details.person > summary { display: grid; gap: 8px; align-items: center;
+   grid-template-columns: minmax(130px, 1.4fr) repeat(var(--stats, 7), minmax(var(--stat-min, 60px), 1fr)); }
+.people-head { padding: 0 12px 0 26px; font-size: 12px; color: var(--muted); font-weight: 600; }
+details.person { border: 1px solid var(--line); border-radius: 8px; margin: 6px 0; background: var(--card); }
+details.person > summary { cursor: pointer; padding: 8px 12px 8px 26px; list-style: none; position: relative; }
+details.person > summary::-webkit-details-marker { display: none; }
+details.person > summary::before { content: "\25B6"; font-size: 9px; color: var(--muted); position: absolute; left: 10px; top: 13px; }
+details.person[open] > summary::before { content: "\25BC"; }
+details.person > summary:focus-visible { outline: 2px solid var(--link); }
+.who { font-weight: 600; overflow-wrap: anywhere; }
+.stat b { font-size: 15px; }
+.stat .lbl { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+details.person .inner { padding: 0 0 10px; background: var(--bg); border-top: 1px solid var(--line); border-radius: 0 0 8px 8px; }
+details.person .inner > p { padding: 0 12px; }  /* the table gets the full width, like All open PRs */
+.filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; align-items: center; }
+input, select { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font: inherit; max-width: 100%; }
+input[type=search] { width: 280px; }
+.count { color: var(--muted); margin-left: auto; }
+.legend { margin: 4px 0 12px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; }
+.legend summary { cursor: pointer; font-weight: 600; }
+.legend summary:focus-visible { outline: 2px solid var(--link); }
+.legend dl { margin: 6px 0 2px; display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; }
+.legend dt { font-weight: 600; }
+.legend dd { margin: 0; color: var(--muted); }
+.poolhdr { margin: 14px 0 4px; font-weight: 600; color: var(--muted); }
+/* Backport Tracking: the four steps of "How backporting works", the release summaries, the tables' headings,
+   notes, the details under the steps, the fold under Recently backported. */
+.steps { list-style: none; counter-reset: step; margin: 0 0 8px; padding: 0; display: grid; gap: 10px;
+         grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+.step { counter-increment: step; position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+        padding: 12px 12px 10px 46px; display: flex; flex-direction: column; }
+.step::before { content: counter(step); position: absolute; left: 12px; top: 12px; width: 24px; height: 24px; border-radius: 50%;
+                border: 1px solid var(--link); color: var(--link); font-weight: 600; font-size: 13px; line-height: 22px; text-align: center; }
+.step b { font-size: 15px; }
+.step .actor { order: -1; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.step p { margin: 4px 0 8px; color: var(--muted); font-size: 13px; flex: 1; }
+.tblhead { font-size: 15px; margin: 22px 0 6px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.tblhead .count { font-size: 12px; font-weight: 400; margin-left: 0; }
+.small { font-size: 12px; font-weight: 400; }
+.relsec { margin-top: 8px; }
+#allTbl :is(th, td):nth-child(5) { padding-left: 14px; }  /* the first release column, off the right-aligned Merged */
+.relcounts { list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 2px 16px; color: var(--muted); font-size: 12px; }
+.relcounts b { color: var(--fg); font-variant-numeric: tabular-nums; }
+.note { margin: 0 0 12px; }
+.how { margin: 0 0 8px; padding-left: 22px; max-width: 900px; }
+.how li { margin: 0 0 4px; }
+.srcs { max-width: 420px; }
+#recentFold button { background: var(--card); color: var(--link); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; font: inherit; cursor: pointer; }
+#recentFold button:focus-visible { outline: 2px solid var(--link); }
+footer { margin-top: 32px; color: var(--muted); font-size: 12px; }
+@media (max-width: 639px) {
+  .dash { grid-auto-rows: auto; }  /* one column (two 300px tiles no longer fit): each as tall as its content */
+}
+@media (max-width: 760px) {
+  body { padding: 12px; }
+  .intro { margin-top: 32px; }
+  .intro h1 { font-size: 32px; }
+  .lede { font-size: 17px; margin-bottom: 22px; }
+  .people-head { display: none; }
+  /* Author View keeps its sort: the column headings become a wrapping row of buttons under a "Sort by" label. */
+  #authorsHead { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 4px 0 8px; }
+  #authorsHead::before { content: "Sort by"; flex-basis: 100%; }
+  #authorsHead button { display: inline-flex; align-items: center; min-height: 32px; padding: 0 10px;
+                        border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
+  #authorsHead [aria-sort] button { color: var(--fg); border-color: var(--link); }
+  #authorsHead button::after { white-space: pre; }  /* keep the space before the arrow, as in the wide layout */
+  details.person > summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  details.person > summary .who { grid-column: 1 / -1; }
+  .stat { display: flex; flex-direction: column; }
+  .stat .lbl { position: static; width: auto; height: auto; clip: auto; color: var(--muted); font-size: 11px; order: 2; }
+  input[type=search] { width: 100%; }
+  .legend dl { grid-template-columns: 1fr; }
+  .legend dd { margin-bottom: 4px; }
+  .pr-title { min-width: 0; }
+  .count { margin-left: 0; }
+}

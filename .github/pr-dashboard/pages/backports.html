@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>valkey-search Backport Tracking</title>
+<link rel="stylesheet" href="../assets/shared.css">
+</head>
+<body>
+<nav class="site" id="nav" aria-label="Dashboards"></nav>
+<h1>valkey-search Backport Tracking</h1>
+<p class="sub" id="sub"></p>
+<p class="stale" id="stale" role="alert" hidden></p>
+<p class="note warn" id="boardNote" hidden></p>
+<p class="note warn" id="formatNote" hidden></p>
+
+<section id="how" aria-labelledby="howTitle">
+<h2 id="howTitle">How backporting works</h2>
+<ol class="steps" id="steps">
+  <li class="step"><span class="actor">Bot</span><b>Bot suggests</b>
+    <p>After a PR merges into main, the bot (valkeyrie-ops) may comment with the release branches it thinks the fix applies to.</p>
+    <div class="spills"><span class="pill warn" title="Step 1 done, step 2 not yet: the bot suggested the release and nothing else tracks the pair">suggested</span></div></li>
+  <li class="step"><span class="actor">Maintainer</span><b>Maintainer marks it</b>
+    <p>A maintainer adds the PR to that release's project board with board status "To be backported", the only status the sweep acts on.</p>
+    <div class="spills"><span class="pill warn" title="Step 2 done, step 3 not yet: board status &quot;To be backported&quot;, not in an open or merged sweep">waiting</span></div></li>
+  <li class="step"><span class="actor">Bot, then a maintainer</span><b>Bot opens a sweep PR</b>
+    <p>The bot cherry-picks marked PRs into one "[backport] Backport sweep for &lt;release&gt;" PR; a maintainer reviews and merges it.</p>
+    <div class="spills"><span class="pill info" title="Step 3: the cherry-pick is in the open sweep PR, which waits for a maintainer to merge it">in open sweep</span><span class="pill bad" title="Step 3: the bot could not apply it; a maintainer backports it by hand or with manual-backport.yml">needs attention</span><span class="pill mute" title="Step 3: the cherry-pick makes no change on this branch, so the bot made no commit">skipped</span><span class="pill info" title="Step 3 done, step 4 not yet: the sweep PR that listed it is merged, the board status is not Done">sweep merged</span></div></li>
+  <li class="step"><span class="actor">Bot</span><b>Board status turns Done</b>
+    <p>Once the commits are on the release branch, a bot job sets the board status to Done, usually within the hour.</p>
+    <div class="spills"><span class="pill ok" title="Step 4 done: the board status on that release&#39;s board is Done">backported</span></div></li>
+</ol>
+<details class="legend" id="howDetails"><summary>Details and exceptions</summary>
+<ol class="how">
+  <li>After a PR merges into main, the bot (valkeyrie-ops) may comment on it with the release branches it thinks the fix applies to. It looks once a day at PRs merged in the last seven days, comments only when it is highly confident, and adds nothing to a board itself.</li>
+  <li>A maintainer decides: they add the PR to that release's project board with Status "To be backported". That board status is the only thing the automated sweep acts on. A maintainer can also backport one PR to one branch at once with the bot's <code>manual-backport.yml</code> workflow (it needs write access to valkey-ci-agent).</li>
+  <li>The bot cherry-picks marked PRs onto <code>agent/backport/sweep/&lt;release&gt;</code> and opens or updates one "[backport] Backport sweep for &lt;release&gt;" PR into the release branch. It runs daily and from a poller that starts a new sweep only when none is open for that release. The sweep PR's body lists what was Applied, Skipped or Needs attention. A maintainer reviews and merges it.</li>
+  <li>Once the PR's commits are on the release branch, a bot job changes its board status from "To be backported" to "Done", usually within the hour. It checks the branch itself, so a backport cherry-picked by hand or made with the manual workflow turns Done too.</li>
+</ol>
+<p class="sub" id="boardsWhat"></p>
+<p class="sub" id="howNote"></p>
+</details>
+</section>
+
+<h2 id="unfinTitle">Not backported yet (board status not Done)</h2>
+<p class="sub" id="unfinSub"></p>
+<p class="sub" id="totals"></p>
+<details class="legend"><summary>What do these columns and pills mean?</summary><dl>
+  <dt>Rows</dt><dd>One row per (source PR, release) pair that the bot's eligibility comment names, that is on that release's board with board status "To be backported", or that a sweep PR lists, in that release's table. All releases has one row per source PR. Board status Done alone does not add a row: the boards also hold PRs that were simply part of the release. The bot's comments are read on PRs merged into the default branch in the last <span id="winDays"></span> days and on every older PR that a board or a sweep tracks.</dd>
+  <dt>Release board</dt><dd>Each release branch has a GitHub project board in the valkey-io organisation (<span id="boardLinks"></span>). A PR is on the board when a maintainer added it there; its board status is the value of the board's Status field, such as "To be backported" or "Done".</dd>
+  <dt>Merged</dt><dd>Time since the source PR was merged into main, from GitHub's PR data.</dd>
+  <dt>All releases</dt><dd>One column per release, newest first: the PR's state on that release, with the same pill as in that release's table; "backported" in grey when that pair is backported (board status Done); empty when the PR is not tracked for that release.</dd>
+  <dt>suggested</dt><dd>The bot's eligibility comment names this release, and nothing else tracks the pair: no sweep lists it and, when the board was read, the PR is not on the board (without the board the page cannot tell whether it is). It waits on a maintainer to decide and add it to the board, not on the bot. The row stays until the PR is added to the board or a sweep lists it.</dd>
+  <dt>waiting</dt><dd>Its board status is "To be backported" and it is not in an open or merged sweep: it waits on the bot. The tooltip names a closed sweep that listed it, if any.</dd>
+  <dt>source not merged</dt><dd>Its board status is "To be backported", but GitHub reports the source PR as open or closed without merging. The bot cherry-picks merged PRs only, so it will not move until the PR merges or the board status changes.</dd>
+  <dt>not marked</dt><dd>It is on the board with some other board status (the tooltip names it), and nothing else below applies.</dd>
+  <dt>in open sweep #N</dt><dd>Listed under "Applied" in open sweep PR #N: the cherry-pick is on the sweep branch and waits for that PR to merge.</dd>
+  <dt>sweep merged</dt><dd>Listed under "Applied" in a merged sweep, and its board status is not Done, it is not on this board, or the board was not read. The bot's Done step changes a board status of "To be backported" to Done within about an hour; a PR that is not on the board stays here until it is on the board with board status Done.</dd>
+  <dt>needs attention</dt><dd>Listed under "Needs attention" in a sweep body: the bot could not apply it (for example a conflict it could not resolve, or a failed build). The tooltip has the bot's outcome and reason. Next: a maintainer backports it by hand or with the bot's manual-backport.yml workflow; once the commits are on the release branch, the bot's hourly job changes a board status of "To be backported" to Done.</dd>
+  <dt>skipped</dt><dd>Listed under "Skipped" in a sweep body: the cherry-pick makes no change on this branch, so the bot made no commit.</dd>
+  <dt>reverted</dt><dd>It went in with a merged sweep that a merged "Revert" PR later reverted, and the board status is not Done or the board was not read. Next: a maintainer decides whether it should still go to this branch and, if so, backports it again by hand or with manual-backport.yml.</dd>
+  <dt>sweep closed</dt><dd>Its only listing under "Applied" is in a sweep PR closed without merging, and the board status is not Done or the board was not read. Next: a maintainer decides; to backport it, they set its board status to "To be backported" (the next sweep picks it up) or backport it by hand or with manual-backport.yml.</dd>
+  <dt>backported</dt><dd>Its board status on that release's board is Done: not in these tables (see Recently backported). This is the page's one test for "backported", so a pair of a release whose board was not read is never called backported and stays in these tables whatever its board status.</dd>
+  <dt>Durations</dt><dd>Exact time from the event to the page's generation time (the "Generated" line), cut down to whole hours under a day ("4h", "&lt;1h"), then whole days ("12d").</dd>
+</dl></details>
+<div class="filters">
+  <input type="search" id="q" aria-label="Filter by number, title or author" placeholder="Filter: #number, title or author">
+  <select id="fState" aria-label="State"><option value="">Any state</option></select>
+  <span class="count" id="count" aria-live="polite"></span>
+</div>
+
+<h3 class="tblhead">All releases <span class="count" id="allCount"></span></h3>
+<div class="wrap" id="allTbl"></div>
+
+<div id="rels"></div>
+<p class="sub small" id="relNote"></p>
+<p class="sub" id="fixes" hidden></p>
+
+<h2>Open sweep PRs</h2>
+<p class="sub">Open "[backport] Backport sweep for &lt;release&gt;" PRs by the bot, in the same cells as the All open PRs table of Review Tracking (Status: whose turn, then the approval tags). Source PRs: how many the body lists under Applied (and under Needs attention or Skipped).</p>
+<div class="wrap"><table id="open">
+  <thead><tr><th class="num">PR</th><th>Release</th><th>Title</th><th class="num">Age</th><th class="num">Idle</th><th>Reviewers</th><th>Checks</th><th>Status</th><th>Source PRs</th></tr></thead>
+  <tbody></tbody>
+</table></div>
+
+<h2>Recently backported</h2>
+<p class="sub" id="recentSub"></p>
+<div class="wrap"><table id="recent">
+  <thead><tr><th class="num">PR</th><th>Title</th><th>Author</th><th>Target release</th><th class="num">Set to Done</th><th>Sweep</th></tr></thead>
+  <tbody id="recentTop"></tbody>
+  <tbody id="recentMore" hidden></tbody>
+</table></div>
+<p class="sub" id="recentFold" hidden><button type="button" id="recentToggle" aria-controls="recentMore" aria-expanded="false"></button></p>
+
+<footer id="foot"></footer>
+
+<script>
+const DATA = /*__DATA__*/null;
+const ROOT = "../";
+</script>
+<script src="../assets/shared.js"></script>
+<script>
+siteNav("Backport Tracking");
+const REPO = `https://github.com/${DATA.repo}`;
+const sweepLink = n => `<a href="${REPO}/pull/${n}">#${n}</a>`;
+const httpsUrl = u => typeof u === "string" && u.startsWith("https://") ? u : null;
+const PER = DATA.perRelease;
+const anyBoard = DATA.releases.some(r => PER[r].boardRead);
+// The two board status values the bot acts on, as backports.MARKED_LABEL and DONE_LABEL spell them (a test ties them).
+// Done is also spelled in this script's display text (the table notes, the release summary labels, the Recently
+// backported text and tooltips), in BP_UNFINISHED (shared.js) and in main.html.
+const BOARD_MARKED = "To be backported", BOARD_DONE = "Done";
+const closedListings = r => r.listedIn.filter(x => x.state === "closed").map(x => "#" + x.number);
+// Every state of a pair (data.json rows[].state), in display order, as backports.STATES lists them:
+// cls and pill: the pill's class and text; name: the state filter's option; tip: the state's part of the pill's tooltip.
+// backported has no pill: its pairs are not in the tables (the All releases table shows them as grey text).
+const STATE = {
+  suggested: {cls: "warn", pill: () => "suggested", name: "suggested",
+    tip: r => `The bot's eligibility comment suggests ${r.release}; no sweep lists it` + (r.boardRead ? " and the PR is not on the board" : "")},
+  waiting: {cls: "warn", pill: () => "waiting", name: "waiting",
+    tip: r => `Board status "${BOARD_MARKED}"; not in an open or merged sweep`
+      + (closedListings(r).length ? ` (listed in closed sweep ${closedListings(r).join(", ")})` : "")},
+  "not-merged": {cls: "mute", pill: () => "source not merged", name: "source not merged",
+    tip: r => `Board status "${BOARD_MARKED}", but GitHub reports the source PR as ${(r.sourceState || "?").toLowerCase()}; the bot cherry-picks merged PRs only`},
+  "other-status": {cls: "mute", pill: () => "not marked", name: "not marked",
+    tip: r => `Board status "${r.boardStatus}": not "${BOARD_MARKED}" and not ${BOARD_DONE}`},
+  "open-sweep": {cls: "info", pill: r => `in open sweep #${r.sweep}`, name: "in open sweep",
+    tip: r => `Under Applied in open sweep #${r.sweep}` + (r.detail ? `: ${r.detail}` : "")},
+  merged: {cls: "info", pill: () => "sweep merged", name: "sweep merged",
+    tip: r => `Under Applied in merged sweep #${r.sweep}` + (!r.boardRead ? ""
+      : r.boardStatus ? `; the board status is not ${BOARD_DONE} yet` : `; it is not on this board, so the bot's ${BOARD_DONE} step will not mark it`)},
+  attention: {cls: "bad", pill: () => "needs attention", name: "needs attention",
+    tip: r => `Under Needs attention in sweep #${r.sweep}: ${r.outcome || "?"}` + (r.detail ? `, ${r.detail}` : "")},
+  skipped: {cls: "mute", pill: () => "skipped", name: "skipped",
+    tip: r => `Under Skipped in sweep #${r.sweep}` + (r.detail ? `: ${r.detail}` : "")},
+  reverted: {cls: "bad", pill: () => "reverted", name: "reverted", tip: r => `Went in with sweep #${r.sweep}, reverted by #${r.revert}`},
+  closed: {cls: "mute", pill: () => "sweep closed", name: "sweep closed",
+    tip: r => `Under Applied in sweep #${r.sweep}, which was closed without merging`},
+  backported: {name: "backported"},
+};
+// The states a row of the tables can have, in display order (also their sort order).
+const STATE_ORDER = Object.keys(STATE).filter(s => s !== "backported");
+// Release numbers newest first (1.3, 1.2, 1.1, 1.0); relKey sorts "1.10" after "1.9".
+const relKey = rel => rel.split(".").map(x => x.padStart(4, "0")).join(".");
+const RELS = [...DATA.releases].sort((a, b) => relKey(b).localeCompare(relKey(a)));
+const UNREAD = "the board was not read, so the page cannot say what its board status is";
+const boardText = r => !PER[r.release].project ? "no board is configured for this release"
+  : !r.boardRead ? UNREAD : r.boardStatus ? `board status: "${r.boardStatus}"` : "not on the board";
+// A pill's tooltip: the state's own part, whether the bot suggested the release, and the pair's board status.
+function stateTip(r) {
+  const t = STATE[r.state].tip ? [STATE[r.state].tip(r)] : [];
+  if (r.suggested && r.state !== "suggested") t.push("the bot suggested this release");
+  t.push(boardText(r));
+  return t.join(" \u00b7 ");
+}
+const stateCell = r => { const st = STATE[r.state];
+  return `<span class="pill ${st.cls}" title="${esc(stateTip(r))}">${esc(st.pill(r))}</span>`; };
+const srcCells = r => `<td class="num">${prLink(r)}</td><td class="pr-title">${esc(r.title)}</td><td>${person(r.author, r.authorKind)}</td>`;
+const mergedCell = r => `<td class="num">${r.mergedAt ? dur(since(r.mergedAt)) : `<span class="mute" title="GitHub reports this PR as ${esc((r.sourceState || "unknown").toLowerCase())}">not merged</span>`}</td>`;
+
+freshLine(`Backport progress per release branch of <a href="${esc(REPO)}">${esc(DATA.repo)}</a>.`,
+  ", the bot's comments" + (DATA.boardError ? "" : " and the release project boards"));
+const WINDOW = `The bot's comments are read on PRs merged into ${esc(DATA.defaultBranch || "the default branch")} since ${esc(DATA.windowFrom || "?")} (the last ${DATA.windowDays} days) and on every older PR that a board or a sweep tracks: a suggestion on a PR merged more than ${DATA.windowDays} days ago is not shown unless a board or a sweep tracks it.`;
+$("winDays").textContent = DATA.windowDays;
+const boardLink = rel => { const url = httpsUrl(PER[rel].boardUrl);
+  return url ? `<a href="${esc(url)}">${esc(rel)}</a>` : `${esc(rel)}${PER[rel].project ? ` (project ${PER[rel].project})` : " (none configured)"}`; };
+$("boardLinks").innerHTML = RELS.map(boardLink).join(", ");
+const bad = DATA.releases.filter(r => PER[r].boardProblem);
+if (DATA.boardError) {
+  $("boardNote").hidden = false;
+  $("boardNote").textContent = `The release project boards were not read (${DATA.boardError}). This page therefore shows only the bot's comments and the sweep PRs: it cannot see which PRs have board status "${BOARD_MARKED}" or "${BOARD_DONE}", so no row is called waiting or backported, no line states a board status, and a PR that is already backported still shows its last sweep state. `
+    + "Reading organisation project boards needs a token with read access to organisation projects; the workflow's default token cannot read them.";
+} else if (bad.length) {
+  $("boardNote").hidden = false;
+  $("boardNote").textContent = bad.map(r => `Board ${r}${PER[r].project ? ` (project ${PER[r].project})` : ""} was not used: ${PER[r].boardProblem}.`).join(" ")
+    + ` For ${bad.length > 1 ? "these releases" : "this release"} no row is called waiting or backported, no line states a board status, and the counts of the release leave those out.`;
+}
+const fmt = [...DATA.sweepWarnings.map(w => `Sweep PR #${w.number} (${w.release}, ${w.state}): ${w.problems.join("; ")}.`),
+  ...DATA.eligibilityWarnings.map(w => (w.number ? `PR #${w.number}: ` : "") + `${w.problem}.`)];
+if (fmt.length) {
+  $("formatNote").hidden = false;
+  $("formatNote").textContent = "The bot's format may have changed, or not everything was read, so some source PRs or releases can be missing from this page. " + fmt.join(" ");
+}
+
+$("boardsWhat").innerHTML = `A release board is the GitHub project board of one release branch (${RELS.map(boardLink).join(", ")}); its Status field holds each PR's board status. The bot reads only boards listed in its <code>repos.yml</code>.`;
+
+// Not backported yet: one table across releases, then one table per release.
+const unfinished = DATA.rows.filter(r => r.state !== "backported");
+// Some boards read, others not: the count also holds every tracked pair of the unread releases (the same words
+// as the Home page, bpUnfinishedLabel in shared.js), and nothing is said about those pairs' board status.
+const unreadRels = anyBoard && !DATA.boardsRead ? DATA.overview.unreadBoards : [];
+const unfinLabel = bpUnfinishedLabel(unreadRels);
+$("unfinTitle").textContent = anyBoard ? unfinLabel[0].toUpperCase() + unfinLabel.slice(1) : "Tracked backports (boards not read)";
+$("unfinSub").textContent = (!anyBoard
+  ? "Every tracked (source PR, release) pair. Without the boards the page cannot tell which are Done. "
+  : !unreadRels.length ? "Every tracked (source PR, release) pair whose board status on that release's board is not Done. "
+  : "Every tracked (source PR, release) pair whose board status on that release's board is not Done, plus every tracked pair of "
+    + `${andList(unreadRels)}: ${unreadRels.length > 1 ? "their boards were" : "its board was"} not read, so the page cannot say which of those are Done. `)
+  + `A pair is tracked when the bot's comment names the release, its board status is "${BOARD_MARKED}", or a sweep PR lists it.`;
+for (const r of unfinished) {
+  r.mergedSort = since(r.mergedAt) ?? -Infinity;
+  r.stateRank = STATE_ORDER.indexOf(r.state);
+}
+// All releases: one row per source PR with at least one pair not backported yet; rels: {release: that pair's row}.
+const byPR = new Map();
+for (const r of DATA.rows) {
+  if (!byPR.has(r.number)) byPR.set(r.number, {number: r.number, url: r.url, title: r.title, author: r.author,
+    authorKind: r.authorKind, mergedAt: r.mergedAt, sourceState: r.sourceState, mergedSort: since(r.mergedAt) ?? -Infinity, rels: {}});
+  byPR.get(r.number).rels[r.release] = r;
+}
+const across = [...byPR.values()].filter(p => Object.values(p.rels).some(r => r.state !== "backported"));
+// Sort key of a release column: the state's rule order; backported after every state; not tracked last.
+for (const p of across) for (const rel of RELS) { const r = p.rels[rel];
+  p["s" + rel] = !r ? STATE_ORDER.length + 1 : r.state === "backported" ? STATE_ORDER.length : r.stateRank; }
+const pairsText = n => `${n} (source PR, release) ${n === 1 ? "pair" : "pairs"}`;
+const relCount = Object.fromEntries(RELS.map(rel => [rel, unfinished.filter(r => r.release === rel).length]));
+$("totals").textContent = `${pairsText(unfinished.length)}: ${andList(RELS.map(rel => `${relCount[rel]} in ${rel}`))}, `
+  + `one table per release below, which together hold all ${unfinished.length}. All releases has one row for each of the ${nPRs(across.length).replace("PR", "source PR")} among them.`;
+
+$("fState").innerHTML += STATE_ORDER.filter(s => anyBoard || !["waiting", "not-merged", "other-status"].includes(s))
+  .map(s => `<option value="${s}">${STATE[s].name}</option>`).join("");
+
+// The release summary: per release, the pairs in each state.
+function releaseSummary(rel) {
+  const c = PER[rel], s = c.states;
+  const line = (v, k, tip, always) => v || always ? `<li title="${esc(tip)}"><b>${v}</b> ${k}</li>` : "";
+  const unread = c.project ? UNREAD : "no board is configured for this release";
+  return `<ul class="relcounts" aria-label="Release ${esc(rel)} counts">`
+    + (c.boardRead ? line(s.suggested, "suggested, not on the board", "The bot's comment names this release; no sweep lists it and the PR is not on the board")
+      : line(s.suggested, "suggested", `The bot's comment names this release and no sweep lists it; ${unread}`))
+    + (c.boardRead ? line(s.waiting, "waiting", `Board status "${BOARD_MARKED}"; not in an open or merged sweep`, true) : "")
+    + line(s["not-merged"], "source not merged", `Board status "${BOARD_MARKED}", but the source PR is not merged`)
+    + line(s["other-status"], "not marked", "On the board with another board status")
+    + line(s["open-sweep"], c.openSweeps.length ? `in open sweep ${c.openSweeps.map(sweepLink).join(", ")}` : "in an open sweep (none open)",
+      "Under Applied in the open sweep PR", true)
+    + (c.boardRead ? line(s.merged, "sweep merged, board status not Done", "Under Applied in a merged sweep; the board status is not Done yet, or the PR is not on the board")
+      : line(s.merged, "sweep merged", `Under Applied in a merged sweep; ${unread}`))
+    + line(s.attention, "need attention", "Under Needs attention in a sweep: the bot could not apply it")
+    + line(s.skipped, "skipped", "Under Skipped in a sweep: no change on this branch")
+    + line(s.reverted, "reverted", "Its merged sweep was reverted")
+    + line(s.closed, "sweep closed", "Only in a sweep closed without merging")
+    + (c.boardRead ? line(s.backported, "backported (board status Done)", "Its board status on this board is Done")
+      + line(c.recentBackported, `of these, Done in ${DATA.recentDays}d`, `Board status set to Done in the last ${DATA.recentDays} days; part of the line above`)
+      + line(c.closedOnlyBackported, "of these, only in a closed sweep", "The board status is Done, but the only sweeps that listed it were closed without merging; listed in Recently backported whatever its age")
+      : `<li title="${esc(c.boardProblem || unread)}"><b>-</b> board not read</li>`)
+    + `</ul>`;
+}
+$("rels").innerHTML = RELS.map(rel => {
+  const url = httpsUrl(PER[rel].boardUrl);
+  const head = `<h3 class="tblhead" id="rel-${esc(rel)}">${esc(rel)}${url ? ` <a class="small" href="${esc(url)}">release board</a>` : ""}`
+    + (relCount[rel] ? ` <span class="count" id="relCount-${esc(rel)}"></span>` : "") + "</h3>";
+  // Nothing outstanding: one line, no empty table.
+  const none = !DATA.rows.some(r => r.release === rel) ? `No tracked pair for ${esc(rel)}.`
+    : `Nothing outstanding: every tracked pair of ${esc(rel)} has board status Done.`;
+  return `<section class="relsec" aria-label="Release ${esc(rel)}">${head}${releaseSummary(rel)}`
+    + (relCount[rel] ? `<div class="wrap" id="relTbl-${esc(rel)}"></div>` : `<p class="sub">${none}</p>`) + "</section>";
+}).join("");
+$("relNote").innerHTML = `A PR tracked for two releases is counted once in each. In each release's counts every tracked PR is in exactly one state, except the lines that start "of these", which are part of "backported". Lines with 0 are left out, except waiting and in open sweep. ${WINDOW}`;
+
+// One table each, the same filters for all; st: that table's sort, as on the other pages (sortable, byKey).
+const PAIR_HEADS = [[1, "number", "PR"], [0, "title", "Title"], [0, "author", "Author"], [1, "mergedSort", "Merged"], [0, "stateRank", "State"]];
+const ALL_HEADS = PAIR_HEADS.slice(0, 4).concat(RELS.map(rel => [0, "s" + rel, rel]));
+const TABLES = {all: {id: "allTbl", heads: ALL_HEADS, st: {key: "mergedSort", dir: -1}, label: "Not backported yet, all releases"}};
+for (const rel of RELS) if (relCount[rel])
+  TABLES[rel] = {id: "relTbl-" + rel, heads: PAIR_HEADS, st: {key: "mergedSort", dir: -1}, label: `Not backported yet, ${rel}`};
+const acrossCell = (p, rel) => { const r = p.rels[rel];
+  return !r ? "<td></td>" : r.state === "backported"
+    ? `<td><span class="mute" title="${esc(`Board status on the ${rel} board: Done`)}">backported</span></td>` : `<td>${stateCell(r)}</td>`; };
+const textMatch = () => { const raw = $("q").value.trim().toLowerCase(), numOnly = raw.startsWith("#"), q = numOnly ? raw.slice(1) : raw;
+  return r => !q || String(r.number).startsWith(q) || (!numOnly && (r.title.toLowerCase().includes(q) || r.author.toLowerCase().includes(q))); };
+function drawTable(name, all, shown, rowHtml, unit) {
+  const t = TABLES[name], tie = (a, b) => a.number - b.number;
+  shown.sort(byKey(t.st, tie));
+  const th = ([num, k, label]) => `<th${num ? ' class="num"' : ""} data-k="${esc(k)}"`
+    + (k === t.st.key ? ` aria-sort="${t.st.dir > 0 ? "ascending" : "descending"}"` : "") + `><button type="button">${esc(label)}</button></th>`;
+  $(t.id).innerHTML = `<table aria-label="${esc(t.label)}"><thead><tr>${t.heads.map(th).join("")}</tr></thead><tbody>`
+    + (shown.length ? shown.map(rowHtml).join("") : `<tr><td colspan="${t.heads.length}" class="mute">No source PRs match these filters.</td></tr>`)
+    + "</tbody></table>";
+  $(name === "all" ? "allCount" : "relCount-" + name).textContent = `${shown.length} of ${all.length} ${unit}`;
+}
+function render() {
+  const tm = textMatch(), fState = $("fState").value, pm = r => tm(r) && (!fState || r.state === fState);
+  const ps = across.filter(p => tm(p) && (!fState || Object.values(p.rels).some(r => r.state === fState)));
+  drawTable("all", across, ps, p => `<tr>${srcCells(p)}${mergedCell(p)}${RELS.map(rel => acrossCell(p, rel)).join("")}</tr>`, "source PRs");
+  let shown = 0;
+  for (const rel of RELS) if (relCount[rel]) {
+    const rows = unfinished.filter(r => r.release === rel), hit = rows.filter(pm);
+    shown += hit.length;
+    drawTable(rel, rows, hit, r => `<tr>${srcCells(r)}${mergedCell(r)}<td>${stateCell(r)}</td></tr>`, "pairs");
+  }
+  $("count").textContent = `${shown} of ${unfinished.length} pairs, ${ps.length} of ${across.length} source PRs`;
+}
+// Sorting: the first click on a column sorts numbers largest first and text A to Z, the next one flips it.
+function sortBy(name, key) {
+  const t = TABLES[name], num = t.heads.find(h => h[1] === key)[0];
+  if (t.st.key === key) t.st.dir = -t.st.dir;
+  else { t.st.key = key; t.st.dir = num ? -1 : 1; }
+  render();
+  // The table was redrawn: keep keyboard focus. Matched on dataset, since a release name is not safe inside a selector.
+  [...($(t.id).querySelectorAll?.("th[data-k]") ?? [])].find(th => th.dataset.k === key)?.querySelector("button")?.focus();
+}
+for (const [name, t] of Object.entries(TABLES))
+  $(t.id).addEventListener("click", e => { const th = e.target.closest?.("th[data-k]"); if (th) sortBy(name, th.dataset.k); });
+["q", "fState"].forEach(id => $(id).addEventListener("input", render));
+render();
+if (DATA.sweepFixes.length) {
+  $("fixes").hidden = false;
+  $("fixes").innerHTML = "Fix PRs merged into a sweep branch, not backports, so not counted above: "
+    + DATA.sweepFixes.map(f => `${prLink(f)} into <code>${esc(f.base)}</code>` + (f.sweep ? ` (listed under Applied in sweep ${sweepLink(f.sweep)})` : "")).join(", ") + ".";
+}
+
+// Open sweeps: the shared cells, so the Status cell follows Review Tracking.
+document.querySelector("#open tbody").innerHTML = DATA.openSweeps.length ? DATA.openSweeps.map(p => { const c = prCells(p);
+  const extra = [p.attention.length ? `${p.attention.length} need attention` : "", p.skipped.length ? `${p.skipped.length} skipped` : "",
+    p.fixes.length ? `${p.fixes.length} sweep fix PR (${p.fixes.map(sweepLink).join(", ")})` : ""].filter(Boolean).join(", ");
+  return `<tr>${c.pr}<td>${esc(p.release)}</td>${c.title}${c.age}${c.idle}<td>${reviewerCell(p)}</td>${c.checks}${c.stage}`
+    + `<td class="srcs">${p.applied.length} applied${extra ? `, ${extra}` : ""}</td></tr>`; }).join("")
+  : `<tr><td colspan="9" class="mute">No open sweep PRs.</td></tr>`;
+
+// Recently backported: board status set to Done in the window, plus Done pairs whose only sweeps were closed (any age).
+const rowByKey = new Map(DATA.rows.map(r => [`${r.number}/${r.release}`, r]));
+const recent = DATA.recent.map(k => rowByKey.get(`${k.number}/${k.release}`));
+$("recentSub").textContent = anyBoard
+  ? `Tracked pairs whose board status was set to Done in the last ${DATA.recentDays} days, newest first, and, whatever their age, Done pairs whose only sweeps were closed without merging. Set to Done: when the board status was last set. Sweep: the merged sweep that listed it under Applied, if any.`
+  : "Needs the project boards: without them the page cannot tell which pairs are Done.";
+function sweepCell(r) {
+  if (r.sweep) return sweepLink(r.sweep);
+  if (r.closedOnly) return `<span class="pill mute" title="${esc(`The only sweep that listed it (${r.closedOnly.map(n => "#" + n).join(", ")}) was closed without merging. The board status is Done; the page does not read the branch, so it cannot say the code is on ${r.release}.`)}">only in closed sweep ${r.closedOnly.map(n => "#" + n).join(", ")}</span>`;
+  return `<span class="mute" title="No merged sweep lists it under Applied; the page does not read the branch, so it cannot say how the change got there">none listed</span>`;
+}
+const recentRow = r => `<tr>${srcCells(r)}<td>${esc(r.release)}</td><td class="num">${dur(since(r.boardStatusAt))}</td><td>${sweepCell(r)}</td></tr>`;
+const shown = DATA.recentShown;
+$("recentTop").innerHTML = recent.length ? recent.slice(0, shown).map(recentRow).join("")
+  : `<tr><td colspan="6" class="mute">${anyBoard ? `No board status was set to Done in the last ${DATA.recentDays} days.` : "Boards not read."}</td></tr>`;
+if (recent.length > shown) {
+  const more = recent.length - shown, tg = $("recentToggle");
+  $("recentMore").innerHTML = recent.slice(shown).map(recentRow).join("");
+  $("recentMore").hidden = true;
+  $("recentFold").hidden = false;
+  const label = () => { const open = !$("recentMore").hidden;
+    tg.textContent = open ? `Show only the newest ${shown}` : `Show ${more} more (${recent.length} in all)`;
+    tg.setAttribute("aria-expanded", String(open)); };
+  tg.addEventListener("click", () => { $("recentMore").hidden = !$("recentMore").hidden; label(); });
+  label();
+}
+
+$("howNote").innerHTML = `This page reads the bot's comments (step 1), the board status of each PR on each release board (steps 2 and 4: "${BOARD_MARKED}" and ${BOARD_DONE}), and the sweep PRs and their bodies (step 3). `
+  + `"suggested" is step 1 without step 2; "waiting" is step 2 before step 3; "in open sweep", "needs attention" and "skipped" are step 3; "sweep merged" is between steps 3 and 4; "backported" is step 4. `
+  + `"source not merged", "not marked", "reverted" and "sweep closed" fit no step: see the legend under the table heading. `
+  + `A backport made with the manual workflow is seen only through its board status. The page does not read the release branches, so a board status set to Done by hand counts as backported too. `
+  + `This process is new and may change. Last checked ${esc(DATA.processChecked)} against the bot's <a href="https://github.com/valkey-io/valkey-ci-agent/blob/main/docs/backport.md">docs/backport.md</a> and <a href="${esc(REPO)}/blob/main/BACKPORTING.md">BACKPORTING.md</a>.`;
+
+$("foot").innerHTML = `Sources: the bot's eligibility comments (valkeyrie-ops) on ${DATA.eligibilityPRs} PRs: ${DATA.eligibilityWindowPRs} merged since ${esc(DATA.windowFrom || "?")} and ${DATA.eligibilityExtraPRs} older ones a board or a sweep tracks; sweep PRs opened by valkeyrie-ops from <code>agent/backport/sweep/&lt;release&gt;</code> and the tables in their bodies;
+  merged "Revert" PRs of a sweep; ${DATA.boardError ? "not the project boards (not read by this run)" : "the release project boards in the valkey-io organisation"}.
+  ${DATA.apiCalls != null ? `${DATA.apiCalls} API calls. ` : ""}Definitions: <code>.github/pr-dashboard/docs/backport-tracking.md</code>. Raw data: <a href="data.json">data.json</a>.`;
+</script>
+</body>
+</html>

@@ -125,6 +125,8 @@ input[type=search] { width: 280px; }
 .legend dl { margin: 6px 0 2px; display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; }
 .legend dt { font-weight: 600; }
 .legend dd { margin: 0; color: var(--muted); }
+.legend dd p { margin: 0 0 4px; }
+.legend dd p:last-child { margin-bottom: 0; }
 .poolhdr { margin: 14px 0 4px; font-weight: 600; color: var(--muted); }
 /* Backport Tracking: the four steps of "How backporting works", the release summaries, the tables' headings,
    notes, the details under the steps, the fold under Recently backported. */

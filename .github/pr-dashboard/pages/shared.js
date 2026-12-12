@@ -16,17 +16,28 @@ const dur = s => { if (s == null || Number.isNaN(s)) return "-"; const h = s / 3
 const STAGE_ORDER = Object.keys(DATA.stageLabels);
 const STAGE_CLASS = {draft: "mute", author: "warn", first: "bad", merge: "ok", reviewer: "info"};
 const STAGE_TIP = {
-  draft: "The PR is a draft. The author acts next.",
-  author: "A reviewer's GitHub review (a comment or a change request) is newer than the author's latest commit, comment or review (and, when a maintainer approved the current code, newer than that approval or a change request stands); plain PR comments do not count as feedback or as a review. The author acts next.",
-  first: "No human has submitted a GitHub review of this PR yet; plain PR comments do not count as feedback or as a review. Reviewers act next.",
-  merge: "A maintainer-pool reviewer approved the current code, no change request stands and no GitHub review (a comment or a change request) is newer than that approval; plain PR comments do not count as feedback or as a review. Whoever merges acts next; CI and conflicts are in Checks.",
-  reviewer: "The author answered the feedback, the code changed after the approvals, or only a non-maintainer approved. Reviewers act next.",
+  draft: "This PR is a draft.",
+  author: "A reviewer left feedback that the author has not answered yet.",
+  first: "No one has reviewed this PR yet.",
+  merge: "A maintainer approved the current code and no feedback is outstanding.",
+  reviewer: "The author responded to feedback, the code changed after approval, or only non-maintainers have approved.",
 };
+// The Status entry of "What do these columns mean?" on Review Tracking and Author View (#statusLegend), kept here
+// so the two pages say the same thing. It is the one place either page states the plain-comments rule.
+const STATUS_LEGEND = `<p>Status shows who needs to act next. Every PR has exactly one status. The rules are checked in the order below and the first one that fits wins.</p>
+<p><b>Draft</b> means the author is still working on it.</p>
+<p><b>Waiting on merge</b> means a maintainer has approved the current code, nobody is requesting changes, and no review feedback has come in since that approval. CI results and merge conflicts are shown in the Checks column.</p>
+<p><b>Waiting on author</b> means a reviewer is requesting changes or has left review comments without approving, and the author has not pushed a commit or replied since. A merge commit does not count as an answer.</p>
+<p><b>Needs first review</b> means no person other than the author has submitted a review yet.</p>
+<p><b>Waiting on reviewer</b> covers everything else. Most often the author has answered the feedback, or the code changed after it was approved, or the only approvals are from people who are not maintainers.</p>
+<p>Only reviews submitted on GitHub count as reviewer feedback. A plain comment on the PR does not count as a review. A comment from the author does count as their answer to feedback.</p>
+<p>After the status you may see approval tags. There is one tag for each kind of reviewer who has approved the current code. The tags are <b>&check; maintainer</b>, <b>&check; first pass</b> and <b>&check; reviewer</b>, where reviewer means someone outside both pools. An approval stops counting when a new commit is pushed, unless that commit is only a merge. The reviewer's pill then turns grey and reads "approved, stale".</p>
+<p>Hover a status to see why it applies. Hover a tag to see who approved and when.</p>`;
 // Approval tags (data.json "approvals"): a standing approval with no non-merge commit after it.
 // TAG_ORDER is generate.APPROVAL_TAGS (a test checks it, and the keys of TAG_LABEL and TAG_WHO).
 const TAG_ORDER = ["maintainer", "first-pass", "reviewer"];
 const TAG_LABEL = {maintainer: "\u2713 maintainer", "first-pass": "\u2713 first pass", reviewer: "\u2713 reviewer"};
-const TAG_WHO = {maintainer: "maintainer pool", "first-pass": "first-pass pool", reviewer: "not in a pool"};
+const TAG_WHO = {maintainer: "the maintainer pool", "first-pass": "the first-pass pool", reviewer: "someone outside both pools"};
 const STATUS = {"Approved": ["ok", "approved"], "Changes requested": ["bad", "changes requested"], "Commented": ["info", "commented"], "Pending": ["mute", "not reviewed"]};
 const STAGE_LABEL = DATA.stageLabels;
 const prByNum = Object.fromEntries((DATA.prs || []).map(p => [p.number, p]));
@@ -65,7 +76,7 @@ function checksCell(p) {
 function stageCell(p) {
   const tags = TAG_ORDER.filter(k => p.approvals.includes(k)).map(k => {
     const who = p.reviewers.filter(r => r.approvalTag === k).map(r => `${r.login} approved ${dur(since(r.statusAt))} ago`);
-    return `<span class="pill ok" title="${esc(`Current approval (${TAG_WHO[k]}): ${who.join("; ")}. No commits since, apart from merge commits (such as merging the base branch in).`)}">${TAG_LABEL[k]}</span>`;
+    return `<span class="pill ok" title="${esc(`${who.join(". ")}. No commits other than merge commits came since, so this approval from ${TAG_WHO[k]} still counts.`)}">${TAG_LABEL[k]}</span>`;
   });
   return `<span class="pill ${STAGE_CLASS[p.stage]}" title="${esc(STAGE_TIP[p.stage])}">${esc(STAGE_LABEL[p.stage])}</span>` + tags.join("");
 }
@@ -122,7 +133,7 @@ function freshness() {
 // The turn cards follow STAGE_ORDER, one per turn, labelled by TURN_CARD_LABEL.
 const SUMMARY = DATA.summary;
 const TURN_CARD_LABEL = {draft: "drafts", merge: "waiting on merge", author: "waiting on author",
-  first: "needs first review (no human GitHub review, non-draft; PR comments not read)", reviewer: "waiting on reviewer"};
+  first: "needs first review (non-draft)", reviewer: "waiting on reviewer"};
 const cards = !SUMMARY ? [] : [
   ["open", SUMMARY.open, "open PRs"],
   ["medianAge", dur(SUMMARY.medianAgeSeconds), "median age"],

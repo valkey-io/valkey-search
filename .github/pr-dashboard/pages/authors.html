@@ -17,21 +17,21 @@
 <p class="sub">One row per author with an open PR, bots and automation accounts included. Expand an author to see their open PRs in the same columns as All open PRs on Review Tracking, without the Author column. Click a column heading to sort.</p>
 <details class="legend"><summary>What do these columns mean?</summary><dl>
   <dt>Open PRs</dt><dd>The author's open PRs, drafts included.</dd>
-  <dt>Waiting on author</dt><dd>PRs whose turn is Waiting on author: the author's own to-do (a reviewer's GitHub review, a comment or a change request, is newer than the author's latest commit, comment or review; plain PR comments do not count as feedback or as a review).</dd>
-  <dt>Waiting on reviewer</dt><dd>PRs whose turn is Waiting on reviewer: the author answered the feedback, the code changed after the approvals, or only a non-maintainer approved.</dd>
-  <dt>Needs first review</dt><dd>Non-draft PRs on which no human other than the author has submitted a GitHub review yet; plain PR comments do not count as feedback or as a review.</dd>
-  <dt>Waiting on merge</dt><dd>PRs a maintainer-pool reviewer approved on the current code, with no change request standing and no feedback newer than that approval.</dd>
+  <dt>Waiting on author</dt><dd>PRs whose status is Waiting on author. A reviewer has left feedback that the author has not answered yet, so these are the author's own to-do.</dd>
+  <dt>Waiting on reviewer</dt><dd>PRs whose status is Waiting on reviewer. Most often the author has answered the feedback, or the code changed after it was approved, or the only approvals are from people who are not maintainers.</dd>
+  <dt>Needs first review</dt><dd>PRs that are not drafts and on which no person other than the author has submitted a review yet.</dd>
+  <dt>Waiting on merge</dt><dd>PRs where a maintainer has approved the current code, nobody is requesting changes, and no review feedback has come in since that approval.</dd>
   <dt>Drafts</dt><dd>Open PRs that are drafts.</dd>
-  <dt>Failing / conflicted</dt><dd>PRs whose CI is failing or that have a merge conflict; a PR with both counts once.</dd>
-  <dt>Overlaps</dt><dd>Waiting on author, Waiting on reviewer, Needs first review, Waiting on merge and Drafts are the five turns: they never overlap and add up to Open PRs. Failing / conflicted can overlap any of them, drafts included.</dd>
-  <dt>Oldest / median age</dt><dd>Time since the author opened their oldest open PR, and the median over all their open PRs, drafts included.</dd>
-  <dt>Expanded rows</dt><dd>The same columns as All open PRs on Review Tracking (PR, Title, Age, Idle, Reviewers, Checks, Status), without Author, oldest PR first. The turn and approval filters above the list keep only the PRs that match, and only the authors who have one.</dd>
-  <dt>Durations</dt><dd>Every age and idle time on the page is the exact time since the event as of the page's generation time (the "Generated" line), cut down to whole hours under a day ("4h", "&lt;1h" under an hour), then whole days ("1d", "120d").</dd>
-  <dt>Status</dt><dd>As on Review Tracking: one turn pill saying who acts next (Draft, Waiting on merge, Waiting on author, Needs first review, Waiting on reviewer; the first rule that applies), then one tag per kind of current approval (&check; maintainer, &check; first pass, &check; reviewer). Only GitHub reviews count: plain PR comments do not count as feedback or as a review, though the author's own comment still counts as their answer. An approval is current when no commit other than a merge commit is later than it. Hover a pill for the rule, or for who approved and when.</dd>
-  <dt>Reviewers</dt><dd>Every human reviewer of the PR with their status, as on Review Tracking; bot and AI reviewers are left out there and here: not reviewed, commented, changes requested, approved, approved, stale (grey: a commit other than a merge commit came after it) or dismissed, with ", re-requested" when GitHub asked them again after their latest review, and "(auto)" for an auto-assigned reviewer.</dd>
-  <dt>CI pills</dt><dd>CI passing, CI failing, CI running, no CI: GitHub's check rollup for the head commit. CI failing (N): N unsuccessful checks (failed, timed out, cancelled, startup failure or action required, plus failed or errored status contexts). CI needs action (N): every unsuccessful check is waiting for someone to act (for example DCO); still counted as failing CI.</dd>
-  <dt>Merge pills</dt><dd>merge conflict: GitHub says the PR conflicts with its base. merge check pending: GitHub has not finished computing that yet.</dd>
-  <dt>Bots</dt><dd>A bot or automation account (for example valkeyrie-ops) is listed like any author. As in the Author column of All open PRs, its name is not linked to a GitHub profile.</dd>
+  <dt>Failing / conflicted</dt><dd>PRs whose CI is failing or that have a merge conflict. A PR with both counts once.</dd>
+  <dt>Overlaps</dt><dd>Waiting on author, Waiting on reviewer, Needs first review, Waiting on merge and Drafts are the five statuses. They never overlap and add up to Open PRs. Failing / conflicted can overlap any of them, drafts included.</dd>
+  <dt>Oldest / median age</dt><dd>Oldest is the time since the author opened their oldest open PR. Median age is the median over all their open PRs. Both include drafts.</dd>
+  <dt>Expanded rows</dt><dd><p>Each expanded row has the same columns as All open PRs on Review Tracking, without Author. Those are PR, Title, Age, Idle, Reviewers, Checks and Status. The oldest PR comes first.</p><p>The turn and approval filters above the list keep only the PRs that match, and only the authors who have one.</p></dd>
+  <dt>Durations</dt><dd><p>Every age and idle time on the page is measured from the event to the time the page was generated, shown in the "Generated" line.</p><p>Under a day it is rounded down to whole hours, such as "4h", or "&lt;1h" under an hour. From one day on it is rounded down to whole days, such as "1d" or "120d".</p></dd>
+  <dt>Status</dt><dd id="statusLegend"></dd>
+  <dt>Reviewers</dt><dd><p>Every human reviewer of the PR with their status, as on Review Tracking. Bot and AI reviewers are left out on both pages.</p><p>The status reads not reviewed, commented, changes requested, approved, "approved, stale" or dismissed. A stale approval is grey because a commit other than a merge commit came after it.</p><p>", re-requested" is added when GitHub asked them again after their latest review. "(auto)" marks an auto-assigned reviewer.</p></dd>
+  <dt>CI pills</dt><dd><p>"CI passing", "CI failing", "CI running" and "no CI" show GitHub's check rollup for the head commit.</p><p>"CI failing (N)" means there are N unsuccessful checks. A check counts when it failed, timed out, was cancelled, failed to start or needs action. Failed or errored status contexts count too.</p><p>"CI needs action (N)" means every unsuccessful check is waiting for someone to act, for example DCO. These PRs still count as failing CI.</p></dd>
+  <dt>Merge pills</dt><dd>"merge conflict" means GitHub says the PR conflicts with its base branch. "merge check pending" means GitHub has not finished checking that yet.</dd>
+  <dt>Bots</dt><dd>A bot or automation account, such as valkeyrie-ops, is listed like any author. Its name is not linked to a GitHub profile, as in the Author column of All open PRs.</dd>
 </dl></details>
 <div class="filters">
   <input type="search" id="q" aria-label="Filter authors by login" placeholder="Filter: author login">
@@ -71,6 +71,7 @@ const AUTHOR_HEAD = ["PR", "Title", "Age", "Idle", "Reviewers", "Checks", "Statu
 // The turn and approval filters: a PR matches when its turn and tags match both.
 const prMatches = p => matchesTurnTag(p, $("fStage").value, $("fTag").value);
 fillTurnTagFilters();
+$("statusLegend").innerHTML = STATUS_LEGEND;
 function authorHtml(a) {
   const rows = a.prs.filter(n => prMatches(prByNum[n])).map(n => {
     const p = prByNum[n], c = prCells(p);

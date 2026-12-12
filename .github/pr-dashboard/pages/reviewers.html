@@ -26,19 +26,19 @@
 <!-- A key for the star the expanded rows show (starCell); the full definition is the legend's "★ (star)" entry. -->
 <p class="sub" id="starKey"><span class="star" role="img" aria-label="Star">&#9733;</span> The author has pushed or commented since this reviewer's last review.</p>
 <details class="legend"><summary>What do these columns mean?</summary><dl>
-  <dt>Awaiting</dt><dd>PRs on this person's queue that they have not approved. An approver who is re-requested is not counted as awaiting; their "&lt;login&gt;'s review" pill reads "approved, re-requested".</dd>
+  <dt>Awaiting</dt><dd>PRs on this person's queue that they have not approved. A reviewer who approved and was then re-requested is not counted as awaiting. Their "&lt;login&gt;'s review" pill reads "approved, re-requested".</dd>
   <dt>Requested now</dt><dd>Awaiting PRs where GitHub lists them as a requested reviewer right now.</dd>
-  <dt>Oldest / median wait</dt><dd>Time since their latest review request, or their auto-assign comment when no request event was read, over awaiting, requested-now, non-draft PRs with a known date.</dd>
-  <dt>Auto / manual</dt><dd>Auto: named by the reviewer auto-assign comment. Manual: requested or reviewing some other way.</dd>
+  <dt>Oldest / median wait</dt><dd>The wait is the time since their latest review request. When no request event was read, the time of their auto-assign comment is used instead. Oldest and median are taken over awaiting PRs that are requested now, are not drafts and have a known date.</dd>
+  <dt>Auto / manual</dt><dd>Auto counts PRs where the reviewer auto-assign comment named this person. Manual counts PRs where they were requested or are reviewing some other way.</dd>
   <dt>Failing / conflicted</dt><dd>Awaiting PRs whose CI is failing or that have a merge conflict.</dd>
-  <dt>Expanded rows</dt><dd>The same columns as All open PRs (PR, Title, Author, Age, Idle, Checks, Status), plus &lt;login&gt;'s review (named after the reviewer, for example "Aksha1812's review") and Other reviewers.</dd>
-  <dt>Durations</dt><dd>Every age, idle time, wait and "N ago" on the page is the exact time since the event as of the page's generation time (the "Generated" line), cut down to whole hours under a day ("4h", "&lt;1h" under an hour), then whole days ("1d", "120d").</dd>
-  <dt>&lt;login&gt;'s review</dt><dd>The column named after the reviewer. One pill for this person's standing review: not reviewed, commented, changes requested, approved or dismissed, with ", re-requested" added when GitHub lists them as requested now and that request (or their auto-assign comment, when no request event was read) is later than their latest review. Hover it for the time of that review (for a dismissed review, when it was submitted), when they were requested, and whether they were auto-assigned or assigned manually.</dd>
-  <dt>&#9733; (star)</dt><dd>Only after the pill in the &lt;login&gt;'s review column: the PR author pushed a commit (not a merge commit) or commented (including replies in review threads) after this reviewer's latest review. None on drafts, before a first review, or when their review was dismissed. Hover it for what the author did and when.</dd>
-  <dt>Other reviewers</dt><dd>Every other reviewer on the PR, shown as in the Reviewers column of All open PRs; "none" when there is no other.</dd>
-  <dt>Status</dt><dd>First the turn pill, exactly one per PR, saying who acts next (the first rule that applies): <b>Draft</b> (the author); <b>Waiting on merge</b> (a maintainer-pool reviewer has a current approval, nobody's standing review is a change request, and no comment review or change request is later than the latest such approval; CI and conflicts stay in Checks); <b>Waiting on author</b> (a human reviewer's standing review is a comment or a change request, and the author has made no commit, comment or review since the newest of those reviews); <b>Needs first review</b> (no human has submitted a GitHub review yet); <b>Waiting on reviewer</b> (everything else: the author answered the feedback, the code changed after the approvals, or only a non-maintainer approved). Only GitHub reviews count as a reviewer's feedback or review here: plain PR comments do not count as feedback or as a review, though the author's own comment still counts as their answer. Then one tag per kind of current approval: <b>&check; maintainer</b>, <b>&check; first pass</b>, <b>&check; reviewer</b> (not in a pool). An approval is current when no commit other than a merge commit is later than it; otherwise it is stale and gives no tag, and that reviewer's pill reads "approved, stale" in grey, with when it was given and "code changed since" in its tooltip. Hover a pill for the rule, or for who approved and when.</dd>
-  <dt>CI pills</dt><dd>CI passing, CI failing, CI running, no CI: GitHub's check rollup for the head commit. CI failing (N): N unsuccessful checks (failed, timed out, cancelled, startup failure or action required, plus failed or errored status contexts). CI needs action (N): every unsuccessful check is waiting for someone to act (for example DCO); still counted as failing CI in the cards and filters.</dd>
-  <dt>Merge pills</dt><dd>merge conflict: GitHub says the PR conflicts with its base. merge check pending: GitHub has not finished computing that yet.</dd>
+  <dt>Expanded rows</dt><dd>Each expanded row has the same columns as All open PRs, which are PR, Title, Author, Age, Idle, Checks and Status. Two columns are added, &lt;login&gt;'s review and Other reviewers. The first is named after the reviewer, for example "Aksha1812's review".</dd>
+  <dt>Durations</dt><dd><p>Every age, idle time, wait and "N ago" on the page is measured from the event to the time the page was generated, shown in the "Generated" line.</p><p>Under a day it is rounded down to whole hours, such as "4h", or "&lt;1h" under an hour. From one day on it is rounded down to whole days, such as "1d" or "120d".</p></dd>
+  <dt>&lt;login&gt;'s review</dt><dd><p>This column is named after the reviewer. It shows one pill for this person's standing review. The pill reads not reviewed, commented, changes requested, approved or dismissed.</p><p>", re-requested" is added when GitHub lists them as requested now and that request is later than their latest review. When no request event was read, their auto-assign comment counts as the request.</p><p>Hover the pill to see when they reviewed, when they were requested, and whether they were auto-assigned or assigned manually. For a dismissed review, the time shown is when it was submitted.</p></dd>
+  <dt>&#9733; (star)</dt><dd><p>The star appears only after the pill in the &lt;login&gt;'s review column. It means the PR author pushed a commit or commented after this reviewer's latest review. Merge commits do not count. Replies in review threads count as comments.</p><p>There is no star on drafts, before a first review, or when the review was dismissed. Hover the star to see what the author did and when.</p></dd>
+  <dt>Other reviewers</dt><dd>Every other reviewer on the PR, shown as in the Reviewers column of All open PRs. It reads "none" when there is no one else.</dd>
+  <dt>Status</dt><dd id="statusLegend"></dd>
+  <dt>CI pills</dt><dd><p>"CI passing", "CI failing", "CI running" and "no CI" show GitHub's check rollup for the head commit.</p><p>"CI failing (N)" means there are N unsuccessful checks. A check counts when it failed, timed out, was cancelled, failed to start or needs action. Failed or errored status contexts count too.</p><p>"CI needs action (N)" means every unsuccessful check is waiting for someone to act, for example DCO. These PRs still count as failing CI in the cards and filters.</p></dd>
+  <dt>Merge pills</dt><dd>"merge conflict" means GitHub says the PR conflicts with its base branch. "merge check pending" means GitHub has not finished checking that yet.</dd>
 </dl></details>
 <div class="people-head" aria-hidden="true"><div>Reviewer</div><div>Awaiting</div><div>Requested now</div><div>Oldest wait</div><div>Median wait</div><div>Auto</div><div>Manual</div><div>Failing / conflicted (awaiting)</div></div>
 <div id="people"></div>
@@ -134,8 +134,9 @@ function theirReviewCell(r) {
 const ACT = {commit: "pushed", comment: "commented", review: "replied in a review thread"};
 function starCell(r) {
   if (!r.newAuthorActivity) return "";
-  const also = r.newAuthorActivityAlso.map(([k, t]) => `also ${ACT[k]} ${dur(since(t))} ago`);
-  const tip = [`author ${ACT[r.newAuthorActivityKind]} ${dur(since(r.newAuthorActivityAt))} ago, after this review`, ...also].join("; ");
+  const also = r.newAuthorActivityAlso.map(([k, t]) => `${ACT[k]} ${dur(since(t))} ago`);
+  const tip = `The author ${ACT[r.newAuthorActivityKind]} ${dur(since(r.newAuthorActivityAt))} ago, after this review.`
+    + (also.length ? ` They also ${andList(also)}.` : "");
   return `<span class="star" role="img" aria-label="new author activity since this review" title="${esc(tip)}">\u2605</span>`;
 }
 // Per-reviewer header: the review column is named after the reviewer ("<login>'s review").
@@ -179,6 +180,7 @@ for (const p of DATA.prs) {
   p.idleSort = since(p.lastHumanActivityAt) ?? -Infinity;
 }
 fillTurnTagFilters();
+$("statusLegend").innerHTML = STATUS_LEGEND;
 const heads = [...document.querySelectorAll("#prs th[data-k]")];
 const sortState = {key: "ageSort", dir: -1};
 function render() {

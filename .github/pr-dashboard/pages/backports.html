@@ -20,21 +20,21 @@
 <ol class="steps" id="steps">
   <li class="step"><span class="actor">Bot</span><b>Bot suggests</b>
     <p>After a PR merges into main, the bot (valkeyrie-ops) may comment with the release branches it thinks the fix applies to.</p>
-    <div class="spills"><span class="pill warn" title="Step 1 done, step 2 not yet: the bot suggested the release and nothing else tracks the pair">suggested</span></div></li>
+    <div class="spills"><span class="pill warn" title="Step 1 is done and step 2 is not. The bot suggested the release and nothing else tracks the pair.">suggested</span></div></li>
   <li class="step"><span class="actor">Maintainer</span><b>Maintainer marks it</b>
     <p>A maintainer adds the PR to that release's project board with board status "To be backported", the only status the sweep acts on.</p>
-    <div class="spills"><span class="pill warn" title="Step 2 done, step 3 not yet: board status &quot;To be backported&quot;, not in an open or merged sweep">waiting</span></div></li>
+    <div class="spills"><span class="pill warn" title="Step 2 is done and step 3 is not. The board status is &quot;To be backported&quot; and it is not in an open or merged sweep.">waiting</span></div></li>
   <li class="step"><span class="actor">Bot, then a maintainer</span><b>Bot opens a sweep PR</b>
     <p>The bot cherry-picks marked PRs into one "[backport] Backport sweep for &lt;release&gt;" PR; a maintainer reviews and merges it.</p>
-    <div class="spills"><span class="pill info" title="Step 3: the cherry-pick is in the open sweep PR, which waits for a maintainer to merge it">in open sweep</span><span class="pill bad" title="Step 3: the bot could not apply it; a maintainer backports it by hand or with manual-backport.yml">needs attention</span><span class="pill mute" title="Step 3: the cherry-pick makes no change on this branch, so the bot made no commit">skipped</span><span class="pill info" title="Step 3 done, step 4 not yet: the sweep PR that listed it is merged, the board status is not Done">sweep merged</span></div></li>
+    <div class="spills"><span class="pill info" title="Step 3. The cherry-pick is in the open sweep PR, which waits for a maintainer to merge it.">in open sweep</span><span class="pill bad" title="Step 3. The bot could not apply it, so a maintainer backports it by hand or with manual-backport.yml.">needs attention</span><span class="pill mute" title="Step 3. The cherry-pick makes no change on this branch, so the bot made no commit.">skipped</span><span class="pill info" title="Step 3 is done and step 4 is not. The sweep PR that listed it is merged, but the board status is not Done.">sweep merged</span></div></li>
   <li class="step"><span class="actor">Bot</span><b>Board status turns Done</b>
     <p>Once the commits are on the release branch, a bot job sets the board status to Done, usually within the hour.</p>
-    <div class="spills"><span class="pill ok" title="Step 4 done: the board status on that release&#39;s board is Done">backported</span></div></li>
+    <div class="spills"><span class="pill ok" title="Step 4 is done. The board status on that release&#39;s board is Done.">backported</span></div></li>
 </ol>
 <details class="legend" id="howDetails"><summary>Details and exceptions</summary>
 <ol class="how">
   <li>After a PR merges into main, the bot (valkeyrie-ops) may comment on it with the release branches it thinks the fix applies to. It looks once a day at PRs merged in the last seven days, comments only when it is highly confident, and adds nothing to a board itself.</li>
-  <li>A maintainer decides: they add the PR to that release's project board with Status "To be backported". That board status is the only thing the automated sweep acts on. A maintainer can also backport one PR to one branch at once with the bot's <code>manual-backport.yml</code> workflow (it needs write access to valkey-ci-agent).</li>
+  <li>A maintainer decides. They add the PR to that release's project board with Status "To be backported". That board status is the only thing the automated sweep acts on. A maintainer can also backport one PR to one branch at once with the bot's <code>manual-backport.yml</code> workflow, which needs write access to valkey-ci-agent.</li>
   <li>The bot cherry-picks marked PRs onto <code>agent/backport/sweep/&lt;release&gt;</code> and opens or updates one "[backport] Backport sweep for &lt;release&gt;" PR into the release branch. It runs daily and from a poller that starts a new sweep only when none is open for that release. The sweep PR's body lists what was Applied, Skipped or Needs attention. A maintainer reviews and merges it.</li>
   <li>Once the PR's commits are on the release branch, a bot job changes its board status from "To be backported" to "Done", usually within the hour. It checks the branch itself, so a backport cherry-picked by hand or made with the manual workflow turns Done too.</li>
 </ol>
@@ -47,22 +47,22 @@
 <p class="sub" id="unfinSub"></p>
 <p class="sub" id="totals"></p>
 <details class="legend"><summary>What do these columns and pills mean?</summary><dl>
-  <dt>Rows</dt><dd>One row per (source PR, release) pair that the bot's eligibility comment names, that is on that release's board with board status "To be backported", or that a sweep PR lists, in that release's table. All releases has one row per source PR. Board status Done alone does not add a row: the boards also hold PRs that were simply part of the release. The bot's comments are read on PRs merged into the default branch in the last <span id="winDays"></span> days and on every older PR that a board or a sweep tracks.</dd>
-  <dt>Release board</dt><dd>Each release branch has a GitHub project board in the valkey-io organisation (<span id="boardLinks"></span>). A PR is on the board when a maintainer added it there; its board status is the value of the board's Status field, such as "To be backported" or "Done".</dd>
+  <dt>Rows</dt><dd><p>Each release's table has one row per (source PR, release) pair. A pair gets a row when the bot's eligibility comment names the release, when the PR is on that release's board with board status "To be backported", or when a sweep PR lists it. All releases has one row per source PR.</p><p>Board status Done alone does not add a row, because the boards also hold PRs that were simply part of the release.</p><p>The bot's comments are read on PRs merged into the default branch in the last <span id="winDays"></span> days, and on every older PR that a board or a sweep tracks.</p></dd>
+  <dt>Release board</dt><dd>Each release branch has a GitHub project board in the valkey-io organisation. The boards are <span id="boardLinks"></span>. A PR is on the board when a maintainer has added it there. Its board status is the value of the board's Status field, such as "To be backported" or "Done".</dd>
   <dt>Merged</dt><dd>Time since the source PR was merged into main, from GitHub's PR data.</dd>
-  <dt>All releases</dt><dd>One column per release, newest first: the PR's state on that release, with the same pill as in that release's table; "backported" in grey when that pair is backported (board status Done); empty when the PR is not tracked for that release.</dd>
-  <dt>suggested</dt><dd>The bot's eligibility comment names this release, and nothing else tracks the pair: no sweep lists it and, when the board was read, the PR is not on the board (without the board the page cannot tell whether it is). It waits on a maintainer to decide and add it to the board, not on the bot. The row stays until the PR is added to the board or a sweep lists it.</dd>
-  <dt>waiting</dt><dd>Its board status is "To be backported" and it is not in an open or merged sweep: it waits on the bot. The tooltip names a closed sweep that listed it, if any.</dd>
+  <dt>All releases</dt><dd>There is one column per release, newest first. Each cell shows the PR's state on that release, with the same pill as in that release's table. It shows "backported" in grey when that pair is backported, which means its board status is Done. It is empty when the PR is not tracked for that release.</dd>
+  <dt>suggested</dt><dd><p>The bot's eligibility comment names this release, and nothing else tracks the pair. No sweep lists it. When the board was read, the PR is not on the board. When the board was not read, the page cannot tell whether it is.</p><p>It waits on a maintainer to decide and add it to the board, not on the bot. The row stays until the PR is added to the board or a sweep lists it.</p></dd>
+  <dt>waiting</dt><dd>Its board status is "To be backported" and it is not in an open or merged sweep. It waits on the bot. If a closed sweep listed it, the tooltip names that sweep.</dd>
   <dt>source not merged</dt><dd>Its board status is "To be backported", but GitHub reports the source PR as open or closed without merging. The bot cherry-picks merged PRs only, so it will not move until the PR merges or the board status changes.</dd>
-  <dt>not marked</dt><dd>It is on the board with some other board status (the tooltip names it), and nothing else below applies.</dd>
-  <dt>in open sweep #N</dt><dd>Listed under "Applied" in open sweep PR #N: the cherry-pick is on the sweep branch and waits for that PR to merge.</dd>
-  <dt>sweep merged</dt><dd>Listed under "Applied" in a merged sweep, and its board status is not Done, it is not on this board, or the board was not read. The bot's Done step changes a board status of "To be backported" to Done within about an hour; a PR that is not on the board stays here until it is on the board with board status Done.</dd>
-  <dt>needs attention</dt><dd>Listed under "Needs attention" in a sweep body: the bot could not apply it (for example a conflict it could not resolve, or a failed build). The tooltip has the bot's outcome and reason. Next: a maintainer backports it by hand or with the bot's manual-backport.yml workflow; once the commits are on the release branch, the bot's hourly job changes a board status of "To be backported" to Done.</dd>
-  <dt>skipped</dt><dd>Listed under "Skipped" in a sweep body: the cherry-pick makes no change on this branch, so the bot made no commit.</dd>
-  <dt>reverted</dt><dd>It went in with a merged sweep that a merged "Revert" PR later reverted, and the board status is not Done or the board was not read. Next: a maintainer decides whether it should still go to this branch and, if so, backports it again by hand or with manual-backport.yml.</dd>
-  <dt>sweep closed</dt><dd>Its only listing under "Applied" is in a sweep PR closed without merging, and the board status is not Done or the board was not read. Next: a maintainer decides; to backport it, they set its board status to "To be backported" (the next sweep picks it up) or backport it by hand or with manual-backport.yml.</dd>
-  <dt>backported</dt><dd>Its board status on that release's board is Done: not in these tables (see Recently backported). This is the page's one test for "backported", so a pair of a release whose board was not read is never called backported and stays in these tables whatever its board status.</dd>
-  <dt>Durations</dt><dd>Exact time from the event to the page's generation time (the "Generated" line), cut down to whole hours under a day ("4h", "&lt;1h"), then whole days ("12d").</dd>
+  <dt>not marked</dt><dd>It is on the board with some other board status, which the tooltip names. No merged sweep lists it under "Applied", and no open sweep lists it at all.</dd>
+  <dt>in open sweep #N</dt><dd>It is listed under "Applied" in open sweep PR #N. The cherry-pick is on the sweep branch and waits for that PR to merge.</dd>
+  <dt>sweep merged</dt><dd><p>It is listed under "Applied" in a merged sweep. Its board status is not Done, or it is not on this board, or the board was not read.</p><p>The bot's Done step changes a board status of "To be backported" to Done within about an hour. A PR that is not on the board stays here until it is on the board with board status Done.</p></dd>
+  <dt>needs attention</dt><dd><p>It is listed under "Needs attention" in a sweep body. The bot could not apply it, for example because of a conflict it could not resolve or a failed build. The tooltip has the bot's outcome and reason.</p><p>Next, a maintainer backports it by hand or with the bot's manual-backport.yml workflow. Once the commits are on the release branch, the bot's hourly job changes a board status of "To be backported" to Done.</p></dd>
+  <dt>skipped</dt><dd>It is listed under "Skipped" in a sweep body. The cherry-pick makes no change on this branch, so the bot made no commit.</dd>
+  <dt>reverted</dt><dd><p>It went in with a merged sweep that a merged "Revert" PR later reverted. Its board status is not Done, or the board was not read.</p><p>Next, a maintainer decides whether it should still go to this branch. If so, they backport it again by hand or with manual-backport.yml.</p></dd>
+  <dt>sweep closed</dt><dd><p>Its only listing under "Applied" is in a sweep PR that was closed without merging. Its board status is not Done, or the board was not read.</p><p>Next, a maintainer decides. To backport it, they can set its board status to "To be backported" so the next sweep picks it up. They can also backport it by hand or with manual-backport.yml.</p></dd>
+  <dt>backported</dt><dd><p>Its board status on that release's board is Done. These pairs are not in these tables. See Recently backported.</p><p>This is the page's one test for "backported". So a pair of a release whose board was not read is never called backported, and it stays in these tables whatever its board status.</p></dd>
+  <dt>Durations</dt><dd><p>Every duration on the page is measured from the event to the time the page was generated, shown in the "Generated" line.</p><p>Under a day it is rounded down to whole hours, such as "4h", or "&lt;1h" under an hour. From one day on it is rounded down to whole days, such as "12d".</p></dd>
 </dl></details>
 <div class="filters">
   <input type="search" id="q" aria-label="Filter by number, title or author" placeholder="Filter: #number, title or author">
@@ -118,19 +118,19 @@ const closedListings = r => r.listedIn.filter(x => x.state === "closed").map(x =
 // backported has no pill: its pairs are not in the tables (the All releases table shows them as grey text).
 const STATE = {
   suggested: {cls: "warn", pill: () => "suggested", name: "suggested",
-    tip: r => `The bot's eligibility comment suggests ${r.release}; no sweep lists it` + (r.boardRead ? " and the PR is not on the board" : "")},
+    tip: r => `The bot's eligibility comment suggests ${r.release}. No sweep lists it` + (r.boardRead ? " and the PR is not on the board" : "")},
   waiting: {cls: "warn", pill: () => "waiting", name: "waiting",
-    tip: r => `Board status "${BOARD_MARKED}"; not in an open or merged sweep`
+    tip: r => `Board status "${BOARD_MARKED}" and not in an open or merged sweep`
       + (closedListings(r).length ? ` (listed in closed sweep ${closedListings(r).join(", ")})` : "")},
   "not-merged": {cls: "mute", pill: () => "source not merged", name: "source not merged",
-    tip: r => `Board status "${BOARD_MARKED}", but GitHub reports the source PR as ${(r.sourceState || "?").toLowerCase()}; the bot cherry-picks merged PRs only`},
+    tip: r => `Board status "${BOARD_MARKED}", but GitHub reports the source PR as ${(r.sourceState || "?").toLowerCase()}. The bot cherry-picks merged PRs only`},
   "other-status": {cls: "mute", pill: () => "not marked", name: "not marked",
-    tip: r => `Board status "${r.boardStatus}": not "${BOARD_MARKED}" and not ${BOARD_DONE}`},
+    tip: r => `Board status "${r.boardStatus}", which is neither "${BOARD_MARKED}" nor ${BOARD_DONE}`},
   "open-sweep": {cls: "info", pill: r => `in open sweep #${r.sweep}`, name: "in open sweep",
     tip: r => `Under Applied in open sweep #${r.sweep}` + (r.detail ? `: ${r.detail}` : "")},
   merged: {cls: "info", pill: () => "sweep merged", name: "sweep merged",
     tip: r => `Under Applied in merged sweep #${r.sweep}` + (!r.boardRead ? ""
-      : r.boardStatus ? `; the board status is not ${BOARD_DONE} yet` : `; it is not on this board, so the bot's ${BOARD_DONE} step will not mark it`)},
+      : r.boardStatus ? `. The board status is not ${BOARD_DONE} yet` : `. It is not on this board, so the bot's ${BOARD_DONE} step will not mark it`)},
   attention: {cls: "bad", pill: () => "needs attention", name: "needs attention",
     tip: r => `Under Needs attention in sweep #${r.sweep}: ${r.outcome || "?"}` + (r.detail ? `, ${r.detail}` : "")},
   skipped: {cls: "mute", pill: () => "skipped", name: "skipped",
@@ -228,22 +228,22 @@ function releaseSummary(rel) {
   const line = (v, k, tip, always) => v || always ? `<li title="${esc(tip)}"><b>${v}</b> ${k}</li>` : "";
   const unread = c.project ? UNREAD : "no board is configured for this release";
   return `<ul class="relcounts" aria-label="Release ${esc(rel)} counts">`
-    + (c.boardRead ? line(s.suggested, "suggested, not on the board", "The bot's comment names this release; no sweep lists it and the PR is not on the board")
-      : line(s.suggested, "suggested", `The bot's comment names this release and no sweep lists it; ${unread}`))
-    + (c.boardRead ? line(s.waiting, "waiting", `Board status "${BOARD_MARKED}"; not in an open or merged sweep`, true) : "")
+    + (c.boardRead ? line(s.suggested, "suggested, not on the board", "The bot's comment names this release. No sweep lists it and the PR is not on the board")
+      : line(s.suggested, "suggested", `The bot's comment names this release and no sweep lists it, but ${unread}`))
+    + (c.boardRead ? line(s.waiting, "waiting", `Board status "${BOARD_MARKED}" and not in an open or merged sweep`, true) : "")
     + line(s["not-merged"], "source not merged", `Board status "${BOARD_MARKED}", but the source PR is not merged`)
     + line(s["other-status"], "not marked", "On the board with another board status")
     + line(s["open-sweep"], c.openSweeps.length ? `in open sweep ${c.openSweeps.map(sweepLink).join(", ")}` : "in an open sweep (none open)",
       "Under Applied in the open sweep PR", true)
-    + (c.boardRead ? line(s.merged, "sweep merged, board status not Done", "Under Applied in a merged sweep; the board status is not Done yet, or the PR is not on the board")
-      : line(s.merged, "sweep merged", `Under Applied in a merged sweep; ${unread}`))
-    + line(s.attention, "need attention", "Under Needs attention in a sweep: the bot could not apply it")
-    + line(s.skipped, "skipped", "Under Skipped in a sweep: no change on this branch")
+    + (c.boardRead ? line(s.merged, "sweep merged, board status not Done", "Under Applied in a merged sweep. The board status is not Done yet, or the PR is not on the board")
+      : line(s.merged, "sweep merged", `Under Applied in a merged sweep, but ${unread}`))
+    + line(s.attention, "need attention", "Under Needs attention in a sweep, because the bot could not apply it")
+    + line(s.skipped, "skipped", "Under Skipped in a sweep, because it makes no change on this branch")
     + line(s.reverted, "reverted", "Its merged sweep was reverted")
     + line(s.closed, "sweep closed", "Only in a sweep closed without merging")
     + (c.boardRead ? line(s.backported, "backported (board status Done)", "Its board status on this board is Done")
-      + line(c.recentBackported, `of these, Done in ${DATA.recentDays}d`, `Board status set to Done in the last ${DATA.recentDays} days; part of the line above`)
-      + line(c.closedOnlyBackported, "of these, only in a closed sweep", "The board status is Done, but the only sweeps that listed it were closed without merging; listed in Recently backported whatever its age")
+      + line(c.recentBackported, `of these, Done in ${DATA.recentDays}d`, `Board status set to Done in the last ${DATA.recentDays} days. These are part of the line above`)
+      + line(c.closedOnlyBackported, "of these, only in a closed sweep", "The board status is Done, but the only sweeps that listed it were closed without merging. It is listed in Recently backported whatever its age")
       : `<li title="${esc(c.boardProblem || unread)}"><b>-</b> board not read</li>`)
     + `</ul>`;
 }
@@ -328,8 +328,8 @@ $("recentSub").textContent = anyBoard
   : "Needs the project boards: without them the page cannot tell which pairs are Done.";
 function sweepCell(r) {
   if (r.sweep) return sweepLink(r.sweep);
-  if (r.closedOnly) return `<span class="pill mute" title="${esc(`The only sweep that listed it (${r.closedOnly.map(n => "#" + n).join(", ")}) was closed without merging. The board status is Done; the page does not read the branch, so it cannot say the code is on ${r.release}.`)}">only in closed sweep ${r.closedOnly.map(n => "#" + n).join(", ")}</span>`;
-  return `<span class="mute" title="No merged sweep lists it under Applied; the page does not read the branch, so it cannot say how the change got there">none listed</span>`;
+  if (r.closedOnly) return `<span class="pill mute" title="${esc(`The only sweep that listed it (${r.closedOnly.map(n => "#" + n).join(", ")}) was closed without merging. The board status is Done. The page does not read the branch, so it cannot say the code is on ${r.release}.`)}">only in closed sweep ${r.closedOnly.map(n => "#" + n).join(", ")}</span>`;
+  return `<span class="mute" title="No merged sweep lists it under Applied. The page does not read the branch, so it cannot say how the change got there.">none listed</span>`;
 }
 const recentRow = r => `<tr>${srcCells(r)}<td>${esc(r.release)}</td><td class="num">${dur(since(r.boardStatusAt))}</td><td>${sweepCell(r)}</td></tr>`;
 const shown = DATA.recentShown;
@@ -347,9 +347,9 @@ if (recent.length > shown) {
   label();
 }
 
-$("howNote").innerHTML = `This page reads the bot's comments (step 1), the board status of each PR on each release board (steps 2 and 4: "${BOARD_MARKED}" and ${BOARD_DONE}), and the sweep PRs and their bodies (step 3). `
-  + `"suggested" is step 1 without step 2; "waiting" is step 2 before step 3; "in open sweep", "needs attention" and "skipped" are step 3; "sweep merged" is between steps 3 and 4; "backported" is step 4. `
-  + `"source not merged", "not marked", "reverted" and "sweep closed" fit no step: see the legend under the table heading. `
+$("howNote").innerHTML = `This page reads the bot's comments for step 1. It reads the board status of each PR on each release board for steps 2 and 4, which are "${BOARD_MARKED}" and ${BOARD_DONE}. It reads the sweep PRs and their bodies for step 3. `
+  + `"suggested" is step 1 without step 2. "waiting" is step 2 before step 3. "in open sweep", "needs attention" and "skipped" are step 3. "sweep merged" is between steps 3 and 4. "backported" is step 4. `
+  + `"source not merged", "not marked", "reverted" and "sweep closed" fit no step. The legend under the table heading explains them. `
   + `A backport made with the manual workflow is seen only through its board status. The page does not read the release branches, so a board status set to Done by hand counts as backported too. `
   + `This process is new and may change. Last checked ${esc(DATA.processChecked)} against the bot's <a href="https://github.com/valkey-io/valkey-ci-agent/blob/main/docs/backport.md">docs/backport.md</a> and <a href="${esc(REPO)}/blob/main/BACKPORTING.md">BACKPORTING.md</a>.`;
 

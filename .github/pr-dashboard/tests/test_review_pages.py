@@ -165,7 +165,7 @@ const p = {json.dumps(p)}, rows = {json.dumps(rows)};
 console.log(JSON.stringify([theirReviewCell(rows[1]), theirReviewCell(rows[2]), reviewerCell(p), prCells(p).stage]));""")
         star = re.findall(r'<span class="star" role="img" aria-label="([^"]*)" title="([^"]*)">\u2605</span>', got[0])
         self.assertEqual(star, [("new author activity since this review",
-                                 "author commented 2h ago, after this review; also pushed 5h ago")])
+                                 "The author commented 2h ago, after this review. They also pushed 5h ago.")])
         # The pill and its star stay on one line.
         self.assertRegex(got[0], r'^<td><span class="nowrap"><span class="pill info"[^>]*>commented</span><span class="star"')
         self.assertNotIn("star", got[1])
@@ -245,8 +245,8 @@ class StatusColumnTest(unittest.TestCase):
         # One turn pill, then the tags in display order (maintainer first) whatever order the data lists them in.
         self.assertEqual([(c, t) for c, _, t in pills], [("ok", "Waiting on merge"), ("ok", "\u2713 maintainer"),
                                                          ("ok", "\u2713 first pass")])
-        self.assertEqual(pills[1][1], "Current approval (maintainer pool): mt1 approved 2d ago. No commits since, apart from merge commits (such as merging the base branch in).")
-        self.assertEqual(pills[2][1], "Current approval (first-pass pool): fp1 approved 4h ago. No commits since, apart from merge commits (such as merging the base branch in).")
+        self.assertEqual(pills[1][1], "mt1 approved 2d ago. No commits other than merge commits came since, so this approval from the maintainer pool still counts.")
+        self.assertEqual(pills[2][1], "fp1 approved 4h ago. No commits other than merge commits came since, so this approval from the first-pass pool still counts.")
         self.assertEqual(got[0].count('class="pill'), 3)  # the stale fp2 approval gives no tag
         self.assertEqual(re.findall(r">([^<]*)</span>", got[1]), ["Needs first review"])
 
@@ -256,10 +256,10 @@ class StatusColumnTest(unittest.TestCase):
                       "Not reviewed yet", "What do these columns mean?", "assigned manually", "not after their latest review",
                       "unsuccessful checks", ", re-requested", "not requested now", "requested, date unknown",
                       "&lt;login&gt;'s review", "<dt>Durations</dt>", "<dt>Other reviewers</dt>",
-                      '<dt>Durations</dt><dd>Every age, idle time, wait and "N ago" on the page is the exact time since the event as of the page\'s generation time (the "Generated" line), cut down to whole hours under a day ("4h", "&lt;1h" under an hour), then whole days ("1d", "120d").</dd>',
+                      '<dt>Durations</dt><dd><p>Every age, idle time, wait and "N ago" on the page is measured from the event to the time the page was generated, shown in the "Generated" line.</p><p>Under a day it is rounded down to whole hours, such as "4h", or "&lt;1h" under an hour. From one day on it is rounded down to whole days, such as "1d" or "120d".</p></dd>',
                       # Ends at </p>: the owner removed the hover note and wants nothing in its place (the legend explains each hover).
                       "plus their own review and the other reviewers.</p>",
-                      "over awaiting, requested-now, non-draft PRs with a known date.",
+                      "Oldest and median are taken over awaiting PRs that are requested now, are not drafts and have a known date.",
                       "GitHub reports the head commit's check rollup as successful", "CI needs action",
                       "<h3>PRs by whose turn</h3>", "Each open PR has exactly one turn", "<dt>Status</dt>",
                       '<button type="button">Status</button>', "No current approval", "Any turn"):
@@ -267,20 +267,36 @@ class StatusColumnTest(unittest.TestCase):
 
     def test_pages_say_plain_comments_are_not_feedback(self):
         js = read_src("shared.js")
-        tips = re.search(r"const STAGE_TIP = \{(.*?)\n\};", js, re.S).group(1)
-        for key in ("first", "merge", "author"):
-            line = re.search(rf"^  {key}: (.*)$", tips, re.M).group(1)
-            self.assertIn("plain PR comments do not count as feedback or as a review", line, key)
-        self.assertIn("GitHub review", re.search(r"^  first: (.*)$", tips, re.M).group(1))
-        self.assertIn("needs first review (no human GitHub review, non-draft; PR comments not read)", js)
-        self.assertIn("plain PR comments do not count as feedback or as a review, though the author's own comment still counts as their answer", read_src("reviewers.html"))
-        self.assertEqual(read_src("authors.html").count("plain PR comments do not count as feedback or as a review"), 3)
+        self.assertIn("needs first review (non-draft)", js)
         for page in ("shared.js", "reviewers.html", "authors.html"):
-            self.assertNotIn("plain PR comments are not read", read_src(page), page)
+            self.assertNotIn("plain PR comments", read_src(page), page)
         # The rule itself is in one place.
         src = read_src("generate.py", "generator")
         self.assertEqual(src.count('("Commented", "Changes requested")'), 1)
         self.assertIn("feedback = feedback_times(reviewers, latest)", src)
+
+    def test_status_tips_are_short(self):
+        """The status hovers give only the reason: no "acts next", no semicolon, one short sentence."""
+        tips = re.search(r"const STAGE_TIP = \{(.*?)\n\};", read_src("shared.js"), re.S).group(1)
+        lines = re.findall(r'^  \w+: "(.*)",$', tips, re.M)
+        self.assertEqual(len(lines), len(g.STAGES))
+        for tip in lines:
+            self.assertNotRegex(tip, r"acts? next|;", tip)
+            self.assertEqual(tip.count(". "), 0, tip)
+
+    @needs_node
+    def test_status_legend_is_shared_and_says_the_comments_rule_once(self):
+        """Review Tracking and Author View render the same Status entry (STATUS_LEGEND), and each legend states the
+        plain-comments rule exactly once, in that entry."""
+        rule = "A plain comment on the PR does not count as a review."
+        got = {}
+        for page in ("reviewers.html", "authors.html"):
+            static = re.search(r'<details class="legend">.*?</details>', read_src(page), re.S).group(0)
+            self.assertIn('<dt>Status</dt><dd id="statusLegend"></dd>', static, page)
+            got[page] = run_page(page, site_data(), "console.log(JSON.stringify(FAKE.els.statusLegend.innerHTML));")
+            self.assertEqual((static + got[page]).count(rule), 1, page)
+        self.assertEqual(got["reviewers.html"], got["authors.html"])
+        self.assertIn("<b>Waiting on merge</b> means", got["reviewers.html"])
 
     @needs_node
     def test_turn_cards_in_rule_order(self):
@@ -399,7 +415,7 @@ console.log(JSON.stringify(out));"""
         self.assertIn("".join(shared[:4]) + "<td>", alice_rows[0])
         self.assertIn("</td>" + "".join(shared[4:]) + "</tr>", alice_rows[0])
         self.assertNotIn("https://github.com/alice", rows[0].split("<tbody>")[1])  # no Author cell
-        for want in ("fp1: changes requested", "CI failing", "merge conflict", '<span class="pill info" title="The author answered'):
+        for want in ("fp1: changes requested", "CI failing", "merge conflict", '<span class="pill info" title="The author responded to feedback'):
             self.assertIn(want, alice_rows[2])
         # A user links to their PRs on GitHub and their profile; the bot gets neither, as in the Author column.
         self.assertIn("author%3Aalice", rows[0])
@@ -436,8 +452,8 @@ console.log(JSON.stringify(out));"""
         for label in ("<dt>Open PRs</dt>", "<dt>Waiting on author</dt>", "<dt>Waiting on reviewer</dt>",
                       "<dt>Needs first review</dt>", "<dt>Waiting on merge</dt>", "<dt>Drafts</dt>", "<dt>Failing / conflicted</dt>",
                       "<dt>Overlaps</dt>", "<dt>Oldest / median age</dt>", "<dt>Expanded rows</dt>", "<dt>Durations</dt>",
-                      "<dt>Bots</dt>", "<dt>Status</dt>", "a PR with both counts once",
-                      "they never overlap and add up to Open PRs. Failing / conflicted can overlap any of them, drafts included."):
+                      "<dt>Bots</dt>", "<dt>Status</dt>", "A PR with both counts once",
+                      "They never overlap and add up to Open PRs. Failing / conflicted can overlap any of them, drafts included."):
             assert_page_says(self, src, label)
 
     def test_sort_buttons_stay_on_narrow_screens(self):
@@ -457,8 +473,8 @@ console.log(JSON.stringify(out));"""
 
     def test_authors_legend_says_bots_are_left_out(self):
         src = read_src("authors.html")
-        self.assertIn("<dt>Reviewers</dt><dd>Every human reviewer of the PR", src)
-        self.assertIn("bot and AI reviewers are left out", src)
+        self.assertIn("<dt>Reviewers</dt><dd><p>Every human reviewer of the PR", src)
+        self.assertIn("Bot and AI reviewers are left out", src)
 
 
 class HomeTest(unittest.TestCase):

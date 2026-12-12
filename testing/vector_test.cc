@@ -3751,12 +3751,12 @@ TEST_F(VectorIndexTest, HnswHandlesEmptyNeighborLists) {
   algo.addPoint(std::move(entry), 0, 2);
   auto *links = algo.get_linklist_at_level(0, 0);
   algo.setListCount(links, 0);
-  reinterpret_cast<hnswlib::tableint *>(links + 1)[0] = algo.max_elements_;
+  reinterpret_cast<hnswlib::tableint *>(links + 1)[0] = algo.getMaxElements();
   EXPECT_NO_THROW(algo.searchBaseLayer(0, point, 0));
   algo.addPoint(std::move(point), 1, 1);
   links = algo.get_linklist_at_level(0, 2);
   algo.setListCount(links, 0);
-  reinterpret_cast<hnswlib::tableint *>(links + 1)[0] = algo.max_elements_;
+  reinterpret_cast<hnswlib::tableint *>(links + 1)[0] = algo.getMaxElements();
   EXPECT_NO_THROW(algo.updatePoint(std::move(update), 1, 1.0));
 }
 
@@ -4664,6 +4664,110 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
     }
   }
   EXPECT_EQ(stale, 0);
+}
+
+// Regression test for 3-thread ABBA deadlock between VectorBase::ToProto(),
+// VectorBase::IsVectorUnchanged() (via ModifyRecord), and
+// VectorHNSW::ResizeIfFull() (via AddRecord), plus concurrent atomic reads of
+// hnswlib::HierarchicalNSW::max_elements_ via GetCapacity().
+TEST_F(VectorIndexTest, HnswConcurrentToProtoAndResizeNoDeadlock) {
+  constexpr int kDim = 4;
+  constexpr int kInitialCap = 10;
+  constexpr uint32_t kSmallBlockSize = 16;
+  constexpr int kAddedKeys = 160;
+  constexpr int kModifyIters = 400;
+
+  const uint32_t orig_block_size = ValkeySearch::Instance().GetHNSWBlockSize();
+  ASSERT_TRUE(ValkeySearch::Instance().SetHNSWBlockSize(kSmallBlockSize).ok());
+  absl::Cleanup restore_block_size = [orig_block_size]() {
+    EXPECT_TRUE(
+        ValkeySearch::Instance().SetHNSWBlockSize(orig_block_size).ok());
+  };
+
+  auto index = VectorHNSW<float>::Create(
+      CreateHNSWVectorIndexProto(kDim, data_model::DISTANCE_METRIC_L2,
+                                 kInitialCap, kM, kEFConstruction, kEFRuntime),
+      attribute_identifier, attribute_data_type, 0);
+  ASSERT_TRUE(index.ok());
+
+  auto vectors = DeterministicallyGenerateVectors(
+      kInitialCap + kAddedKeys + kInitialCap, kDim, 10.0);
+  auto attr = StringInternStore::Intern(attribute_identifier);
+  std::vector<InternedStringPtr> seed_keys;
+  seed_keys.reserve(kInitialCap);
+  for (int i = 0; i < kInitialCap; ++i) {
+    auto key = IndexToKey(i);
+    seed_keys.push_back(key);
+    ASSERT_TRUE((*index)
+                    ->AddRecord(key, testing_infra::MakeVectorAttributeData(
+                                         key, attr, VectorToStr(vectors[i])))
+                    .ok());
+  }
+
+  std::atomic<bool> writers_done{false};
+  std::atomic<int> failures{0};
+
+  // Thread 1 (simulating main thread): ToProto() + GetCapacity() continuously.
+  std::thread to_proto_thread([&]() {
+    size_t prev_cap = kInitialCap;
+    while (!writers_done.load(std::memory_order_relaxed)) {
+      const size_t cap = (*index)->GetCapacity();
+      if (cap < prev_cap) {
+        ++failures;
+      }
+      prev_cap = cap;
+      auto proto = (*index)->ToProto();
+      if (!proto || !proto->has_vector_index() ||
+          !proto->vector_index().has_hnsw_algorithm() ||
+          proto->vector_index().initial_cap() < kInitialCap ||
+          proto->vector_index().hnsw_algorithm().m() != kM ||
+          proto->vector_index().hnsw_algorithm().ef_construction() !=
+              kEFConstruction ||
+          proto->vector_index().hnsw_algorithm().ef_runtime() != kEFRuntime) {
+        ++failures;
+      }
+    }
+  });
+
+  // Thread 2 (writer): ModifyRecord() -> IsVectorUnchanged() (resize_mutex_ R
+  // -> key_to_metadata_mutex_ W).
+  std::thread modify_thread([&]() {
+    for (int iter = 0; iter < kModifyIters; ++iter) {
+      const int idx = iter % kInitialCap;
+      const auto &vec =
+          vectors[(iter & 1) ? idx : (kInitialCap + kAddedKeys + idx)];
+      if (!(*index)
+               ->ModifyRecord(seed_keys[idx],
+                              testing_infra::MakeVectorAttributeData(
+                                  seed_keys[idx], attr, VectorToStr(vec)))
+               .ok()) {
+        ++failures;
+      }
+    }
+  });
+
+  // Thread 3 (writer): AddRecord() -> ResizeIfFull() (resize_mutex_ W).
+  std::thread add_thread([&]() {
+    for (int i = 0; i < kAddedKeys; ++i) {
+      auto key = IndexToKey(kInitialCap + i);
+      if (!(*index)
+               ->AddRecord(
+                   key, testing_infra::MakeVectorAttributeData(
+                            key, attr, VectorToStr(vectors[kInitialCap + i])))
+               .ok()) {
+        ++failures;
+      }
+    }
+  });
+
+  modify_thread.join();
+  add_thread.join();
+  writers_done.store(true, std::memory_order_relaxed);
+  to_proto_thread.join();
+
+  EXPECT_EQ(failures.load(), 0);
+  EXPECT_GE((*index)->GetCapacity(),
+            static_cast<size_t>(kInitialCap + kAddedKeys));
 }
 
 }  // namespace

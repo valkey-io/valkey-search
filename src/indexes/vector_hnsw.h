@@ -131,7 +131,7 @@ class VectorHNSW : public VectorType<T> {
   }
 
   size_t GetCapacity() const override ABSL_NO_THREAD_SAFETY_ANALYSIS {
-    return algo_->max_elements_;
+    return algo_->getMaxElements();
   }
   // Reading immutable index parameters does not require a mutex. Bypassing
   // thread-safety analysis because while the pointer algo_ is guarded to

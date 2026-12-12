@@ -122,10 +122,12 @@ input[type=search] { width: 280px; }
 .legend { margin: 4px 0 12px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; }
 .legend summary { cursor: pointer; font-weight: 600; }
 .legend summary:focus-visible { outline: 2px solid var(--link); }
-.legend dl { margin: 6px 0 2px; display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; }
-.legend dt { font-weight: 600; }
-.legend dd { margin: 0; color: var(--muted); }
-.legend dd p { margin: 0 0 4px; }
+/* One entry per row with a line between entries, and a capped width so long entries stay readable on wide screens. */
+.legend dl { margin: 8px 4px 0; display: grid; grid-template-columns: max-content 1fr; max-width: 1100px; }
+.legend dt, .legend dd { margin: 0; padding: 10px 0; border-top: 1px solid var(--line); }
+.legend dt { font-weight: 600; padding-right: 24px; }
+.legend dd { line-height: 1.55; }
+.legend dd p { margin: 0 0 8px; }
 .legend dd p:last-child { margin-bottom: 0; }
 .poolhdr { margin: 14px 0 4px; font-weight: 600; color: var(--muted); }
 /* Backport Tracking: the four steps of "How backporting works", the release summaries, the tables' headings,
@@ -175,7 +177,8 @@ footer { margin-top: 32px; color: var(--muted); font-size: 12px; }
   .stat .lbl { position: static; width: auto; height: auto; clip: auto; color: var(--muted); font-size: 11px; order: 2; }
   input[type=search] { width: 100%; }
   .legend dl { grid-template-columns: 1fr; }
-  .legend dd { margin-bottom: 4px; }
+  .legend dt { padding: 10px 0 2px; }
+  .legend dd { padding-top: 0; border-top: 0; }  /* the line stays above the term, which sits over its text */
   .pr-title { min-width: 0; }
   .count { margin-left: 0; }
 }

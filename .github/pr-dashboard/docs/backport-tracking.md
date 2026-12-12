@@ -39,8 +39,8 @@ boards are `BOARDS` (1.0 = project 36, 1.1 = 34, 1.2 = 58, 1.3 = 69), taken from
 - **Eligibility comments**: a search for PRs merged into the default branch in the last 120 days
   (`WINDOW_DAYS`), as the bot itself finds PRs, plus every older PR a board or a sweep tracks. A comment
   counts only when the bot wrote it (`is_bot_author()`) and it starts with `ELIGIBILITY_MARKER`.
-- **Sweep PRs**: a title search, kept when the head is `agent/backport/sweep/<base>`, the author's login
-  starts with `BOT_LOGIN` and the title starts with `SWEEP_TITLE` (`release_of()`). `parse_sweep_body()` reads
+- **Sweep PRs**: a title search, kept when the head is `agent/backport/sweep/<base>`, the author is the bot
+  (`is_bot_author()`) and the title starts with `SWEEP_TITLE` (`release_of()`). `parse_sweep_body()` reads
   the three tables of the body.
 - **Reverts**: merged PRs from `revert-<N>-agent/backport/sweep/<base>` where N is a sweep into that base.
 - **Project boards** (optional): every item of each board that is a PR of `TARGET_REPO`, with its board

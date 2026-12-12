@@ -271,8 +271,7 @@ def suggestions(prs, releases=None):
 def release_of(pr):
     """Release branch of a sweep PR, or None when it is not a bot sweep into its own release."""
     head, base = pr.get("headRefName") or "", pr.get("baseRefName") or ""
-    login = ((pr.get("author") or {}).get("login") or "").lower()
-    if head.startswith(SWEEP_HEAD) and head[len(SWEEP_HEAD):] == base and login.startswith(BOT_LOGIN) \
+    if head.startswith(SWEEP_HEAD) and head[len(SWEEP_HEAD):] == base and is_bot_author(pr.get("author")) \
             and (pr.get("title") or "").startswith(SWEEP_TITLE):
         return base
     return None

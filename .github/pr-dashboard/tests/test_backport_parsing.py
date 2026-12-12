@@ -91,10 +91,12 @@ class SweepPrTest(unittest.TestCase):
 
     def test_release_of(self):
         pr = {"headRefName": "agent/backport/sweep/1.3", "baseRefName": "1.3",
-              "author": {"login": "valkeyrie-ops"}, "title": "[backport] Backport sweep for 1.3"}
+              "author": {"__typename": "Bot", "login": "valkeyrie-ops"}, "title": "[backport] Backport sweep for 1.3"}
         self.assertEqual(bp.release_of(pr), "1.3")
         # A person's fix PR into the sweep branch is not a sweep.
         self.assertIsNone(bp.release_of(pr | {"author": {"login": "someone"}}))
+        # A person whose login starts with the bot's is not the bot.
+        self.assertIsNone(bp.release_of(pr | {"author": {"__typename": "User", "login": "valkeyrie-ops-contributor"}}))
         self.assertIsNone(bp.release_of(pr | {"baseRefName": "agent/backport/sweep/1.3"}))
         self.assertIsNone(bp.release_of(pr | {"title": "Revert \"[backport] Backport sweep for 1.3\""}))
 

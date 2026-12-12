@@ -56,6 +56,18 @@ class BackportPageTest(unittest.TestCase):
             self.assertIs(backports_page(d, "console.log(JSON.stringify(FAKE.els.poolsNote.hidden));"), not missing)
 
     @needs_node
+    def test_counted_sentences_read_right_for_one_and_several(self):
+        """The fix PR line and the closed-sweep pill are worded to fit one item as well as several."""
+        d = bp.build(raw_fixture(), NOW, fetch=fake_fetch)
+        self.assertEqual(len(d["sweepFixes"]), 1)
+        fixes = backports_page(d, "console.log(JSON.stringify(FAKE.els.fixes.innerHTML));")
+        self.assertTrue(fixes.startswith("A fix PR that targets a sweep branch is not a backport"), fixes)
+        row = dict(d["rows"][0], sweep=None)
+        for closed, want in (([52], "only in closed sweep #52"), ([52, 53], "only in closed sweeps #52, #53")):
+            cell = backports_page(d, f"console.log(JSON.stringify(sweepCell({json.dumps(dict(row, closedOnly=closed))})));")
+            self.assertIn(f">{want}</span>", cell)
+
+    @needs_node
     def test_release_summaries_and_notes(self):
         """Run the page's scripts (shared.js, then its own) in node against a fake DOM and read the cards and notes."""
         raw = raw_fixture()

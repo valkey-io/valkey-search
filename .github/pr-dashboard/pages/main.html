@@ -65,7 +65,7 @@ const bpNums = !BS ? null : [
   [bpNumber[0], bpNumber[1], bpNumber[2]],
   [BS.suggested, BS.boardsRead ? "suggested, waiting on a maintainer" : "suggested",
    BS.boardsRead ? "Pairs in state suggested. The bot's comment names the release, no sweep lists it, and the page found no board status for the PR"
-     : "Pairs in state suggested. The bot's comment names the release and no sweep lists it. Where a board was not read, the page cannot say whether the PR is on it"],
+     : "Pairs in state suggested. The bot's comment names the release and no sweep lists it. Where a board was not read, the page cannot say whether the PR has a board status"],
   [BS.openSweeps, BS.openSweeps === 1 ? "open sweep PR" : "open sweep PRs", ""],
 ];
 const authorNums = [[DATA.authors.length, "authors with open PRs", "Every author with an open PR, bots included"],

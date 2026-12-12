@@ -93,7 +93,7 @@ function authorHtml(a) {
       ${stat("oldest", dur(a.oldestAgeSeconds))}
       ${stat("median age", dur(a.medianAgeSeconds))}
     </summary><div class="inner">
-      <p>${gh}${nPRs(a.open).replace(/ /, " open ")} by ${person(a.login, a.kind)}, ${a.failing} failing CI, ${a.conflicts} with a merge conflict</p>
+      <p>${gh}${nPRs(a.open).replace(/ /, " open ")} by ${person(a.login, a.kind)}. ${a.failing} failing CI, ${a.conflicts} with a merge conflict.</p>
       <div class="wrap"><table class="ptable" aria-label="${esc(a.login)}'s PRs"><thead><tr>${AUTHOR_HEAD.map(h => `<th${NUM_HEAD.has(h) ? ' class="num"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>
     </div></details>`;
 }

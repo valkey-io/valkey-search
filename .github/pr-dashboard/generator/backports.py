@@ -687,7 +687,7 @@ def open_sweep_rows(sweeps, fix_keys, fetch, token, owner, repo, now):
     out = []
     for num in sorted(open_nums):
         sw = by_num[num]
-        p = generate.shape(nodes[num], set(fp), set(mt), now)
+        p = generate.shape(nodes[num], set(fp), set(mt), now, pools_known=pools is not None)
         p["url"] = https(p.get("url")) or sw["url"]
         p["release"] = sw["release"]
         applied = [r["number"] for r in sw["rows"]["applied"]]

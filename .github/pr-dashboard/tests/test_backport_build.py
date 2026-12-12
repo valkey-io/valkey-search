@@ -1,10 +1,11 @@
 """backports.fetch_raw() and build(): what is read from GitHub, and the page data built from it."""
 
 import unittest
+from unittest import mock
 
 from helpers import (  # noqa: E402  (helpers puts the generators on sys.path)
-    BOT, EL, ELIG, NO_BOARDS_WARNING, NOW, TEST_BOARDS, FakeApi, boards_patch, card, comments_node, fake_fetch,
-    raw_fixture, warnings_printed,
+    BOT, EL, ELIG, NO_BOARDS_WARNING, NOW, TEST_BOARDS, FakeApi, auto_comment, boards_patch, card, comments_node,
+    fake_fetch, node, raw_fixture, review, user, warnings_printed,
 )
 import backports as bp  # noqa: E402
 import generate  # noqa: E402
@@ -118,6 +119,28 @@ class BuildTest(unittest.TestCase):
                            ("recentCommits: commits(last:", generate.COMMITS_READ),
                            ("timelineItems(itemTypes:[REVIEW_REQUESTED_EVENT], last:", generate.EVENTS_MAX)):
             self.assertIn(f"{conn}{size})", f)
+
+    def test_open_sweep_rows_use_the_pools_fallback(self):
+        """Without the pools file, an open sweep row is shaped as the reviewers page shapes it (pools_known=False):
+        a current approval by the auto-assigned maintainer is a plain "reviewer" approval, not a maintainer one."""
+        sweep_node = node(51, author="valkeyrie-ops", comments=[auto_comment(mt="maint")],
+                          reviews=[review(user("maint"), "APPROVED", "2026-11-02T00:00:00Z")])
+
+        def fetch(nums, fields):
+            return {**fake_fetch(nums, fields), **({51: sweep_node} if 51 in nums else {})}
+
+        def row(pools, token="t"):
+            with mock.patch.object(generate, "fetch_pools", lambda *a: pools):
+                d = bp.build(raw_fixture(), NOW, token=token, owner="o", repo="r", fetch=fetch)
+            (p,) = [p for p in d["openSweeps"] if p["number"] == 51]
+            return p["stage"], p["approvals"], [r["approvalTag"] for r in p["reviewers"]]
+
+        self.assertEqual(row(([], ["maint"])), ("merge", ["maintainer"], ["maintainer"]))
+        fallback = generate.shape(sweep_node, set(), set(), NOW, pools_known=False)
+        want = (fallback["stage"], fallback["approvals"], [r["approvalTag"] for r in fallback["reviewers"]])
+        self.assertEqual(want, ("reviewer", ["reviewer"], ["reviewer"]))
+        self.assertEqual(row(None), want)  # the pools file could not be read
+        self.assertEqual(row(None, token=None), want)  # no token: the pools file is not read at all
 
 
 class FetchTest(unittest.TestCase):

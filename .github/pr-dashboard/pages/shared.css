@@ -166,6 +166,7 @@ footer { margin-top: 32px; color: var(--muted); font-size: 12px; }
   #authorsHead button { display: inline-flex; align-items: center; min-height: 32px; padding: 0 10px;
                         border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
   #authorsHead [aria-sort] button { color: var(--fg); border-color: var(--link); }
+  #authorsHead button::after { white-space: pre; }  /* keep the space before the arrow, as in the wide layout */
   details.person > summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   details.person > summary .who { grid-column: 1 / -1; }
   .stat { display: flex; flex-direction: column; }

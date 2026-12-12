@@ -91,7 +91,7 @@ function bars(el, entries) {
 }
 bars("stages", STAGE_ORDER.map(k => [STAGE_LABEL[k], SUMMARY.stages[k], STAGE_CLASS[k] === "mute" ? "muted" : STAGE_CLASS[k]]));
 const T = SUMMARY.approvalTags;
-$("stageNote").textContent = `Each open PR has exactly one status. The statuses add up to ${STAGE_ORDER.reduce((a, k) => a + SUMMARY.stages[k], 0)}. `
+$("stageNote").textContent = `Each open PR has exactly one status, so the statuses add up to the ${nPRs(STAGE_ORDER.reduce((a, k) => a + SUMMARY.stages[k], 0)).replace(/ /, " open ")}. `
   + `Approval tags come on top of the status, and a PR can have more than one. `
   + `The tag counts are ${andList(TAG_ORDER.map(k => `${TAG_LABEL[k]} ${T[k]}`))}. ${nPRsHave(SUMMARY.approvalTagsMaintainerAndOther)} \u2713 maintainer and another tag.`;
 // Idle: one stacked bar of non-overlapping ranges, then one labelled row per range.

@@ -254,7 +254,7 @@ class StatusColumnTest(unittest.TestCase):
     def test_template_labels(self):
         page = reviewers_src()
         for label in ("CI passing", "CI failing", "CI running", "no CI", "merge conflict", "merge check pending",
-                      "Not reviewed yet", "What do these columns mean?", "assigned manually", "not after their latest review",
+                      "Not reviewed yet", "<summary>Legend</summary>", "assigned manually", "not after their latest review",
                       "unsuccessful checks", ", re-requested", "not requested now", "requested, date unknown",
                       "&lt;login&gt;'s review", "<dt>Durations</dt>", "<dt>Other reviewers</dt>",
                       '<dt>Durations</dt><dd><p>Every age, idle time, wait and "N ago" on the page is measured from the event to the time the page was generated, shown in the "Generated" line.</p><p>Under a day it is rounded down to whole hours, such as "4h", or "&lt;1h" under an hour. From one day on it is rounded down to whole days, such as "1d" or "120d".</p></dd>',

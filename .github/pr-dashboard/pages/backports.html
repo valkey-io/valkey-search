@@ -31,22 +31,22 @@
     <p>Once the commits are on the release branch, a bot job sets the board status to Done, usually within the hour.</p>
     <div class="spills"><span class="pill ok" title="Step 4 is done. The board status on that release&#39;s board is Done.">backported</span></div></li>
 </ol>
-<details class="legend" id="howDetails"><summary>Details and exceptions</summary>
-<ol class="how">
-  <li>After a PR merges into main, the bot (valkeyrie-ops) may comment on it with the release branches it thinks the fix applies to. It looks once a day at PRs merged in the last seven days, comments only when it is highly confident, and adds nothing to a board itself.</li>
-  <li>A maintainer decides. They add the PR to that release's project board with Status "To be backported". That board status is the only thing the automated sweep acts on. A maintainer can also backport one PR to one branch at once with the bot's <code>manual-backport.yml</code> workflow, which needs write access to valkey-ci-agent.</li>
-  <li>The bot cherry-picks marked PRs onto <code>agent/backport/sweep/&lt;release&gt;</code> and opens or updates one "[backport] Backport sweep for &lt;release&gt;" PR into the release branch. It runs daily and from a poller that starts a new sweep only when none is open for that release. The sweep PR's body lists what was Applied, Skipped or Needs attention. A maintainer reviews and merges it.</li>
-  <li>Once the PR's commits are on the release branch, a bot job changes its board status from "To be backported" to "Done", usually within the hour. It checks the branch itself, so a backport cherry-picked by hand or made with the manual workflow turns Done too.</li>
-</ol>
-<p class="sub" id="boardsWhat"></p>
-<p class="sub" id="howNote"></p>
-</details>
+<details class="legend" id="howDetails"><summary>Details and exceptions</summary><dl>
+  <dt>1. Bot suggests</dt><dd>After a PR merges into main, the bot (valkeyrie-ops) may comment on it with the release branches it thinks the fix applies to. It looks once a day at PRs merged in the last seven days, comments only when it is highly confident, and adds nothing to a board itself.</dd>
+  <dt>2. Maintainer marks it</dt><dd><p>A maintainer decides. They add the PR to that release's project board with Status "To be backported". That board status is the only thing the automated sweep acts on.</p><p>A maintainer can also backport one PR to one branch at once with the bot's <code>manual-backport.yml</code> workflow, which needs write access to valkey-ci-agent.</p></dd>
+  <dt>3. Bot opens a sweep PR</dt><dd><p>The bot cherry-picks marked PRs onto <code>agent/backport/sweep/&lt;release&gt;</code> and opens or updates one "[backport] Backport sweep for &lt;release&gt;" PR into the release branch. It runs daily and from a poller that starts a new sweep only when none is open for that release.</p><p>The sweep PR's body lists what was Applied, Skipped or Needs attention. A maintainer reviews and merges it.</p></dd>
+  <dt>4. Board status turns Done</dt><dd>Once the PR's commits are on the release branch, a bot job changes its board status from "To be backported" to "Done", usually within the hour. It checks the branch itself, so a backport cherry-picked by hand or made with the manual workflow turns Done too.</dd>
+  <dt>Release boards</dt><dd id="boardsWhat"></dd>
+  <dt>What this page reads</dt><dd id="howReads"></dd>
+  <dt>States and steps</dt><dd id="howStates"></dd>
+  <dt>Limits</dt><dd id="howNote"></dd>
+</dl></details>
 </section>
 
 <h2 id="unfinTitle">Not backported yet (board status not Done)</h2>
 <p class="sub" id="unfinSub"></p>
 <p class="sub" id="totals"></p>
-<details class="legend"><summary>What do these columns and pills mean?</summary><dl>
+<details class="legend"><summary>Legend</summary><dl>
   <dt>Rows</dt><dd><p>Each release's table has one row per (source PR, release) pair. A pair gets a row when the bot's eligibility comment names the release, when the PR is on that release's board with board status "To be backported", or when a sweep PR lists it. All releases has one row per source PR.</p><p>Board status Done alone does not add a row, because the boards also hold PRs that were simply part of the release.</p><p>The bot's comments are read on PRs merged into the default branch in the last <span id="winDays"></span> days, and on every older PR that a board or a sweep tracks.</p></dd>
   <dt>Release board</dt><dd>Each release branch has a GitHub project board in the valkey-io organisation. The boards are <span id="boardLinks"></span>. A PR is on the board when a maintainer has added it there. Its board status is the value of the board's Status field, such as "To be backported" or "Done".</dd>
   <dt>Merged</dt><dd>Time since the source PR was merged into main, from GitHub's PR data.</dd>
@@ -315,7 +315,7 @@ if (DATA.sweepFixes.length) {
 $("poolsNote").hidden = !DATA.poolsMissing;
 document.querySelector("#open tbody").innerHTML = DATA.openSweeps.length ? DATA.openSweeps.map(p => { const c = prCells(p);
   const extra = [p.attention.length ? `${p.attention.length} need attention` : "", p.skipped.length ? `${p.skipped.length} skipped` : "",
-    p.fixes.length ? `${p.fixes.length} sweep fix PR (${p.fixes.map(sweepLink).join(", ")})` : ""].filter(Boolean).join(", ");
+    p.fixes.length ? `${p.fixes.length} sweep fix PR${p.fixes.length > 1 ? "s" : ""} (${p.fixes.map(sweepLink).join(", ")})` : ""].filter(Boolean).join(", ");
   return `<tr>${c.pr}<td>${esc(p.release)}</td>${c.title}${c.age}${c.idle}<td>${reviewerCell(p)}</td>${c.checks}${c.stage}`
     + `<td class="srcs">${p.applied.length} applied${extra ? `, ${extra}` : ""}</td></tr>`; }).join("")
   : `<tr><td colspan="9" class="mute">No open sweep PRs.</td></tr>`;
@@ -347,13 +347,14 @@ if (recent.length > shown) {
   label();
 }
 
-$("howNote").innerHTML = `This page reads the bot's comments for step 1. It reads the board status of each PR on each release board for steps 2 and 4, which are "${BOARD_MARKED}" and ${BOARD_DONE}. It reads the sweep PRs and their bodies for step 3. `
-  + `"suggested" is step 1 without step 2. "waiting" is step 2 before step 3. "in open sweep", "needs attention" and "skipped" are step 3. "sweep merged" is between steps 3 and 4. "backported" is step 4. `
-  + `"source not merged", "not marked", "reverted" and "sweep closed" fit no step. The legend under the table heading explains them. `
-  + `A backport made with the manual workflow is seen only through its board status. The page does not read the release branches, so a board status set to Done by hand counts as backported too. `
-  + `This process is new and may change. Last checked ${esc(DATA.processChecked)} against the bot's <a href="https://github.com/valkey-io/valkey-ci-agent/blob/main/docs/backport.md">docs/backport.md</a> and <a href="${esc(REPO)}/blob/main/BACKPORTING.md">BACKPORTING.md</a>.`;
+// The notes of "Details and exceptions": what the page reads, how its states fit the four steps, and its limits.
+$("howReads").innerHTML = `This page reads the bot's comments for step 1. It reads the board status of each PR on each release board for steps 2 and 4, which are "${BOARD_MARKED}" and ${BOARD_DONE}. It reads the sweep PRs and their bodies for step 3.`;
+$("howStates").innerHTML = `<p>"suggested" is step 1 without step 2. "waiting" is step 2 before step 3. "in open sweep", "needs attention" and "skipped" are step 3. "sweep merged" is between steps 3 and 4. "backported" is step 4.</p>`
+  + `<p>"source not merged", "not marked", "reverted" and "sweep closed" fit no step. The Legend under the table heading explains them.</p>`;
+$("howNote").innerHTML = `<p>A backport made with the manual workflow is seen only through its board status. The page does not read the release branches, so a board status set to Done by hand counts as backported too.</p>`
+  + `<p>This process is new and may change. Last checked ${esc(DATA.processChecked)} against the bot's <a href="https://github.com/valkey-io/valkey-ci-agent/blob/main/docs/backport.md">docs/backport.md</a> and <a href="${esc(REPO)}/blob/main/BACKPORTING.md">BACKPORTING.md</a>.</p>`;
 
-$("foot").innerHTML = `This page reads the bot's eligibility comments (valkeyrie-ops) on ${DATA.eligibilityPRs} PRs. That is ${DATA.eligibilityWindowPRs} merged since ${esc(DATA.windowFrom || "?")}, plus ${DATA.eligibilityExtraPRs} older that a board or a sweep tracks.
+$("foot").innerHTML = `This page reads the bot's eligibility comments (valkeyrie-ops) on ${DATA.eligibilityPRs} PRs. That is ${DATA.eligibilityWindowPRs} merged since ${esc(DATA.windowFrom || "?")}, plus ${DATA.eligibilityExtraPRs} more that a board or a sweep tracks.
   It also reads the sweep PRs opened by valkeyrie-ops from <code>agent/backport/sweep/&lt;release&gt;</code> and the tables in their bodies, and the merged "Revert" PRs of a sweep.
   ${DATA.boardError ? "This run did not read the project boards." : "It reads the release project boards in the valkey-io organisation too."}
   ${DATA.apiCalls != null ? `${DATA.apiCalls} API calls. ` : ""}Definitions: <code>.github/pr-dashboard/docs/backport-tracking.md</code>. Raw data: <a href="data.json">data.json</a>.`;

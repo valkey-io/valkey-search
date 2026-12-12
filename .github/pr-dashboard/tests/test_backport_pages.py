@@ -218,7 +218,10 @@ class BackportPageTest(unittest.TestCase):
         # The details stay, collapsed, right under the strip.
         details = re.search(r'<details class="legend" id="howDetails"><summary>Details and exceptions</summary>(.*?)</details>', how, re.S).group(1)
         for f in ("once a day", "last seven days", "highly confident", "manual-backport.yml", "write access to valkey-ci-agent",
-                  "poller", "Applied, Skipped or Needs attention", "cherry-picked by hand", 'id="howNote"'):
+                  "poller", "Applied, Skipped or Needs attention", "cherry-picked by hand", 'id="howNote"',
+                  # One row per step, titled as its card in the strip, then one row per note.
+                  "<dt>1. Bot suggests</dt>", "<dt>2. Maintainer marks it</dt>", "<dt>3. Bot opens a sweep PR</dt>",
+                  "<dt>4. Board status turns Done</dt>", '<dd id="boardsWhat">', '<dd id="howReads">', '<dd id="howStates">'):
             self.assertIn(f, details)
 
     @needs_node

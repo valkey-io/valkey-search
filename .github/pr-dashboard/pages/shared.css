@@ -149,8 +149,6 @@ input[type=search] { width: 280px; }
 .relcounts { list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 2px 16px; color: var(--muted); font-size: 12px; }
 .relcounts b { color: var(--fg); font-variant-numeric: tabular-nums; }
 .note { margin: 0 0 12px; }
-.how { margin: 0 0 8px; padding-left: 22px; max-width: 900px; }
-.how li { margin: 0 0 4px; }
 .srcs { max-width: 420px; }
 #recentFold button { background: var(--card); color: var(--link); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; font: inherit; cursor: pointer; }
 #recentFold button:focus-visible { outline: 2px solid var(--link); }

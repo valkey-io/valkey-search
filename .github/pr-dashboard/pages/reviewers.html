@@ -25,7 +25,7 @@
 <p class="sub warn" id="poolsNote" hidden>The reviewer pools file (<code>.github/reviewer-pools.json</code>) could not be read, so everyone is listed under "Not in a pool", every current approval shows as &check; reviewer, and no PR is Waiting on merge.</p>
 <!-- A key for the star the expanded rows show (starCell); the full definition is the legend's "★ (star)" entry. -->
 <p class="sub" id="starKey"><span class="star" role="img" aria-label="Star">&#9733;</span> The author has pushed or commented since this reviewer's last review.</p>
-<details class="legend"><summary>What do these columns mean?</summary><dl>
+<details class="legend"><summary>Legend</summary><dl>
   <dt>Awaiting</dt><dd>PRs on this person's queue that they have not approved. A reviewer who approved and was then re-requested is not counted as awaiting. Their "&lt;login&gt;'s review" pill reads "approved, re-requested".</dd>
   <dt>Requested now</dt><dd>Awaiting PRs where GitHub lists them as a requested reviewer right now.</dd>
   <dt>Oldest / median wait</dt><dd>The wait is the time since their latest review request. When no request event was read, the time of their auto-assign comment is used instead. Oldest and median are taken over awaiting PRs that are requested now, are not drafts and have a known date.</dd>

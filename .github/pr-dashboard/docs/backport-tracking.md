@@ -61,7 +61,7 @@ failure fails the run.
 - **Tracked pairs** (`tracked_pairs()`): one row per (source PR, release) pair that the bot's comment
   names, that has board status "To be backported", or that a sweep body lists. Board status Done alone
   adds no row, because the boards also hold PRs that were simply part of the release
-  (`doneOutOfScope` counts them). A PR merged into a sweep branch is a fix to that sweep: it is listed
+  (`doneOutOfScope` counts them). A PR that targets a sweep branch is a fix to that sweep: it is listed
   apart and counted nowhere.
 - **State of a pair** (`pair_state()`), the first rule that applies:
   1. **backported**: the board status is Done.

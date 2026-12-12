@@ -22,7 +22,7 @@ const STAGE_TIP = {
   merge: "A maintainer approved the current code and no feedback is outstanding.",
   reviewer: "The author responded to feedback, the code changed after approval, or only non-maintainers have approved.",
 };
-// The Status entry of "What do these columns mean?" on Review Tracking and Author View (#statusLegend), kept here
+// The Status entry of the Legend box on Review Tracking and Author View (#statusLegend), kept here
 // so the two pages say the same thing. It is the one place either page states the plain-comments rule.
 const STATUS_LEGEND = `<p>Status shows who needs to act next. Every PR has exactly one status. The rules are checked in the order below and the first one that fits wins.</p>
 <p><b>Draft</b> means the author is still working on it.</p>

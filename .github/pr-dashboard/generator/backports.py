@@ -320,7 +320,7 @@ def tracked_pairs(sweeps, on_board, suggested):
 def pair_state(n, rel, sweeps, reverts, status_now, src):
     """(state, sweep, sweep row) of one tracked pair: the first rule that applies. The numbers in the code are these
     rules; STATES is in display order, not in this order.
-      0. the PR was merged into a sweep branch: sweep-fix (a fix to the sweep, not a backport)
+      0. the PR targets a sweep branch: sweep-fix (a fix to the sweep, not a backport)
       1. board status Done: backported (the page's one test for it); classify() adds closedOnly, naming the
          sweeps when the only sweeps that listed it were closed unmerged
       2. under Applied in the open sweep: open-sweep

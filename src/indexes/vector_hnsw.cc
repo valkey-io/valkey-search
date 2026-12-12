@@ -623,7 +623,6 @@ template <typename T>
 void VectorHNSW<T>::ToProtoImpl(
     data_model::VectorIndex *vector_index_proto) const {
   SetProtoDataType(vector_index_proto);
-  absl::ReaderMutexLock lock(&resize_mutex_);
   auto hnsw_algorithm_proto = std::make_unique<data_model::HNSWAlgorithm>();
   hnsw_algorithm_proto->set_ef_construction(GetEfConstruction());
   hnsw_algorithm_proto->set_ef_runtime(GetEfRuntime());

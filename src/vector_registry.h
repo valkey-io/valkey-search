@@ -255,6 +255,10 @@ class VectorRegistry {
       const InternedStringPtr &attribute_identifier);
   void EraseTrackedRecord(int db_num, const RegistryKey &key);
   void EraseTrackedRecordsForKey(int db_num, absl::string_view key);
+  template <typename KeyRange, typename KeyExtractor>
+  void RemoveIndexKeysImpl(int db_num,
+                           const InternedStringPtr &attribute_identifier,
+                           KeyRange &&keys, KeyExtractor &&extract_key);
   // Replaces a shared string memory reference in the Valkey Hash data model
   // with an independent owned copy. Returns true when the field no longer
   // references the record: it was unshared here or already held its own copy.
@@ -265,6 +269,8 @@ class VectorRegistry {
                          absl::string_view attribute_identifier,
                          const indexes::VectorRecord &vector_record,
                          size_t vector_size);
+  // Same as above, reusing a pre-built attribute string. Callers must already
+  // verify `hash_vector_sharing_` and `key_obj != nullptr`.
   bool UnshareWithValkey(ValkeyModuleKey *key_obj, ValkeyModuleString *attr_str,
                          const indexes::VectorRecord &vector_record,
                          size_t vector_size);

@@ -243,10 +243,10 @@ HashFieldRefState GetHashFieldRefState(ValkeyModuleKey *key_obj,
 
 template <typename KeyObjGetter>
 bool HasMatchingVectorIndexImpl(int db_num, absl::string_view key,
-                                const InternedStringPtr *interned_key_hint,
+                                const InternedStringPtr *tracked_key,
                                 const InternedStringPtr &attribute_identifier,
-                                KeyObjGetter &&get_key_obj, size_t vector_size,
-                                bool require_tracked) {
+                                KeyObjGetter &&get_key_obj,
+                                size_t vector_size) {
   vmsdk::VerifyMainThread();
   const auto subscriptions =
       KeyspaceEventManager::Instance().GetMatchingSubscriptions(
@@ -254,7 +254,6 @@ bool HasMatchingVectorIndexImpl(int db_num, absl::string_view key,
   if (subscriptions.empty()) {
     return false;
   }
-  InternedStringPtr interned_key;
   for (const auto *sub : subscriptions) {
     bool has_candidate_index = false;
     for (const auto *index : sub->GetVectorIndexes()) {
@@ -262,16 +261,8 @@ bool HasMatchingVectorIndexImpl(int db_num, absl::string_view key,
           index->GetVectorDataSize() != vector_size) {
         continue;
       }
-      if (require_tracked) {
-        const InternedStringPtr &lookup_key =
-            interned_key_hint
-                ? *interned_key_hint
-                : (interned_key
-                       ? interned_key
-                       : (interned_key = StringInternStore::Intern(key)));
-        if (!index->IsTracked(lookup_key)) {
-          continue;
-        }
+      if (tracked_key && !index->IsTracked(*tracked_key)) {
+        continue;
       }
       has_candidate_index = true;
       break;
@@ -453,9 +444,6 @@ bool VectorRegistry::UnshareWithValkey(
     ValkeyModuleKey *key_obj, ValkeyModuleString *attr_str,
     const indexes::VectorRecord &vector_record, size_t vector_size) {
   vmsdk::VerifyMainThread();
-  if (!hash_vector_sharing_ || !key_obj) {
-    return false;
-  }
   switch (GetHashFieldRefState(key_obj, attr_str)) {
     case HashFieldRefState::kMissing:
       return false;
@@ -590,85 +578,64 @@ bool VectorRegistry::HasMatchingVectorIndex(
     int db_num, absl::string_view key,
     const InternedStringPtr &attribute_identifier, ValkeyModuleKey *key_obj,
     size_t vector_size, bool require_tracked) const {
+  InternedStringPtr interned_key =
+      require_tracked ? StringInternStore::Intern(key) : InternedStringPtr{};
   return HasMatchingVectorIndexImpl(
-      db_num, key, /*interned_key_hint=*/nullptr, attribute_identifier,
-      [key_obj]() { return key_obj; }, vector_size, require_tracked);
+      db_num, key, require_tracked ? &interned_key : nullptr,
+      attribute_identifier, [key_obj]() { return key_obj; }, vector_size);
+}
+
+template <typename KeyRange, typename KeyExtractor>
+void VectorRegistry::RemoveIndexKeysImpl(
+    int db_num, const InternedStringPtr &attribute_identifier, KeyRange &&keys,
+    KeyExtractor &&extract_key) {
+  vmsdk::VerifyMainThread();
+  if (keys.empty()) {
+    return;
+  }
+  auto db_it = tracked_vectors_.find(db_num);
+  if (db_it == tracked_vectors_.end()) {
+    return;
+  }
+  const auto &db_tracked = db_it->second;
+  auto &db_pending = pending_unshares_[db_num];
+  auto def_it = deferred_unshares_.find(db_num);
+
+  for (auto &entry : keys) {
+    RegistryKey rk{
+        .key = extract_key(entry),
+        .attribute_identifier = attribute_identifier,
+    };
+    if (db_tracked.contains(rk)) {
+      if (def_it != deferred_unshares_.end()) {
+        def_it->second.erase(rk);
+      }
+      db_pending.insert(std::move(rk));
+    }
+  }
+  if (def_it != deferred_unshares_.end() && def_it->second.empty()) {
+    deferred_unshares_.erase(def_it);
+  }
+
+  if (db_pending.empty()) {
+    pending_unshares_.erase(db_num);
+    return;
+  }
+  ProcessPendingUnshares(options::GetVectorUnshareBatchSize().GetValue());
 }
 
 void VectorRegistry::RemoveIndexKeys(
     int db_num, const InternedStringPtr &attribute_identifier,
     absl::Span<const InternedStringPtr> keys) {
-  vmsdk::VerifyMainThread();
-  if (keys.empty()) {
-    return;
-  }
-  auto db_it = tracked_vectors_.find(db_num);
-  if (db_it == tracked_vectors_.end()) {
-    return;
-  }
-  const auto &db_tracked = db_it->second;
-  auto &db_pending = pending_unshares_[db_num];
-  auto def_it = deferred_unshares_.find(db_num);
-
-  for (const auto &key : keys) {
-    RegistryKey rk{
-        .key = key,
-        .attribute_identifier = attribute_identifier,
-    };
-    if (db_tracked.contains(rk)) {
-      if (def_it != deferred_unshares_.end()) {
-        def_it->second.erase(rk);
-      }
-      db_pending.insert(std::move(rk));
-    }
-  }
-  if (def_it != deferred_unshares_.end() && def_it->second.empty()) {
-    deferred_unshares_.erase(def_it);
-  }
-
-  if (db_pending.empty()) {
-    pending_unshares_.erase(db_num);
-    return;
-  }
-  ProcessPendingUnshares(options::GetVectorUnshareBatchSize().GetValue());
+  auto extract = [](const InternedStringPtr &key) { return key; };
+  RemoveIndexKeysImpl(db_num, attribute_identifier, keys, extract);
 }
 
 void VectorRegistry::RemoveIndexKeys(
     int db_num, const InternedStringPtr &attribute_identifier,
     vmsdk::HugeFlatHashMap<uint64_t, InternedStringPtr> keys) {
-  vmsdk::VerifyMainThread();
-  if (keys.empty()) {
-    return;
-  }
-  auto db_it = tracked_vectors_.find(db_num);
-  if (db_it == tracked_vectors_.end()) {
-    return;
-  }
-  const auto &db_tracked = db_it->second;
-  auto &db_pending = pending_unshares_[db_num];
-  auto def_it = deferred_unshares_.find(db_num);
-
-  for (auto &[_, key] : keys) {
-    RegistryKey rk{
-        .key = std::move(key),
-        .attribute_identifier = attribute_identifier,
-    };
-    if (db_tracked.contains(rk)) {
-      if (def_it != deferred_unshares_.end()) {
-        def_it->second.erase(rk);
-      }
-      db_pending.insert(std::move(rk));
-    }
-  }
-  if (def_it != deferred_unshares_.end() && def_it->second.empty()) {
-    deferred_unshares_.erase(def_it);
-  }
-
-  if (db_pending.empty()) {
-    pending_unshares_.erase(db_num);
-    return;
-  }
-  ProcessPendingUnshares(options::GetVectorUnshareBatchSize().GetValue());
+  auto extract = [](auto &kv) { return std::move(kv.second); };
+  RemoveIndexKeysImpl(db_num, attribute_identifier, keys, extract);
 }
 
 size_t VectorRegistry::ProcessPendingUnshares(uint32_t batch_size) {
@@ -761,8 +728,7 @@ size_t VectorRegistry::ProcessPendingUnshares(uint32_t batch_size) {
     };
     if (HasMatchingVectorIndexImpl(db_num, rk.key->Str(), &rk.key,
                                    rk.attribute_identifier, ensure_key_open,
-                                   tracked_it->second.size,
-                                   /*require_tracked=*/true)) {
+                                   tracked_it->second.size)) {
       continue;
     }
     if (tracked_it->second.vector_record.RefCount() > 1) {
@@ -843,26 +809,17 @@ void VectorRegistry::OnServerCronCallback(ValkeyModuleCtx *ctx,
   // Drain every db's tables, so they finish even without traffic.
   if (vmsdk::HugeMapAdvisoryMigrationEnabled()) {
     size_t n = vmsdk::HugeMapCronMigrateBatch();
-    for (auto &[_, tracked] : tracked_vectors_) {
-      if (tracked.NeedsMigration()) {
-        tracked.MigrateSome(n);
+    auto migrate_all = [n](auto &by_db) {
+      for (auto &[_, table] : by_db) {
+        if (table.NeedsMigration()) {
+          table.MigrateSome(n);
+        }
       }
-    }
-    for (auto &[_, keys] : tracked_keys_by_db_) {
-      if (keys.NeedsMigration()) {
-        keys.MigrateSome(n);
-      }
-    }
-    for (auto &[_, pending] : pending_unshares_) {
-      if (pending.NeedsMigration()) {
-        pending.MigrateSome(n);
-      }
-    }
-    for (auto &[_, deferred] : deferred_unshares_) {
-      if (deferred.NeedsMigration()) {
-        deferred.MigrateSome(n);
-      }
-    }
+    };
+    migrate_all(tracked_vectors_);
+    migrate_all(tracked_keys_by_db_);
+    migrate_all(pending_unshares_);
+    migrate_all(deferred_unshares_);
   }
   if (!HasPendingUnshares()) {
     return;

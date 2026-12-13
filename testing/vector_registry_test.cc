@@ -2131,15 +2131,16 @@ TEST_F(VectorRegistryTest, CancelAndLifecycleClearDeferredUnshares) {
   registry.RemoveIndexKeys(0, attr, keys2);
   ASSERT_EQ(registry.GetPendingUnsharesCount(), 1);
 
-  ValkeyModuleSwapDbInfo swap_info{0, 1};
+  ValkeyModuleSwapDbInfo swap_info{
+      .version = 1, .dbnum_first = 0, .dbnum_second = 1};
   registry.OnSwapDB(&swap_info);
   EXPECT_EQ(registry.GetPendingUnsharesCount(), 1);
 
-  ValkeyModuleFlushInfo flush_db0{0};
+  ValkeyModuleFlushInfo flush_db0{.version = 1, .sync = 0, .dbnum = 0};
   registry.OnFlushDB(&flush_db0);
   EXPECT_EQ(registry.GetPendingUnsharesCount(), 1);
 
-  ValkeyModuleFlushInfo flush_db1{1};
+  ValkeyModuleFlushInfo flush_db1{.version = 1, .sync = 0, .dbnum = 1};
   registry.OnFlushDB(&flush_db1);
   EXPECT_EQ(registry.GetPendingUnsharesCount(), 0);
   EXPECT_EQ(registry.GetStats().entry_cnt, 0);

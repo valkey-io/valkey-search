@@ -9,7 +9,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -145,6 +144,14 @@ void ClientImpl::SearchIndexPartition(
     std::unique_ptr<SearchIndexPartitionRequest> request,
     std::stop_token stop_token, SearchIndexPartitionCallback done) {
   struct SearchIndexPartitionArgs {
+    struct TryCancelCallback {
+      SearchIndexPartitionArgs *args;
+      void operator()() const {
+        args->client_cancelled.store(true, std::memory_order_release);
+        args->context.TryCancel();
+      }
+    };
+
     ::grpc::ClientContext context;
     std::unique_ptr<SearchIndexPartitionRequest> request;
     google::protobuf::Arena arena;
@@ -152,7 +159,7 @@ void ClientImpl::SearchIndexPartition(
     SearchIndexPartitionCallback callback;
     std::unique_ptr<vmsdk::StopWatch> latency_sample;
     std::atomic<bool> client_cancelled{false};
-    std::optional<std::stop_callback<std::function<void()>>> stop_callback;
+    std::optional<std::stop_callback<TryCancelCallback>> stop_callback;
   };
   auto args = std::make_unique<SearchIndexPartitionArgs>();
   auto args_raw = args.get();
@@ -164,10 +171,9 @@ void ClientImpl::SearchIndexPartition(
   args->callback = std::move(done);
   args->request = std::move(request);
   args->latency_sample = SAMPLE_EVERY_N(100);
-  args->stop_callback.emplace(stop_token, [args_raw] {
-    args_raw->client_cancelled.store(true, std::memory_order_release);
-    args_raw->context.TryCancel();
-  });
+  args->stop_callback.emplace(
+      std::move(stop_token),
+      SearchIndexPartitionArgs::TryCancelCallback{args_raw});
   args.release();
   Metrics::GetStats().coordinator_bytes_out.fetch_add(
       args_raw->request->ByteSizeLong(), std::memory_order_relaxed);

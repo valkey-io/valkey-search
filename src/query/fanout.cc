@@ -133,6 +133,9 @@ struct SearchPartitionResultsTracker {
       : outstanding_requests(outstanding_requests),
         // Initialize token before moving parameters.
         token(parameters->cancellation_token),
+        fanout_stop(parameters->enable_partial_results
+                        ? std::stop_source()
+                        : std::stop_source(std::nostopstate)),
         remote_stop_token(parameters->enable_partial_results
                               ? fanout_stop.get_token()
                               : token.GetStopToken()),
@@ -390,7 +393,7 @@ void PerformRemoteSearchRequest(
   auto client = coordinator_client_pool->GetClient(address);
 
   client->SearchIndexPartition(
-      std::move(request), stop_token,
+      std::move(request), std::move(stop_token),
       [tracker, address = std::string(address)](
           grpc::Status status,
           coordinator::SearchIndexPartitionResponse &response) mutable {
@@ -406,10 +409,11 @@ void PerformRemoteSearchRequestAsync(
     std::stop_token stop_token, vmsdk::ThreadPool *thread_pool) {
   thread_pool->Schedule(
       [coordinator_client_pool, address = std::string(address),
-       request = std::move(request), tracker, stop_token]() mutable {
+       request = std::move(request), tracker,
+       stop_token = std::move(stop_token)]() mutable {
         PerformRemoteSearchRequest(std::move(request), address,
                                    coordinator_client_pool, tracker,
-                                   stop_token);
+                                   std::move(stop_token));
       },
       vmsdk::ThreadPool::Priority::kHigh);
 }

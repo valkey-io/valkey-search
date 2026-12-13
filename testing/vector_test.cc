@@ -18,7 +18,6 @@
 #include <memory>
 #include <random>
 #include <set>
-#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -2062,9 +2061,6 @@ struct ParkingToken {
   }
   absl::Notification parked;
   absl::Notification release;
-
- private:
-  std::stop_source stop_source_;
 };
 
 // A cancelled range search stops early and returns what it found so far, not

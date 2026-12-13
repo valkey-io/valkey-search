@@ -861,12 +861,6 @@ class TestCancelCME(ValkeySearchClusterTestCaseDebugMode):
             for i in range(1, len(self.replication_groups))
         ]
 
-        def force_cancels(client) -> int:
-            info = client.execute_command("INFO", "SEARCH")
-            return int(info.get("search_test-counter-ForceCancels", 0))
-
-        base_force_cancels = force_cancels(coordinator)
-
         # Use a long timeout to rule out a local timeout.
         cmd = [
             "FT.SEARCH",
@@ -909,21 +903,25 @@ class TestCancelCME(ValkeySearchClusterTestCaseDebugMode):
             assert coordinator.execute_command(
                 "ft._debug", "CONTROLLED_VARIABLE", "set", "ForceTimeout", "yes") == b"OK"
             coordinator.execute_command("FT._DEBUG", "PAUSEPOINT", "RESET", "Cancel")
-            waiters.wait_for_true(
-                lambda: force_cancels(coordinator) > base_force_cancels
+            # Wait for the coordinator to cancel the fan-out and receive
+            # client-side cancellation completions before releasing remotes.
+            waiters.wait_for_equal(
+                lambda: self._check_info_sum("search_fanout-cancels"),
+                base_fanout_cancels + 1,
             )
+            thread.join(timeout=60)
+            assert not thread.is_alive(), "Search thread did not complete"
 
             # Release remotes. They must see gRPC cancellation.
             for remote in remotes:
                 remote.execute_command("FT._DEBUG", "PAUSEPOINT", "RESET", "Cancel")
-            thread.join(timeout=60)
-            assert not thread.is_alive(), "Search thread did not complete"
 
             assert error[0] is not None, "Expected the fanout search to fail"
             assert "cancelled" in error[0].lower(), f"Expected cancellation error, got: {error[0]}"
             # Each remote must see TryCancel.
-            self.check_info_sum(
-                "search_test-counter-gRPCCancels", base_grpc_cancels + num_remotes
+            waiters.wait_for_equal(
+                lambda: self._check_info_sum("search_test-counter-gRPCCancels"),
+                base_grpc_cancels + num_remotes,
             )
             # Exactly one shard (the coordinator's local search) initiated the
             # fanout-wide cancellation.

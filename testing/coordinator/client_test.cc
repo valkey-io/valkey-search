@@ -503,6 +503,14 @@ TEST_F(ClientCancellationTest, StopRequestTryCancelsInFlightRpc) {
   EXPECT_TRUE(service.observed_cancel_.load());
   EXPECT_EQ(observed_code, grpc::StatusCode::CANCELLED);
   // A cancelled RPC is counted as cancelled, not as a failure.
+  // Wait for the metric update, which happens after the callback notifies done.
+  const absl::Time metrics_deadline = absl::Now() + absl::Seconds(10);
+  while (Metrics::GetStats()
+                 .coordinator_client_search_index_partition_cancelled_cnt
+                 .load() < cancels_before + 1 &&
+         absl::Now() < metrics_deadline) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
   EXPECT_EQ(Metrics::GetStats()
                 .coordinator_client_search_index_partition_failure_cnt.load(),
             failures_before);
@@ -510,6 +518,37 @@ TEST_F(ClientCancellationTest, StopRequestTryCancelsInFlightRpc) {
                 .coordinator_client_search_index_partition_cancelled_cnt.load(),
             cancels_before + 1);
   server->Shutdown();
+}
+
+// A peer-returned CANCELLED status without client stop must count as a failure.
+TEST_F(ClientCancellationTest, PeerCancelledWithoutStopCountsAsFailure) {
+  auto stub = std::make_unique<FakeCoordinatorStub>();
+  stub->async_stub()->search_status =
+      grpc::Status(grpc::StatusCode::CANCELLED, "peer cancelled");
+  ClientImpl client(nullptr, "test_address", std::move(stub));
+
+  const uint64_t failures_before =
+      Metrics::GetStats()
+          .coordinator_client_search_index_partition_failure_cnt.load();
+  const uint64_t cancels_before =
+      Metrics::GetStats()
+          .coordinator_client_search_index_partition_cancelled_cnt.load();
+
+  std::stop_source stop_source;
+  grpc::StatusCode observed_code = grpc::StatusCode::OK;
+  client.SearchIndexPartition(
+      std::make_unique<SearchIndexPartitionRequest>(), stop_source.get_token(),
+      [&](grpc::Status status, SearchIndexPartitionResponse &) {
+        observed_code = status.error_code();
+      });
+
+  EXPECT_EQ(observed_code, grpc::StatusCode::CANCELLED);
+  EXPECT_EQ(Metrics::GetStats()
+                .coordinator_client_search_index_partition_failure_cnt.load(),
+            failures_before + 1);
+  EXPECT_EQ(Metrics::GetStats()
+                .coordinator_client_search_index_partition_cancelled_cnt.load(),
+            cancels_before);
 }
 
 // The RPC ends before stop is requested. This must be safe.

@@ -151,6 +151,7 @@ void ClientImpl::SearchIndexPartition(
     SearchIndexPartitionResponse *response{nullptr};
     SearchIndexPartitionCallback callback;
     std::unique_ptr<vmsdk::StopWatch> latency_sample;
+    std::atomic<bool> client_cancelled{false};
     std::optional<std::stop_callback<std::function<void()>>> stop_callback;
   };
   auto args = std::make_unique<SearchIndexPartitionArgs>();
@@ -163,8 +164,10 @@ void ClientImpl::SearchIndexPartition(
   args->callback = std::move(done);
   args->request = std::move(request);
   args->latency_sample = SAMPLE_EVERY_N(100);
-  args->stop_callback.emplace(stop_token,
-                              [args_raw] { args_raw->context.TryCancel(); });
+  args->stop_callback.emplace(stop_token, [args_raw] {
+    args_raw->client_cancelled.store(true, std::memory_order_release);
+    args_raw->context.TryCancel();
+  });
   args.release();
   Metrics::GetStats().coordinator_bytes_out.fetch_add(
       args_raw->request->ByteSizeLong(), std::memory_order_relaxed);
@@ -185,11 +188,11 @@ void ClientImpl::SearchIndexPartition(
               .SubmitSample(std::move(args->latency_sample));
           Metrics::GetStats().coordinator_bytes_in.fetch_add(
               response_bytes, std::memory_order_relaxed);
-        } else if (s.error_code() == grpc::StatusCode::CANCELLED) {
-          // A CANCELLED status is the result of the fanout proactively
-          // aborting this RPC (e.g. a sibling shard failed, or the query
-          // timed out), not an RPC failure. Count it separately so it does
-          // not pollute the failure counter or failure latency.
+        } else if (s.error_code() == grpc::StatusCode::CANCELLED &&
+                   args->client_cancelled.load(std::memory_order_acquire)) {
+          // A CANCELLED status is only counted as a proactive fanout cancel
+          // when this client actually called TryCancel(). A peer-returned
+          // CANCELLED (e.g. remote shard timeout) is counted as a failure.
           Metrics::GetStats()
               .coordinator_client_search_index_partition_cancelled_cnt++;
         } else {

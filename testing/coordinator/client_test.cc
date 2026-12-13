@@ -505,10 +505,11 @@ TEST_F(ClientCancellationTest, StopRequestTryCancelsInFlightRpc) {
   // A cancelled RPC is counted as cancelled, not as a failure.
   // Wait for the metric update, which happens after the callback notifies done.
   const absl::Time metrics_deadline = absl::Now() + absl::Seconds(10);
-  while (Metrics::GetStats()
-                 .coordinator_client_search_index_partition_cancelled_cnt
-                 .load() < cancels_before + 1 &&
-         absl::Now() < metrics_deadline) {
+  while (
+      Metrics::GetStats()
+              .coordinator_client_search_index_partition_cancelled_cnt.load() <
+          cancels_before + 1 &&
+      absl::Now() < metrics_deadline) {
     absl::SleepFor(absl::Milliseconds(1));
   }
   EXPECT_EQ(Metrics::GetStats()

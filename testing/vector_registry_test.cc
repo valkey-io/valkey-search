@@ -2246,9 +2246,8 @@ TEST_F(VectorRegistryTest,
 
   std::vector<InternedStringPtr> db0_a, db0_b, db1_a, db1_b;
   std::vector<indexes::VectorRecordWithSize> held;
-  auto register_held = [&](int db_num, const std::string &name,
-                           MockIndex &idx, int vec_id,
-                           std::vector<InternedStringPtr> &out) {
+  auto register_held = [&](int db_num, const std::string &name, MockIndex &idx,
+                           int vec_id, std::vector<InternedStringPtr> &out) {
     auto key = StringInternStore::Intern(name);
     auto vec = MakeFloatVectorString({1.0f, static_cast<float>(vec_id)});
     held.push_back(registry.DedupOrConstruct(

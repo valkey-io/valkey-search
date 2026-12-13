@@ -265,8 +265,7 @@ class VectorRegistry {
                          absl::string_view attribute_identifier,
                          const indexes::VectorRecord &vector_record,
                          size_t vector_size);
-  bool UnshareWithValkey(ValkeyModuleKey *key_obj,
-                         ValkeyModuleString *attr_str,
+  bool UnshareWithValkey(ValkeyModuleKey *key_obj, ValkeyModuleString *attr_str,
                          const indexes::VectorRecord &vector_record,
                          size_t vector_size);
   bool ShouldRetainMissingVector(

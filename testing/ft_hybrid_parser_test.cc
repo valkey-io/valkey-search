@@ -611,6 +611,23 @@ TEST_F(FTHybridParserTest, VsimBlockCountRejectsAnythingButAWholeNumber) {
   }
 }
 
+TEST_F(FTHybridParserTest, ParamsRejectsAnOddCount) {
+  const std::string blob(kVectorDimensions * sizeof(float), '\0');
+  for (const auto &params_clause : std::vector<std::vector<std::string>>{
+           {"PARAMS", "1", "q"},
+           {"PARAMS", "3", "q", blob, "x"},
+           {"PARAMS", "3", "q", blob, "LIMIT", "0", "1"}}) {
+    std::vector<std::string> args{
+        "SEARCH", "@n:[0 10]", "VSIM", "@vector", "$q", "KNN", "2", "K", "5"};
+    args.insert(args.end(), params_clause.begin(), params_clause.end());
+    auto params = ParseExact(args);
+    ASSERT_FALSE(params.ok()) << params_clause[1];
+    EXPECT_EQ(params.status().message(),
+              "Error parsing value for the parameter `PARAMS` - Parameter "
+              "count must be an even number.");
+  }
+}
+
 // Every other sub-arg rejects an empty token; the alias did not, and an empty
 // name would become the score column's output name.
 TEST_F(FTHybridParserTest, YieldScoreAsRejectsAnEmptyAlias) {

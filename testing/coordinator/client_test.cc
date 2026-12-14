@@ -552,6 +552,39 @@ TEST_F(ClientCancellationTest, PeerCancelledWithoutStopCountsAsFailure) {
             cancels_before);
 }
 
+// A peer-returned CANCELLED whose callback triggers stop must count as failure.
+TEST_F(ClientCancellationTest,
+       PeerCancelledCallbackRequestingStopCountsAsFailure) {
+  auto stub = std::make_unique<FakeCoordinatorStub>();
+  stub->async_stub()->search_status =
+      grpc::Status(grpc::StatusCode::CANCELLED, "peer cancelled");
+  ClientImpl client(nullptr, "test_address", std::move(stub));
+
+  const uint64_t failures_before =
+      Metrics::GetStats()
+          .coordinator_client_search_index_partition_failure_cnt.load();
+  const uint64_t cancels_before =
+      Metrics::GetStats()
+          .coordinator_client_search_index_partition_cancelled_cnt.load();
+
+  std::stop_source stop_source;
+  grpc::StatusCode observed_code = grpc::StatusCode::OK;
+  client.SearchIndexPartition(
+      std::make_unique<SearchIndexPartitionRequest>(), stop_source.get_token(),
+      [&](grpc::Status status, SearchIndexPartitionResponse &) {
+        observed_code = status.error_code();
+        stop_source.request_stop();
+      });
+
+  EXPECT_EQ(observed_code, grpc::StatusCode::CANCELLED);
+  EXPECT_EQ(Metrics::GetStats()
+                .coordinator_client_search_index_partition_failure_cnt.load(),
+            failures_before + 1);
+  EXPECT_EQ(Metrics::GetStats()
+                .coordinator_client_search_index_partition_cancelled_cnt.load(),
+            cancels_before);
+}
+
 // The RPC ends before stop is requested. This must be safe.
 TEST_F(ClientCancellationTest, StopAfterCompletionIsSafe) {
   auto stub = std::make_unique<FakeCoordinatorStub>();

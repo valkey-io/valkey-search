@@ -854,6 +854,9 @@ class TestCancelCME(ValkeySearchClusterTestCaseDebugMode):
         num_remotes = len(self.replication_groups) - 1
         base_grpc_cancels = self._check_info_sum("search_test-counter-gRPCCancels")
         base_fanout_cancels = self._check_info_sum("search_fanout-cancels")
+        base_client_cancels = self._check_info_sum(
+            "coordinator_client_search_index_partition_cancelled_count"
+        )
 
         coordinator = self.client_for_primary(0)
         remotes = [
@@ -911,6 +914,16 @@ class TestCancelCME(ValkeySearchClusterTestCaseDebugMode):
             )
             thread.join(timeout=60)
             assert not thread.is_alive(), "Search thread did not complete"
+            waiters.wait_for_equal(
+                lambda: self._check_info_sum(
+                    "coordinator_client_search_index_partition_cancelled_count"
+                ),
+                base_client_cancels + num_remotes,
+            )
+            # Server-side OnCancel observability is out of scope (#1504); give
+            # loopback RST_STREAM frames a moment to reach the remote servers
+            # before releasing their Cancel pausepoint.
+            time.sleep(0.1)
 
             # Release remotes. They must see gRPC cancellation.
             for remote in remotes:

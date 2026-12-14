@@ -183,6 +183,13 @@ void ClientImpl::SearchIndexPartition(
       [args_raw](const grpc::Status &s) mutable {
         GRPCSuspensionGuard guard(GRPCSuspender::Instance());
         auto args = std::unique_ptr<SearchIndexPartitionArgs>(args_raw);
+        // Unregister before invoking the callback so a callback that cancels
+        // the fanout (e.g. ALLSHARDS HandleResponse -> CancelFanout) cannot
+        // trigger this completed RPC's stop_callback and misclassify a peer
+        // CANCELLED.
+        args->stop_callback.reset();
+        const bool client_cancelled =
+            args->client_cancelled.load(std::memory_order_acquire);
         const uint64_t response_bytes =
             s.ok() ? args->response->ByteSizeLong() : 0;
         args->callback(s, *args->response);
@@ -195,7 +202,7 @@ void ClientImpl::SearchIndexPartition(
           Metrics::GetStats().coordinator_bytes_in.fetch_add(
               response_bytes, std::memory_order_relaxed);
         } else if (s.error_code() == grpc::StatusCode::CANCELLED &&
-                   args->client_cancelled.load(std::memory_order_acquire)) {
+                   client_cancelled) {
           // A CANCELLED status is only counted as a proactive fanout cancel
           // when this client actually called TryCancel(). A peer-returned
           // CANCELLED (e.g. remote shard timeout) is counted as a failure.

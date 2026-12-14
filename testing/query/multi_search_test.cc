@@ -278,7 +278,7 @@ TEST_F(MultiSearchLocalTest, ArmsStopOnACancelledQueryToken) {
   vmsdk::ThreadPool reader_pool("multi-search-local-test", 2);
   reader_pool.StartWorkers();
   auto params = MakeParams(2);
-  params->cancellation_token = cancel::Make(60 * 60 * 1000, nullptr);
+  params->cancellation_token = cancel::Make(60 * 60 * 1000);
   // Already cancelled, so each arm returns at its first poll, before it
   // touches an index.
   params->cancellation_token.Cancel();

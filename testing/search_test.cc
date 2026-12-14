@@ -1945,7 +1945,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
         key, AttributeData(vmsdk::MakeUniqueValkeyString("keep"))));
   }
 
-  cancel::Token direct_token = cancel::Make(1000000, nullptr);
+  cancel::Token direct_token = cancel::Make(1000000);
   auto vector_candidates = vector_index->SearchRange(
       VectorToStr(zero), {.radius = 1.0f, .epsilon = 0.01f}, direct_token);
   ASSERT_TRUE(vector_candidates.ok()) << vector_candidates.status();
@@ -2531,7 +2531,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
         AttributeData(vmsdk::MakeUniqueValkeyString(pair ? "pair" : "other"))));
   }
   const std::vector<float> zero(kVectorDimensions, 0.0f);
-  cancel::Token never = cancel::Make(1000000, nullptr);
+  cancel::Token never = cancel::Make(1000000);
   auto walk = [&](size_t ef, std::optional<size_t> probe_limit) {
     indexes::RangeQuery range{
         .radius = 1.0f, .epsilon = 0.01f, .ef_runtime = ef};

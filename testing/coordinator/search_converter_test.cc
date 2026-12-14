@@ -211,8 +211,7 @@ TEST_F(SearchConverterTest, VectorScoreOnlyRoundTrips) {
     EXPECT_EQ(request->vector_score_only(), value);
 
     UnitTestSearchParameters decoded;
-    VMSDK_EXPECT_OK(
-        GRPCSearchRequestToParameters(*request, /*context=*/nullptr, &decoded));
+    VMSDK_EXPECT_OK(GRPCSearchRequestToParameters(*request, &decoded));
     EXPECT_EQ(decoded.vector_score_only, value);
   }
 }
@@ -238,8 +237,7 @@ TEST_F(SearchConverterTest, IsMatchAllRoundTrips) {
     EXPECT_FALSE(request->has_root_filter_predicate());
 
     UnitTestSearchParameters decoded;
-    VMSDK_EXPECT_OK(
-        GRPCSearchRequestToParameters(*request, /*context=*/nullptr, &decoded));
+    VMSDK_EXPECT_OK(GRPCSearchRequestToParameters(*request, &decoded));
     EXPECT_EQ(decoded.filter_parse_results.is_match_all, value);
   }
 }
@@ -257,8 +255,7 @@ TEST_F(SearchConverterTest, ForceContentProcessingRoundTrips) {
     EXPECT_EQ(request->force_content_processing(), value);
 
     UnitTestSearchParameters decoded;
-    VMSDK_EXPECT_OK(
-        GRPCSearchRequestToParameters(*request, /*context=*/nullptr, &decoded));
+    VMSDK_EXPECT_OK(GRPCSearchRequestToParameters(*request, &decoded));
     EXPECT_EQ(decoded.force_content_processing, value);
     EXPECT_EQ(decoded.NoProcessingRequired(), !value);
   }
@@ -274,14 +271,13 @@ TEST_F(SearchConverterTest, SortByLookupKeyFlagRoundTrips) {
   EXPECT_TRUE(request->accepts_sortby_lookup_key());
 
   UnitTestSearchParameters decoded;
-  VMSDK_EXPECT_OK(
-      GRPCSearchRequestToParameters(*request, /*context=*/nullptr, &decoded));
+  VMSDK_EXPECT_OK(GRPCSearchRequestToParameters(*request, &decoded));
   EXPECT_TRUE(decoded.sortby_by_lookup_key);
 
   request->clear_accepts_sortby_lookup_key();
   UnitTestSearchParameters from_old_coordinator;
-  VMSDK_EXPECT_OK(GRPCSearchRequestToParameters(*request, /*context=*/nullptr,
-                                                &from_old_coordinator));
+  VMSDK_EXPECT_OK(
+      GRPCSearchRequestToParameters(*request, &from_old_coordinator));
   EXPECT_FALSE(from_old_coordinator.sortby_by_lookup_key);
 }
 
@@ -295,8 +291,8 @@ TEST_F(SearchConverterTest, EfRuntimePresenceRoundTrips) {
   EXPECT_FALSE(omitted_request->has_ef());
 
   UnitTestSearchParameters decoded_omitted;
-  VMSDK_EXPECT_OK(GRPCSearchRequestToParameters(
-      *omitted_request, /*context=*/nullptr, &decoded_omitted));
+  VMSDK_EXPECT_OK(
+      GRPCSearchRequestToParameters(*omitted_request, &decoded_omitted));
   EXPECT_FALSE(decoded_omitted.ef.has_value());
 
   UnitTestSearchParameters explicit_value;
@@ -310,8 +306,8 @@ TEST_F(SearchConverterTest, EfRuntimePresenceRoundTrips) {
   EXPECT_EQ(explicit_request->ef(), 200u);
 
   UnitTestSearchParameters decoded_explicit;
-  VMSDK_EXPECT_OK(GRPCSearchRequestToParameters(
-      *explicit_request, /*context=*/nullptr, &decoded_explicit));
+  VMSDK_EXPECT_OK(
+      GRPCSearchRequestToParameters(*explicit_request, &decoded_explicit));
   EXPECT_EQ(decoded_explicit.ef, 200u);
 }
 
@@ -328,8 +324,7 @@ TEST_F(SearchConverterTest, HybridPolicyRoundTrips) {
     ASSERT_NE(request, nullptr);
 
     UnitTestSearchParameters decoded;
-    VMSDK_EXPECT_OK(
-        GRPCSearchRequestToParameters(*request, /*context=*/nullptr, &decoded));
+    VMSDK_EXPECT_OK(GRPCSearchRequestToParameters(*request, &decoded));
     EXPECT_EQ(decoded.hybrid_policy, value);
   }
 }

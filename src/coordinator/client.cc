@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -141,16 +142,27 @@ void ClientImpl::GetGlobalMetadata(GetGlobalMetadataCallback done) {
 
 void ClientImpl::SearchIndexPartition(
     std::unique_ptr<SearchIndexPartitionRequest> request,
-    SearchIndexPartitionCallback done) {
+    std::stop_token stop_token, SearchIndexPartitionCallback done) {
   struct SearchIndexPartitionArgs {
+    struct TryCancelCallback {
+      SearchIndexPartitionArgs *args;
+      void operator()() const {
+        args->client_cancelled.store(true, std::memory_order_release);
+        args->context.TryCancel();
+      }
+    };
+
     ::grpc::ClientContext context;
     std::unique_ptr<SearchIndexPartitionRequest> request;
     google::protobuf::Arena arena;
     SearchIndexPartitionResponse *response{nullptr};
     SearchIndexPartitionCallback callback;
     std::unique_ptr<vmsdk::StopWatch> latency_sample;
+    std::atomic<bool> client_cancelled{false};
+    std::optional<std::stop_callback<TryCancelCallback>> stop_callback;
   };
   auto args = std::make_unique<SearchIndexPartitionArgs>();
+  auto args_raw = args.get();
   args->response =
       google::protobuf::Arena::Create<SearchIndexPartitionResponse>(
           &args->arena);
@@ -159,7 +171,10 @@ void ClientImpl::SearchIndexPartition(
   args->callback = std::move(done);
   args->request = std::move(request);
   args->latency_sample = SAMPLE_EVERY_N(100);
-  auto *args_raw = args.release();
+  args->stop_callback.emplace(
+      std::move(stop_token),
+      SearchIndexPartitionArgs::TryCancelCallback{args_raw});
+  args.release();
   Metrics::GetStats().coordinator_bytes_out.fetch_add(
       args_raw->request->ByteSizeLong(), std::memory_order_relaxed);
   stub_->async()->SearchIndexPartition(
@@ -168,6 +183,13 @@ void ClientImpl::SearchIndexPartition(
       [args_raw](const grpc::Status &s) mutable {
         GRPCSuspensionGuard guard(GRPCSuspender::Instance());
         auto args = std::unique_ptr<SearchIndexPartitionArgs>(args_raw);
+        // Unregister before invoking the callback so a callback that cancels
+        // the fanout (e.g. ALLSHARDS HandleResponse -> CancelFanout) cannot
+        // trigger this completed RPC's stop_callback and misclassify a peer
+        // CANCELLED.
+        args->stop_callback.reset();
+        const bool client_cancelled =
+            args->client_cancelled.load(std::memory_order_acquire);
         const uint64_t response_bytes =
             s.ok() ? args->response->ByteSizeLong() : 0;
         args->callback(s, *args->response);
@@ -179,6 +201,13 @@ void ClientImpl::SearchIndexPartition(
               .SubmitSample(std::move(args->latency_sample));
           Metrics::GetStats().coordinator_bytes_in.fetch_add(
               response_bytes, std::memory_order_relaxed);
+        } else if (s.error_code() == grpc::StatusCode::CANCELLED &&
+                   client_cancelled) {
+          // A CANCELLED status is only counted as a proactive fanout cancel
+          // when this client actually called TryCancel(). A peer-returned
+          // CANCELLED (e.g. remote shard timeout) is counted as a failure.
+          Metrics::GetStats()
+              .coordinator_client_search_index_partition_cancelled_cnt++;
         } else {
           Metrics::GetStats()
               .coordinator_client_search_index_partition_failure_cnt++;

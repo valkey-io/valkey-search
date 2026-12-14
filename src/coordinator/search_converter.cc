@@ -338,9 +338,9 @@ static absl::StatusOr<std::unique_ptr<query::Predicate>> BuildPredicateFromGRPC(
 
 absl::Status GRPCSearchRequestToParameters(
     const SearchIndexPartitionRequest& request,
-    grpc::CallbackServerContext* context, query::SearchParameters* parameters) {
+    query::SearchParameters* parameters) {
   parameters->timeout_ms = request.timeout_ms();
-  parameters->cancellation_token = cancel::Make(request.timeout_ms(), context);
+  parameters->cancellation_token = cancel::Make(request.timeout_ms());
   parameters->db_num = request.db_num();
   parameters->index_schema_name = request.index_schema_name();
   parameters->attribute_alias = request.attribute_alias();

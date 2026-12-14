@@ -20,6 +20,7 @@
 #include "src/coordinator/coordinator.grpc.pb.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/query/search.h"
+#include "src/utils/cancel.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/thread_pool.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
@@ -33,6 +34,21 @@ struct RemoteResponderSearch;
 // operation (the gRPC reactor for single-arm, the multi-arm completion
 // counter for multi-arm).
 using ArmCompletionCallback = absl::AnyInvocable<void(grpc::Status)>;
+
+// Unary reactor that drives remote search cancellation directly from gRPC
+// OnCancel() instead of polling CallbackServerContext::IsCancelled().
+// Self-deletes in OnDone() once gRPC finishes all reactor callbacks.
+class CancellableUnaryReactor final : public grpc::ServerUnaryReactor {
+ public:
+  explicit CancellableUnaryReactor(cancel::Token token)
+      : token_(std::move(token)) {}
+
+  void OnCancel() override;
+  void OnDone() override;
+
+ private:
+  cancel::Token token_;
+};
 
 class Service final : public Coordinator::CallbackService {
  public:
@@ -85,9 +101,9 @@ class Service final : public Coordinator::CallbackService {
   // makes a search failure hard even when the caller allowed partial results:
   // a shard that answers one arm but not the other would contribute one-sided
   // documents to the coordinator's fusion. See RemoteResponderSearch.
-  void SearchOneArm(grpc::CallbackServerContext* context,
-                    const SearchIndexPartitionRequest& request,
+  void SearchOneArm(const SearchIndexPartitionRequest& request,
                     SearchIndexPartitionResponse* response,
+                    cancel::Token cancellation_token,
                     ArmCompletionCallback on_done, bool multi_arm = false);
 
   void EnqueueSearchRequest(

@@ -35,6 +35,7 @@
 #include "src/metrics.h"
 #include "src/query/search.h"
 #include "src/schema_manager.h"
+#include "src/utils/cancel.h"
 #include "src/valkey_search.h"
 #include "src/valkey_search_options.h"
 #include "vmsdk/src/debug.h"
@@ -52,6 +53,13 @@ namespace valkey_search::coordinator {
 CONTROLLED_SIZE_T(ForceRemoteFailCount, 0);
 CONTROLLED_SIZE_T(ForceIndexNotFoundError, 0);
 CONTROLLED_BOOLEAN(ForceServerQueueDepthExceeded, false);
+
+void CancellableUnaryReactor::OnCancel() {
+  GRPCSuspensionGuard guard(GRPCSuspender::Instance());
+  token_.CancelFromGRPC();
+}
+
+void CancellableUnaryReactor::OnDone() { delete this; }
 
 grpc::ServerUnaryReactor *Service::GetGlobalMetadata(
     grpc::CallbackServerContext *context,
@@ -234,16 +242,17 @@ void Service::EnqueueSearchRequest(
 
 DEV_INTEGER_COUNTER(grpc, search_index_rpc_requests);
 
-void Service::SearchOneArm(grpc::CallbackServerContext *context,
-                           const SearchIndexPartitionRequest &request,
+void Service::SearchOneArm(const SearchIndexPartitionRequest &request,
                            SearchIndexPartitionResponse *response,
+                           cancel::Token cancellation_token,
                            ArmCompletionCallback on_done, bool multi_arm) {
   search_index_rpc_requests.Increment();
   auto latency_sample = SAMPLE_EVERY_N(100);
   auto StatusWrapper = [&]() -> absl::Status {
     auto search_operation = std::make_unique<RemoteResponderSearch>();
-    VMSDK_RETURN_IF_ERROR(GRPCSearchRequestToParameters(
-        request, context, search_operation.get()));
+    VMSDK_RETURN_IF_ERROR(
+        GRPCSearchRequestToParameters(request, search_operation.get()));
+    search_operation->cancellation_token = std::move(cancellation_token);
     search_operation->multi_arm = multi_arm;
 
     // perform index consistency check (index fingerprint/version), required
@@ -288,8 +297,12 @@ grpc::ServerUnaryReactor *Service::SearchIndexPartition(
     const SearchIndexPartitionRequest *request,
     SearchIndexPartitionResponse *response) {
   GRPCSuspensionGuard guard(GRPCSuspender::Instance());
-  grpc::ServerUnaryReactor *reactor = context->DefaultReactor();
-  SearchOneArm(context, *request, response,
+  auto token = cancel::Make(request->timeout_ms());
+  if (context->IsCancelled()) {
+    token.CancelFromGRPC();
+  }
+  auto *reactor = new CancellableUnaryReactor(token);
+  SearchOneArm(*request, response, std::move(token),
                [reactor](grpc::Status s) { reactor->Finish(s); });
   return reactor;
 }
@@ -299,10 +312,10 @@ grpc::ServerUnaryReactor *Service::MultiSearchIndexPartition(
     const MultiSearchIndexPartitionRequest *request,
     MultiSearchIndexPartitionResponse *response) {
   GRPCSuspensionGuard guard(GRPCSuspender::Instance());
-  grpc::ServerUnaryReactor *reactor = context->DefaultReactor();
   const int n = request->sub_requests_size();
 
   if (n == 0) {
+    grpc::ServerUnaryReactor *reactor = context->DefaultReactor();
     reactor->Finish(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                                  "MultiSearch with no arms"));
     return reactor;
@@ -320,6 +333,7 @@ grpc::ServerUnaryReactor *Service::MultiSearchIndexPartition(
             head.index_fingerprint_version().version() ||
         sub.slot_fingerprint() != head.slot_fingerprint() ||
         sub.timeout_ms() != head.timeout_ms()) {
+      grpc::ServerUnaryReactor *reactor = context->DefaultReactor();
       reactor->Finish(grpc::Status(
           grpc::StatusCode::INVALID_ARGUMENT,
           "MultiSearch sub-requests must share db_num, index_schema_name, "
@@ -327,6 +341,12 @@ grpc::ServerUnaryReactor *Service::MultiSearchIndexPartition(
       return reactor;
     }
   }
+
+  auto token = cancel::Make(head.timeout_ms());
+  if (context->IsCancelled()) {
+    token.CancelFromGRPC();
+  }
+  auto *reactor = new CancellableUnaryReactor(token);
 
   // 2. Pre-allocate per-arm response slots so they can be filled concurrently.
   for (int i = 0; i < n; ++i) {
@@ -352,7 +372,7 @@ grpc::ServerUnaryReactor *Service::MultiSearchIndexPartition(
   for (int i = 0; i < n; ++i) {
     auto *sub_resp = response->mutable_sub_responses(i);
     SearchOneArm(
-        context, request->sub_requests(i), sub_resp->mutable_response(),
+        request->sub_requests(i), sub_resp->mutable_response(), token,
         [sub_resp, completion, i](grpc::Status s) {
           if (s.ok()) {
             s = ToGrpcStatus(

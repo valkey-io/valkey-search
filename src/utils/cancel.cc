@@ -43,21 +43,18 @@ bool StopAndCount(std::stop_source &stop, vmsdk::info_field::Integer &counter) {
 Token::Token() noexcept
     : poll_frequency_(std::numeric_limits<size_t>::max()),
       stop_(std::nostopstate),
-      deadline_ms_(std::numeric_limits<long long>::max()),
-      context_(nullptr) {}
+      deadline_ms_(std::numeric_limits<long long>::max()) {}
 
-Token::Token(long long deadline_ms, grpc::CallbackServerContext *context,
-             size_t poll_frequency, std::function<bool()> check_for_testing)
+Token::Token(long long deadline_ms, size_t poll_frequency,
+             std::function<bool()> check_for_testing)
     : poll_frequency_(poll_frequency),
       deadline_ms_(deadline_ms),
-      context_(context),
       check_for_testing_(std::move(check_for_testing)) {}
 
 Token::Token(const Token &other)
     : poll_frequency_(other.poll_frequency_),
       stop_(other.stop_),
       deadline_ms_(other.deadline_ms_),
-      context_(other.context_),
       check_for_testing_(other.check_for_testing_) {}
 
 // Copy first, then move: a throwing copy leaves *this unchanged.
@@ -65,6 +62,12 @@ Token &Token::operator=(const Token &other) {
   Token copy(other);
   *this = std::move(copy);
   return *this;
+}
+
+void Token::CancelFromGRPC() {
+  if (StopAndCount(stop_, gRPCCancels)) {
+    VMSDK_LOG(DEBUG, nullptr) << "CANCEL: gRPC context cancelled";
+  }
 }
 
 bool Token::CheckSources() {
@@ -78,10 +81,6 @@ bool Token::CheckSources() {
         VMSDK_LOG(DEBUG, nullptr)
             << "CANCEL: Timeout reached, cancelling operation";
       }
-    } else if (context_ && context_->IsCancelled()) {
-      if (StopAndCount(stop_, gRPCCancels)) {
-        VMSDK_LOG(DEBUG, nullptr) << "CANCEL: gRPC context cancelled";
-      }
     } else if (ForceTimeout.GetValue()) {
       if (StopAndCount(stop_, ForceCancels)) {
         VMSDK_LOG(WARNING, nullptr) << "CANCEL: Timeout forced";
@@ -93,14 +92,14 @@ bool Token::CheckSources() {
   return stop_.stop_requested();
 }
 
-Token Make(long long timeout_ms, grpc::CallbackServerContext *context) {
+Token Make(long long timeout_ms) {
   long long deadline_ms = timeout_ms + ValkeyModule_Milliseconds();
-  return Token(deadline_ms, context, TimeoutPollFrequency.GetValue(),
+  return Token(deadline_ms, TimeoutPollFrequency.GetValue(),
                /*check_for_testing=*/nullptr);
 }
 
 Token MakeForTesting(std::function<bool()> check) {
-  return Token(std::numeric_limits<long long>::max(), nullptr,
+  return Token(std::numeric_limits<long long>::max(),
                /*poll_frequency=*/0, std::move(check));
 }
 

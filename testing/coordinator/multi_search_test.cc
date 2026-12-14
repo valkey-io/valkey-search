@@ -8,10 +8,14 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
 
+#include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "gmock/gmock.h"
 #include "grpcpp/grpcpp.h"
 #include "gtest/gtest.h"
@@ -19,6 +23,7 @@
 #include "src/coordinator/coordinator.grpc.pb.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/server.h"
+#include "src/utils/cancel.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
 #include "vmsdk/src/managed_pointers.h"
@@ -323,6 +328,178 @@ TEST_F(EnqueueRefusedTest, MultiArmFinishesWithUnavailable) {
       << "error_message: " << status.error_message();
   // gRPC drops the response message of a unary call that finishes non-OK, so
   // the per-arm sub_responses are not observable from the client here.
+}
+
+namespace {
+
+class HoldingReactorService final : public Coordinator::CallbackService {
+ public:
+  grpc::ServerUnaryReactor* SearchIndexPartition(
+      grpc::CallbackServerContext*, const SearchIndexPartitionRequest* request,
+      SearchIndexPartitionResponse*) override {
+    auto token = cancel::Make(request->timeout_ms());
+    auto* reactor = new CancellableUnaryReactor(token);
+    {
+      absl::MutexLock lock(&mu_);
+      latest_token_ = std::move(token);
+      latest_reactor_ = reactor;
+    }
+    if (on_rpc_entered_) {
+      on_rpc_entered_->Notify();
+    }
+    return reactor;
+  }
+
+  void FinishLatest(const grpc::Status& status) {
+    grpc::ServerUnaryReactor* reactor = nullptr;
+    {
+      absl::MutexLock lock(&mu_);
+      reactor = std::exchange(latest_reactor_, nullptr);
+    }
+    if (reactor != nullptr) {
+      reactor->Finish(status);
+    }
+  }
+
+  cancel::Token LatestToken() {
+    absl::MutexLock lock(&mu_);
+    return latest_token_;
+  }
+
+  absl::Notification* on_rpc_entered_{nullptr};
+
+ private:
+  absl::Mutex mu_;
+  cancel::Token latest_token_;
+  grpc::ServerUnaryReactor* latest_reactor_{nullptr};
+};
+
+class ImmediateFinishReactorService final
+    : public Coordinator::CallbackService {
+ public:
+  grpc::ServerUnaryReactor* SearchIndexPartition(
+      grpc::CallbackServerContext*, const SearchIndexPartitionRequest* request,
+      SearchIndexPartitionResponse*) override {
+    auto token = cancel::Make(request->timeout_ms());
+    auto* reactor = new CancellableUnaryReactor(std::move(token));
+    reactor->Finish(grpc::Status::OK);
+    return reactor;
+  }
+};
+
+}  // namespace
+
+class CancellableUnaryReactorTest : public ValkeySearchTest {};
+
+// OnCancel must stop the token without any polling of IsCancelled().
+TEST_F(CancellableUnaryReactorTest, OnCancelStopsTokenWithoutPolling) {
+  HoldingReactorService service;
+  absl::Notification rpc_entered;
+  service.on_rpc_entered_ = &rpc_entered;
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  auto stub =
+      Coordinator::NewStub(server->InProcessChannel(grpc::ChannelArguments()));
+
+  grpc::ClientContext client_ctx;
+  client_ctx.set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(10));
+  SearchIndexPartitionRequest req;
+  req.set_timeout_ms(60000);
+  SearchIndexPartitionResponse resp;
+  absl::Notification rpc_done;
+  grpc::Status rpc_status;
+
+  stub->async()->SearchIndexPartition(
+      &client_ctx, &req, &resp, [&](grpc::Status status) {
+        rpc_status = std::move(status);
+        rpc_done.Notify();
+      });
+
+  ASSERT_TRUE(rpc_entered.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  cancel::Token server_token = service.LatestToken();
+  absl::Notification cancel_callback_fired;
+  std::stop_callback cb(server_token.GetStopToken(),
+                        [&] { cancel_callback_fired.Notify(); });
+  EXPECT_FALSE(server_token.GetStopToken().stop_requested());
+
+  client_ctx.TryCancel();
+  ASSERT_TRUE(
+      cancel_callback_fired.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_TRUE(server_token.GetStopToken().stop_requested());
+
+  service.FinishLatest(grpc::Status::CANCELLED);
+  ASSERT_TRUE(rpc_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(rpc_status.error_code(), grpc::StatusCode::CANCELLED);
+  server->Shutdown();
+}
+
+// Race TryCancel against Finish to verify reactor lifetime under TSAN/ASAN.
+TEST_F(CancellableUnaryReactorTest, ConcurrentCancelAndFinishStress) {
+  HoldingReactorService service;
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  auto stub =
+      Coordinator::NewStub(server->InProcessChannel(grpc::ChannelArguments()));
+
+  constexpr int kIterations = 100;
+  for (int i = 0; i < kIterations; ++i) {
+    absl::Notification rpc_entered;
+    service.on_rpc_entered_ = &rpc_entered;
+
+    grpc::ClientContext client_ctx;
+    client_ctx.set_deadline(std::chrono::system_clock::now() +
+                            std::chrono::seconds(10));
+    SearchIndexPartitionRequest req;
+    req.set_timeout_ms(60000);
+    SearchIndexPartitionResponse resp;
+    absl::Notification rpc_done;
+
+    stub->async()->SearchIndexPartition(
+        &client_ctx, &req, &resp, [&](grpc::Status) { rpc_done.Notify(); });
+    ASSERT_TRUE(rpc_entered.WaitForNotificationWithTimeout(absl::Seconds(10)));
+
+    std::atomic<bool> go{false};
+    std::thread canceller([&] {
+      while (!go.load(std::memory_order_acquire)) {
+      }
+      client_ctx.TryCancel();
+    });
+    go.store(true, std::memory_order_release);
+    service.FinishLatest(grpc::Status::OK);
+
+    canceller.join();
+    ASSERT_TRUE(rpc_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  }
+  server->Shutdown();
+}
+
+// Finishing synchronously inside the RPC method must delete cleanly in OnDone.
+TEST_F(CancellableUnaryReactorTest, SynchronousFinishDeletesReactorCleanly) {
+  ImmediateFinishReactorService service;
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  auto stub =
+      Coordinator::NewStub(server->InProcessChannel(grpc::ChannelArguments()));
+
+  grpc::ClientContext client_ctx;
+  client_ctx.set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(10));
+  SearchIndexPartitionRequest req;
+  req.set_timeout_ms(60000);
+  SearchIndexPartitionResponse resp;
+
+  grpc::Status status =
+      stub->SearchIndexPartition(&client_ctx, req, &resp);
+  EXPECT_TRUE(status.ok()) << status.error_message();
+  server->Shutdown();
 }
 
 }  // namespace valkey_search::coordinator

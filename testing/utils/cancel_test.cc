@@ -49,6 +49,19 @@ long long ForceCancels() {
              : std::atoll(info.c_str() + pos + field.size());
 }
 
+long long GRPCCancels() {
+  ValkeyModuleInfoCtx info_ctx;
+  vmsdk::info_field::DoSection(&info_ctx, "test-counters",
+                               /*for_crash_report=*/0);
+  const std::string info = info_ctx.info_capture.GetInfo();
+  const std::string field = "test-counter-gRPCCancels: ";
+  const auto pos = info.find(field);
+  EXPECT_NE(pos, std::string::npos) << info;
+  return pos == std::string::npos
+             ? -1
+             : std::atoll(info.c_str() + pos + field.size());
+}
+
 // Starts the threads together; each polls its own copy of the token once.
 void PollOnceConcurrently(cancel::Token &token, int threads) {
   std::atomic<int> ready{0};
@@ -96,7 +109,7 @@ class CancelTest : public vmsdk::ValkeyTest {
 // TSAN reports a data race here if the shared stop state is not thread-safe.
 TEST_F(CancelTest, ConcurrentPollersSeeCancel) {
   VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "1"));
-  auto token = cancel::Make(kOneHourMs, nullptr);
+  auto token = cancel::Make(kOneHourMs);
   constexpr int kPollers = 2;
   std::atomic<int> polling{0};
   std::vector<std::thread> pollers;
@@ -125,7 +138,7 @@ TEST_F(CancelTest, ConcurrentForcedTimeoutCountedOnce) {
   constexpr int kTokens = 1000;
   const long long before = ForceCancels();
   for (int i = 0; i < kTokens; ++i) {
-    auto token = cancel::Make(kOneHourMs, nullptr);
+    auto token = cancel::Make(kOneHourMs);
     PollOnceConcurrently(token, 2);
     EXPECT_TRUE(token.IsCancelled());
   }
@@ -137,7 +150,7 @@ TEST_F(CancelTest, ForcedTimeoutLandsWithinPollFrequency) {
   VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "10"));
   VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("ForceTimeout", "yes"));
   for (int i = 0; i < 3; ++i) {
-    auto token = cancel::Make(kOneHourMs, nullptr);
+    auto token = cancel::Make(kOneHourMs);
     int polls = 1;
     while (!token.IsCancelled()) {
       ++polls;
@@ -149,7 +162,7 @@ TEST_F(CancelTest, ForcedTimeoutLandsWithinPollFrequency) {
 // A copy shares the token's cancellation but counts its own polls.
 TEST_F(CancelTest, CopiesShareCancelAndCountOwnPolls) {
   VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "10"));
-  auto token = cancel::Make(kOneHourMs, nullptr);
+  auto token = cancel::Make(kOneHourMs);
   for (int i = 0; i < 10; ++i) {
     EXPECT_FALSE(token.IsCancelled());
   }
@@ -162,14 +175,14 @@ TEST_F(CancelTest, CopiesShareCancelAndCountOwnPolls) {
   EXPECT_TRUE(token.IsCancelled());
   EXPECT_TRUE(copy.IsCancelled());
 
-  auto other = cancel::Make(kOneHourMs, nullptr);
+  auto other = cancel::Make(kOneHourMs);
   cancel::Token(other).Cancel();
   EXPECT_TRUE(other.IsCancelled());
 }
 
 // Check that Cancel invokes a stop callback once.
 TEST_F(CancelTest, StopCallbackFiresOnCancel) {
-  auto token = cancel::Make(kOneHourMs, nullptr);
+  auto token = cancel::Make(kOneHourMs);
   int fired = 0;
   std::stop_callback stop_callback(token.GetStopToken(), [&] { ++fired; });
   EXPECT_EQ(fired, 0);
@@ -183,7 +196,7 @@ TEST_F(CancelTest, StopCallbackFiresOnCancel) {
 
 // Check that a stopped token invokes a new callback immediately.
 TEST_F(CancelTest, StopCallbackFiresImmediatelyIfAlreadyCancelled) {
-  auto token = cancel::Make(kOneHourMs, nullptr);
+  auto token = cancel::Make(kOneHourMs);
   token.Cancel();
   bool fired = false;
   // A stop callback runs at registration if the token is stopped.
@@ -193,7 +206,7 @@ TEST_F(CancelTest, StopCallbackFiresImmediatelyIfAlreadyCancelled) {
 
 // A copy's stop token follows the shared stop state.
 TEST_F(CancelTest, CopyStopTokenFollowsSharedCancel) {
-  auto token = cancel::Make(kOneHourMs, nullptr);
+  auto token = cancel::Make(kOneHourMs);
   cancel::Token copy = token;
   bool fired = false;
   std::stop_callback stop_callback(copy.GetStopToken(), [&] { fired = true; });
@@ -203,7 +216,7 @@ TEST_F(CancelTest, CopyStopTokenFollowsSharedCancel) {
 
 // Check that an expired deadline requests stop.
 TEST_F(CancelTest, TimeoutRequestsStop) {
-  auto token = cancel::Make(0, nullptr);  // Deadline has already passed.
+  auto token = cancel::Make(0);  // Deadline has already passed.
   bool fired = false;
   std::stop_callback stop_callback(token.GetStopToken(), [&] { fired = true; });
   // Poll until the deadline check runs.
@@ -218,7 +231,7 @@ TEST_F(CancelTest, TimeoutRequestsStop) {
 
 // Check that a forced timeout requests stop.
 TEST_F(CancelTest, ForceTimeoutRequestsStop) {
-  auto token = cancel::Make(kOneHourMs, nullptr);
+  auto token = cancel::Make(kOneHourMs);
   bool fired = false;
   std::stop_callback stop_callback(token.GetStopToken(), [&] { fired = true; });
   VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "1"));
@@ -229,6 +242,25 @@ TEST_F(CancelTest, ForceTimeoutRequestsStop) {
   }
   EXPECT_TRUE(cancelled);
   EXPECT_TRUE(fired);
+}
+
+// Check that CancelFromGRPC stops the token, fires callbacks, and counts once.
+TEST_F(CancelTest, CancelFromGRPCStopsTokenAndFiresCallback) {
+  auto token = cancel::Make(kOneHourMs);
+  const long long before = GRPCCancels();
+  int fired = 0;
+  std::stop_callback stop_callback(token.GetStopToken(), [&] { ++fired; });
+
+  token.CancelFromGRPC();
+  EXPECT_EQ(fired, 1);
+  EXPECT_TRUE(token.GetStopToken().stop_requested());
+  EXPECT_TRUE(token.IsCancelled());
+  EXPECT_EQ(GRPCCancels() - before, 1);
+
+  // Repeated calls must be idempotent.
+  token.CancelFromGRPC();
+  EXPECT_EQ(fired, 1);
+  EXPECT_EQ(GRPCCancels() - before, 1);
 }
 
 }  // namespace

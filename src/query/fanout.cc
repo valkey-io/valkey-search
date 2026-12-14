@@ -517,7 +517,7 @@ absl::Status PerformSearchFanoutAsync(
   if (has_local_target) {
     auto local_parameters = std::make_unique<LocalResponderSearch>();
     VMSDK_RETURN_IF_ERROR(coordinator::GRPCSearchRequestToParameters(
-        *request, nullptr, local_parameters.get()));
+        *request, local_parameters.get()));
     local_parameters->tracker = tracker;
     // Use the shared token for local and remote cancellation.
     local_parameters->cancellation_token = tracker->token;
@@ -840,7 +840,7 @@ absl::Status PerformMultiSearchFanoutAsync(
     for (size_t i = 0; i < num_arms; ++i) {
       auto local_parameters = std::make_unique<LocalMultiArmResponder>();
       auto convert = coordinator::GRPCSearchRequestToParameters(
-          *arm_requests[i], nullptr, local_parameters.get());
+          *arm_requests[i], local_parameters.get());
       if (!convert.ok()) {
         gate->Report(i, nullptr, convert);
         continue;

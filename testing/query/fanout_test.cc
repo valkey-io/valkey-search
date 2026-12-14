@@ -146,7 +146,7 @@ class FanoutCancellationTest : public ValkeySearchTest {
     parameters->db_num = 0;
     parameters->no_content = true;
     parameters->enable_partial_results = enable_partial_results;
-    parameters->cancellation_token = cancel::Make(10000, nullptr);
+    parameters->cancellation_token = cancel::Make(10000);
     return parameters;
   }
 

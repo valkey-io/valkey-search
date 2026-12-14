@@ -162,8 +162,7 @@ absl::Status ExecuteCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
         parameters->index_schema->GetQueryTimeoutMs().value_or(
             options::GetDefaultTimeoutMs().GetValue());
     VMSDK_RETURN_IF_ERROR(Cmd::ParseAfterIndex(*parameters, itr));
-    parameters->cancellation_token =
-        cancel::Make(parameters->timeout_ms, nullptr);
+    parameters->cancellation_token = cancel::Make(parameters->timeout_ms);
     VMSDK_RETURN_IF_ERROR(
         AclPrefixCheck(ctx, acl::KeyAccess::kRead,
                        parameters->index_schema->GetKeyPrefixes()));

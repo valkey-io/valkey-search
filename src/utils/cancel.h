@@ -13,7 +13,6 @@
 #include <stop_token>
 
 #include "absl/base/attributes.h"
-#include "grpcpp/server_context.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search {
@@ -25,10 +24,10 @@ namespace cancel {
 // the operation has been cancelled, and if so, it should stop processing as
 // soon as possible.
 //
-// IsCancelled() is cheap on most calls: it checks the deadline, the gRPC
-// context and the debug controls only once every TimeoutPollFrequency + 1
-// calls. A copy of a token shares its cancellation but counts its own polls,
-// so each holder, and each thread that polls, keeps its own copy.
+// IsCancelled() is cheap on most calls: it checks the deadline and the
+// debug controls only once every TimeoutPollFrequency + 1 calls. A copy of a
+// token shares its cancellation but counts its own polls, so each holder, and
+// each thread that polls, keeps its own copy.
 //
 class Token {
  public:
@@ -55,15 +54,19 @@ class Token {
   // Keep callbacks non-blocking.
   void Cancel() { stop_.request_stop(); }
 
+  // Stops the token and increments the gRPCCancels counter once. Safe to call
+  // from ServerUnaryReactor::OnCancel().
+  void CancelFromGRPC();
+
   // A stop token that tracks this token's stop state, for stop_callbacks that
   // abort in-flight work (for example a gRPC call) when the query is cancelled.
   std::stop_token GetStopToken() const { return stop_.get_token(); }
 
  private:
-  friend Token Make(long long timeout_ms, grpc::CallbackServerContext *context);
+  friend Token Make(long long timeout_ms);
   friend Token MakeForTesting(std::function<bool()> check);
-  Token(long long deadline_ms, grpc::CallbackServerContext *context,
-        size_t poll_frequency, std::function<bool()> check_for_testing);
+  Token(long long deadline_ms, size_t poll_frequency,
+        std::function<bool()> check_for_testing);
 
   // Out of line so that IsCancelled() needs no stack frame.
   ABSL_ATTRIBUTE_NOINLINE bool CheckSources();
@@ -73,15 +76,13 @@ class Token {
   size_t poll_frequency_;
   std::stop_source stop_;  // Shared by a token and its copies
   long long deadline_ms_;
-  grpc::CallbackServerContext *context_;
   std::function<bool()> check_for_testing_;
 };
 
 //
-// Make a Cancellation Token based on a timeout and optionally a rGPC server
-// context
+// Make a Cancellation Token based on a timeout.
 //
-Token Make(long long timeout_ms, grpc::CallbackServerContext *context);
+Token Make(long long timeout_ms);
 
 //
 // Make a token for tests: it calls `check` on every poll and is cancelled once

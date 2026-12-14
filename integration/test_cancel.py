@@ -920,22 +920,19 @@ class TestCancelCME(ValkeySearchClusterTestCaseDebugMode):
                 ),
                 base_client_cancels + num_remotes,
             )
-            # Server-side OnCancel observability is out of scope (#1504); give
-            # loopback RST_STREAM frames a moment to reach the remote servers
-            # before releasing their Cancel pausepoint.
-            time.sleep(0.1)
+            # With OnCancel driving cancellation, remotes observe TryCancel
+            # immediately while paused at Cancel.
+            waiters.wait_for_equal(
+                lambda: self._check_info_sum("search_test-counter-gRPCCancels"),
+                base_grpc_cancels + num_remotes,
+            )
 
-            # Release remotes. They must see gRPC cancellation.
+            # Release remotes.
             for remote in remotes:
                 remote.execute_command("FT._DEBUG", "PAUSEPOINT", "RESET", "Cancel")
 
             assert error[0] is not None, "Expected the fanout search to fail"
             assert "cancelled" in error[0].lower(), f"Expected cancellation error, got: {error[0]}"
-            # Each remote must see TryCancel.
-            waiters.wait_for_equal(
-                lambda: self._check_info_sum("search_test-counter-gRPCCancels"),
-                base_grpc_cancels + num_remotes,
-            )
             # Exactly one shard (the coordinator's local search) initiated the
             # fanout-wide cancellation.
             self.check_info_sum(

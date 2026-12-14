@@ -729,7 +729,7 @@ class UnitTestSearchParameters : public query::SearchParameters {
   UnitTestSearchParameters() {
     timeout_ms = 10000;
     db_num = 0;
-    cancellation_token = cancel::Make(timeout_ms, nullptr);
+    cancellation_token = cancel::Make(timeout_ms);
   }
   void QueryCompleteBackground(
       std::unique_ptr<SearchParameters> self) override {

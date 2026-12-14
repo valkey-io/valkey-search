@@ -13,7 +13,6 @@
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
-#include "grpcpp/server_context.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/index_schema.h"
 #include "src/query/predicate.h"
@@ -37,7 +36,7 @@ std::unique_ptr<Predicate> PredicateToGRPCPredicate(
 
 absl::Status GRPCSearchRequestToParameters(
     const SearchIndexPartitionRequest& request,
-    grpc::CallbackServerContext* context, query::SearchParameters* parameters);
+    query::SearchParameters* parameters);
 
 std::unique_ptr<SearchIndexPartitionRequest> ParametersToGRPCSearchRequest(
     const query::SearchParameters& parameters);

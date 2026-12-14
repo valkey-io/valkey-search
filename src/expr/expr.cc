@@ -399,8 +399,9 @@ struct Dyadic : Expression {
     absl::string_view name;
     bool short_circuit = false;
   };
-  // Most chains have one or two operators, so those need no allocation.
-  using Steps = absl::InlinedVector<Step, 2>;
+  // Most nodes hold one operator. One inline step keeps such a node at 64
+  // bytes, one cache line, with no allocation for its steps.
+  using Steps = absl::InlinedVector<Step, 1>;
   Dyadic(ExprPtr lexpr, Steps steps)
       : lexpr_(std::move(lexpr)), steps_(std::move(steps)) {}
   Value Evaluate(EvalContext &ctx, const Record &record) const override {

@@ -29,6 +29,7 @@
 #include "src/index_schema.h"
 #include "src/indexes/index_base.h"
 #include "src/indexes/scoring/scorer.h"
+#include "src/indexes/sparse.h"
 #include "src/indexes/vector_base.h"
 #include "src/query/predicate.h"
 #include "src/query/query_context.h"
@@ -38,6 +39,7 @@
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/sharded_atomic.h"
 #include "vmsdk/src/thread_pool.h"
+#include "vmsdk/src/time_sliced_mrmw_mutex.h"
 
 namespace valkey_search::query {
 
@@ -135,9 +137,33 @@ inline std::ostream &operator<<(std::ostream &os, const ReturnAttribute &r) {
   return os;
 }
 
-// Wrapper for search results that trims the neighbor deque based on query type
-
 struct SearchParameters;
+
+// One KNN arm. The coordinator validates options and keeps the ranking policy.
+// Each executing shard decodes its own query once, before any early return.
+class KnnQuery {
+ public:
+  // Hybrid arms consume one command budget, including repeated PARAMS.
+  struct Budget {
+    size_t sparse_bytes_left{indexes::Sparse::kMaxVectorBytes};
+  };
+
+  static std::shared_ptr<KnnQuery> Create(
+      const std::shared_ptr<indexes::IndexBase> &index);
+  virtual ~KnnQuery() = default;
+  virtual absl::Status Validate(SearchParameters &params,
+                                absl::string_view blob) const = 0;
+  virtual absl::Status Decode(SearchParameters &params) = 0;
+  virtual absl::StatusOr<std::vector<indexes::Neighbor>> Search(
+      const SearchParameters &params, vmsdk::ReaderMutexLock &lock) const = 0;
+  virtual absl::StatusOr<float> RecomputeDistance(
+      const AttributeDataType &type, const RecordsMap &records,
+      absl::string_view identifier, absl::string_view query) const = 0;
+  virtual void ToSimilarity(std::vector<indexes::Neighbor> &hits) const = 0;
+  virtual bool PreferSmallerKey() const = 0;
+  virtual bool IsFatal(const absl::Status &status) const = 0;
+};
+
 struct SerializationRange;
 
 //
@@ -248,6 +274,11 @@ struct SearchParameters {
   std::string attribute_alias;
   vmsdk::UniqueValkeyString score_as;
   std::string query;
+  std::shared_ptr<KnnQuery> knn;
+  // In fanout only the local responder holds the decoded query for local hits.
+  const KnnQuery *ExecutedKnn() const {
+    return local_responder_ ? local_responder_->knn.get() : knn.get();
+  }
   uint32_t dialect{kDialect};
   uint32_t db_num_{0};
   bool local_only{false};
@@ -311,6 +342,7 @@ struct SearchParameters {
     absl::string_view filter_expression;
     absl::string_view score_as_string;
     absl::string_view query_vector_string;
+    KnnQuery::Budget knn_budget;
     absl::string_view k_string;
     absl::string_view ef_string;
     absl::string_view hybrid_policy_string;
@@ -442,6 +474,22 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode);
 absl::Status SearchAsync(std::unique_ptr<SearchParameters> parameters,
                          vmsdk::ThreadPool *thread_pool,
                          SearchMode search_mode);
+
+// All arms on a shard share one status. A recoverable failure must not mask
+// an invalid ranking or a required consistency check, in either callback order.
+inline bool PreferArmError(absl::StatusCode current, absl::StatusCode next,
+                           bool consistent) {
+  auto priority = [consistent](absl::StatusCode code) {
+    if (consistent && code == absl::StatusCode::kFailedPrecondition) {
+      return 3;
+    }
+    if (code == absl::StatusCode::kInvalidArgument) {
+      return 2;
+    }
+    return code == absl::StatusCode::kOk ? 0 : 1;
+  };
+  return priority(next) > priority(current);
+}
 
 // Test-only: returns an error if arm `arm_index` is forced to fail, else OK.
 absl::Status ForcedMultiArmFailure(size_t arm_index);

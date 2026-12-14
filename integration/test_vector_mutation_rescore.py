@@ -16,6 +16,7 @@ import struct
 import pytest
 
 from valkey.client import Valkey
+from valkey.exceptions import ResponseError
 from valkey_search_test_case import (
     ValkeySearchClusterTestCaseDebugMode,
     ValkeySearchTestCaseDebugMode,
@@ -204,6 +205,97 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
         assert result[0] == 3, result
         assert result[1::2] == [b"d:2", b"d:3", b"d:4"], result
 
+    @pytest.mark.parametrize("write, expected", [
+        (("HSET", "d:1", "vec", struct.pack("<If", 7, 0.5)), 0.5),
+        (("HSET", "d:1", "vec", struct.pack("<If", 8, 3.0)), None),
+        (("HSET", "d:1", "vec", b"invalid"), None),
+        (("HDEL", "d:1", "vec"), None),
+    ])
+    @pytest.mark.parametrize("large", [False, True])
+    def test_sparse_revalidation(self, write, expected, large):
+        """Updated sparse scores, overlap and field removal apply before reply."""
+        client = self.server.get_new_client()
+        if large and write[0] == "HSET":
+            tail = b"".join(struct.pack("<If", i, 0) for i in range(10, 10 + 8191))
+            write = (*write[:-1], write[-1] + tail)
+        self.Q = struct.pack("<If", 7, 1.0)
+        client.execute_command(
+            "FT.CREATE", self.INDEX, "ON", "HASH", "PREFIX", "1", "d:",
+            "SCHEMA", "price", "NUMERIC", "vec", "SPARSE")
+        for key, weight in (("d:1", 2.0), ("d:2", 1.0)):
+            client.hset(key, mapping={
+                "price": 1, "vec": struct.pack("<If", 7, weight)})
+        IndexingTestHelper.wait_for_indexing_complete_on_node(client, self.INDEX)
+        assert [k for k, _ in self.knn(client)] == [b"d:1", b"d:2"]
+
+        thread, err = self._park_mutation(client, *write)
+        try:
+            rows = self.knn(client)
+        finally:
+            self._release(client, thread, err)
+        assert rows == self.knn(client)
+        want = [(b"d:2", -1.0)]
+        if expected is not None:
+            want.append((b"d:1", -expected))
+        assert [(k, float(d)) for k, d in rows] == want
+
+    @pytest.mark.parametrize("hybrid", [False, True])
+    @pytest.mark.parametrize("partial", ["yes", "no"])
+    @pytest.mark.parametrize("large", [False, True])
+    def test_sparse_overflow_after_write(self, hybrid, partial, large):
+        """A valid but overflowing replacement must fail both reply paths."""
+        client = self.server.get_new_client()
+        client.config_set("search.enable-partial-results", partial)
+        self.Q = struct.pack("<If", 7, 2.0)
+        client.execute_command("FT.CREATE", self.INDEX, "ON", "HASH",
+                               "SCHEMA", "price", "NUMERIC", "vec", "SPARSE")
+        client.hset("d:1", mapping={"price": 1, "vec": struct.pack("<If", 7, 1)})
+        IndexingTestHelper.wait_for_indexing_complete_on_node(client, self.INDEX)
+        assert self.knn(client)[0][0] == b"d:1"
+        value = struct.pack("<If", 7, 3e38)
+        if large:
+            value += b"".join(struct.pack("<If", i, 0) for i in range(10, 10 + 8191))
+        write = ("HSET", "d:1", "vec", value)
+        before = client.info("SEARCH")
+        with pytest.raises(ResponseError, match="exceeds FLOAT32"):
+            if hybrid:
+                self._hybrid_during_write(client, *write)
+            else:
+                thread, err = self._park_mutation(client, *write)
+                try:
+                    self.knn(client)
+                finally:
+                    self._release(client, thread, err)
+
+        if not hybrid:
+            after = client.info("SEARCH")
+            assert after["search_successful_requests_count"] == before["search_successful_requests_count"]
+            assert after["search_failure_requests_count"] == before["search_failure_requests_count"] + 1
+
+    @pytest.mark.parametrize("partial", ["yes", "no"])
+    def test_sparse_oversized_replacement(self, partial):
+        """A stale posting cannot revive an oversized, zero-padded field."""
+        client = self.server.get_new_client()
+        client.config_set("search.enable-partial-results", partial)
+        self.Q = struct.pack("<If", 7, 2.0)
+        client.execute_command("FT.CREATE", self.INDEX, "ON", "HASH",
+                               "SCHEMA", "price", "NUMERIC", "vec", "SPARSE")
+        for key in ("d:1", "d:2"):
+            client.hset(key, mapping={"price": 1, "vec": struct.pack("<If", 7, 1)})
+        IndexingTestHelper.wait_for_indexing_complete_on_node(client, self.INDEX)
+        assert len(self.knn(client)) == 2
+
+        # The matching prefix alone would overflow, but this field is invalid.
+        value = struct.pack("<If", 7, 3e38)
+        value += b"".join(struct.pack("<If", i, 0) for i in range(8, 8 + 8192))
+        thread, err = self._park_mutation(client, "HSET", "d:1", "vec", value)
+        try:
+            rows = self.knn(client)
+        finally:
+            self._release(client, thread, err)
+        assert [(key, float(d)) for key, d in rows] == [(b"d:2", -2)]
+        assert self.knn(client) == rows
+
     def setup_json_index(self, client: Valkey, data_type="FLOAT32") -> bytes:
         """Indexes j:1..j:4 at [i, 0, 0, 0] and returns the origin query."""
         client.execute_command(
@@ -265,7 +357,14 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
         bytes, so a moved vector is rescored rather than dropped."""
         client: Valkey = self.server.get_new_client()
         self.setup_json_index(client)
-        thread, err = self._park_mutation(client, *_JSON_WRITES["vector"])
+        during = self._hybrid_during_write(client, *_JSON_WRITES["vector"])
+        # VSIM exposes L2 similarity 1 / (1 + distance).
+        assert float(during[b"j:1"][b"vdist"]) == pytest.approx(1 / (1 + 25))
+        assert during == self._hybrid_rows(client)
+
+    def _hybrid_during_write(self, client, *write):
+        """Run both arms on the old index, then allow the mutation to finish."""
+        thread, err = self._park_mutation(client, *write)
         query_thread = None
         try:
             blocked_before = client.info("SEARCH").get(
@@ -281,11 +380,9 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
             self._release(client, thread, err)
             if query_thread is not None:
                 query_thread.join()
-        assert query_err[0] is None, query_err[0]
-        during = out[0]
-        # VSIM exposes L2 similarity 1 / (1 + distance), not the distance.
-        assert float(during[b"j:1"][b"vdist"]) == pytest.approx(1 / (1 + 25))
-        assert during == self._hybrid_rows(client)
+        if query_err[0] is not None:
+            raise query_err[0]
+        return out[0]
 
     def _hybrid_rows(self, client: Valkey):
         """{key: fields} from FT.HYBRID.

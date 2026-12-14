@@ -422,15 +422,15 @@ void FileSortByContent(RecordsMap &content, SortByContent sortby_content) {
 // per row through every KNN reply that names its columns.
 absl::StatusOr<float> RecomputeCurrentDistance(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
-    const query::SearchParameters &parameters, absl::string_view key,
+    const query::SearchParameters &parameters, const InternedStringPtr &key,
     const std::string &vector_identifier, const RecordsMap &fetched,
-    const indexes::VectorBase &vector_index) {
+    const KnnQuery &knn) {
   if (fetched.contains(vector_identifier)) {
-    return vector_index.RecomputeDistance(attribute_data_type, fetched,
-                                          parameters.query);
+    return knn.RecomputeDistance(attribute_data_type, fetched,
+                                 vector_identifier, parameters.query);
   }
   vmsdk::ValkeySelectDbGuard select_db_guard(ctx, parameters.db_num);
-  auto key_str = vmsdk::MakeUniqueValkeyString(key);
+  auto key_str = vmsdk::MakeUniqueValkeyString(key->Str());
   auto key_obj = vmsdk::MakeUniqueValkeyOpenKey(
       ctx, key_str.get(), VALKEYMODULE_OPEN_KEY_NOEXPIRE | VALKEYMODULE_READ);
   if (!key_obj) {
@@ -445,18 +445,18 @@ absl::StatusOr<float> RecomputeCurrentDistance(
   // which outlives the fetch.
   absl::flat_hash_set<absl::string_view> want;
   want.insert(vector_identifier);
-  VMSDK_ASSIGN_OR_RETURN(auto records,
-                         attribute_data_type.FetchAllAttributes(
-                             ctx, vector_identifier, key_obj.get(), key, want));
-  return vector_index.RecomputeDistance(attribute_data_type, records,
-                                        parameters.query);
+  VMSDK_ASSIGN_OR_RETURN(auto records, attribute_data_type.FetchAllAttributes(
+                                           ctx, vector_identifier,
+                                           key_obj.get(), key->Str(), want));
+  return knn.RecomputeDistance(attribute_data_type, records, vector_identifier,
+                               parameters.query);
 }
 
 // Adds all local content for neighbors to the list of neighbors.
 //
 // Any neighbors already contained in the attribute content map will be skipped.
 // Any data not found locally will be skipped.
-void ProcessNeighborsForReply(
+absl::Status ProcessNeighborsForReply(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     std::vector<indexes::Neighbor> &neighbors,
     const query::SearchParameters &parameters,
@@ -483,14 +483,7 @@ void ProcessNeighborsForReply(
   // TrimResults already read. This mirrors the coordinator's own
   // per_arm_score_is_distance in ft_hybrid_parser.cc.
   const bool ranks_on_distance = !parameters.ScoreIsRelevance();
-  indexes::VectorBase *vector_index = nullptr;
-  if (!parameters.IsNonVectorQuery() && vector_identifier.has_value() &&
-      parameters.index_schema != nullptr) {
-    auto index = parameters.index_schema->GetIndex(parameters.attribute_alias);
-    if (index.ok()) {
-      vector_index = dynamic_cast<indexes::VectorBase *>(index->get());
-    }
-  }
+  const auto *knn = parameters.ExecutedKnn();
   // Lazily built by VerifyFilter on the first mutated document and reused for
   // the rest of the reply, so leaf resolution runs once instead of once per
   // recomputed document.
@@ -536,7 +529,7 @@ void ProcessNeighborsForReply(
     // A vector query's distance is stale for the same reason and is refreshed
     // the same way, against the vector the document holds now rather than the
     // one the index was carrying when the search ran.
-    if (vector_index != nullptr) {
+    if (knn && vector_identifier.has_value()) {
       auto db_seq = parameters.index_schema->TryGetDbMutationSequenceNumber(
           neighbor.external_id);
       if (!db_seq.has_value()) {
@@ -549,10 +542,12 @@ void ProcessNeighborsForReply(
       }
       if (*db_seq != neighbor.sequence_number) {
         auto distance = RecomputeCurrentDistance(
-            ctx, attribute_data_type, parameters, neighbor.external_id->Str(),
-            *vector_identifier, content.value(), *vector_index);
-        // No usable current vector: drop it, as above.
+            ctx, attribute_data_type, parameters, neighbor.external_id,
+            *vector_identifier, content.value(), *knn);
         if (!distance.ok()) {
+          if (knn->IsFatal(distance.status())) {
+            return distance.status();
+          }
           continue;
         }
         neighbor.distance = *distance;
@@ -649,6 +644,7 @@ void ProcessNeighborsForReply(
           return a.external_id->Str() < b.external_id->Str();
         });
   }
+  return absl::OkStatus();
 }
 
 }  // namespace valkey_search::query

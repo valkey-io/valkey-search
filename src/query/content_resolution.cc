@@ -79,9 +79,14 @@ void ResolveContent(std::unique_ptr<SearchParameters> params) {
     }
   }
 
-  query::ProcessNeighborsForReply(ctx.get(), attribute_data_type,
-                                  params->search_result.neighbors, *params,
-                                  vector_identifier);
+  auto status = query::ProcessNeighborsForReply(ctx.get(), attribute_data_type,
+                                                params->search_result.neighbors,
+                                                *params, vector_identifier);
+  if (!status.ok()) {
+    params->search_result.status = status;
+    params->QueryCompleteMainThread(std::move(params));
+    return;
+  }
 
   // 5. Adjust search_result.total_count for removed neighbors
   size_t removed = original_size - params->search_result.neighbors.size();

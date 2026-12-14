@@ -1,8 +1,6 @@
-The `FT.HYBRID` command runs two searches over one index and combines their results into a single ranked list.
+The `FT.HYBRID` command combines two to five independently ranked searches over one index. At least one arm must be a `VSIM` vector search. A `SEARCH` arm runs a text, tag or numeric query.
 
-The first search is the `SEARCH` arm: a text, tag or numeric query, scored for relevance the way `FT.SEARCH` scores one. The second is the `VSIM` arm: a vector similarity search, scored by distance. Each arm ranks its own matches independently.
-
-The two ranked lists are then fused into one. Fusion is what makes this a hybrid search rather than two searches: a document that both arms found is rewarded for appearing in both, and the `COMBINE` clause decides how the two arms' scores are weighed against each other.
+With `RRF`, arms can appear in any order. For example, two `VSIM` arms can combine [dense and sparse vectors](../managed_sparse.md#dense--sparse-rrf). `LINEAR` and `FUNCTION` require one `SEARCH` followed by one `VSIM`, as shown below.
 
 The fused list is then fed through the same processing stages as `FT.AGGREGATE`, so the result can be projected, filtered, grouped, sorted and trimmed before it is returned.
 
@@ -37,10 +35,10 @@ FT.HYBRID <index-name>
 ```
 
 - `<index-name>` (required): The index to query. Both arms search the same index.
-- `SEARCH <query>` (required): The non-vector arm. `<query>` is any query the search parser accepts, see [Search - query language](../topics/search-query.md). A vector query is rejected here — the vector search is the `VSIM` clause's job.
+- `SEARCH <query>` (optional for RRF): The non-vector arm. `<query>` is any query the search parser accepts, see [Search - query language](../topics/search-query.md). A vector query is rejected here — the vector search is the `VSIM` clause's job.
   - `SCORER <scorer>` (optional): The relevance scorer for this arm. The only supported scorer now is `BM25STD`, which is also the default.
   - `YIELD_SCORE_AS <alias>` (optional): Emits this arm's score under `<alias>`, making it available to `COMBINE FUNCTION` and to the processing stages.
-- `VSIM @<field> $<param>` (required): The vector arm. `@<field>` names a vector attribute of the index; the `@` is required. `$<param>` names a `PARAMS` entry that holds the query vector as a binary blob, which must be exactly the size the field's type and dimension call for; the `$` is required. The vector cannot be written inline.
+- `VSIM @<field> $<param>` (required): The vector arm. `@<field>` names a vector attribute of the index; the `@` is required. `$<param>` names a `PARAMS` entry that holds the query vector as a binary blob, which must match the dense field size or the [sparse pair format](../managed_sparse.md); the `$` is required. The vector cannot be written inline.
   - `KNN <count> [K <k>] [EF_RUNTIME <ef>] [SHARD_K_RATIO <ratio>]` (optional): The vector search parameters. `<count>` is a count of the arguments that follow within the block, not a count of parameters. `K` is the number of nearest neighbors to retrieve, between 1 and `search.max-vector-knn` (default 10000), and defaults to 10. The `VSIM` arm never contributes more than `K` documents to fusion, whatever the `WINDOW`. Omitting the whole block, or writing `KNN 0`, is the same as taking every default. `EF_RUNTIME` tunes the HNSW search breadth. `SHARD_K_RATIO` is accepted for compatibility and ignored.
   - `FILTER <expression>` or `FILTER <count> <expression> [POLICY ...]` (optional): A pre-filter, written in the [query language](../topics/search-query.md). The vector search considers only documents that match it. The filter decides membership only: this arm's score is still the vector similarity, never a text score.
     - `<count>` counts every token after it, the expression included, as in `FILTER 3 "@cat:{shoes}" POLICY ADHOC`. It may be left out when the filter is a bare expression, and is required when `POLICY` is given.
@@ -50,7 +48,7 @@ FT.HYBRID <index-name>
     - The policy values are literal tokens, not `PARAMS` references.
     - A `FILTER` that directly follows the `VSIM` clause is always this pre-filter, in query syntax, even when it was meant as a processing stage. `VSIM @vec $q FILTER "@price > 10"` is therefore an error. To filter the fused results with an expression, put the `FILTER` stage after `COMBINE`, `LOAD` or another stage. If more than one `FILTER` follows `VSIM`, only the last one is used.
   - `YIELD_SCORE_AS <alias>` (optional): As for the `SEARCH` arm. The value is this arm's similarity, as described in [Fusion methods](#fusion-methods), not the raw distance `FT.SEARCH` reports.
-- `COMBINE` (optional): How the two arms' results are fused. Defaults to `RRF` with its own defaults when the clause is absent. In every form, `<count>` is a count of the arguments that follow within the clause, not a count of sub-arguments; sub-arguments may appear in any order. See [Fusion methods](#fusion-methods) below.
+- `COMBINE` (optional): How the arms' results are fused. Defaults to `RRF` with its own defaults when the clause is absent. In every form, `<count>` is a count of the arguments that follow within the clause, not a count of sub-arguments; sub-arguments may appear in any order. See [Fusion methods](#fusion-methods) below.
 - `DIALECT 2` (optional): Specifies your dialect. The only supported dialect is 2, which is also the default.
 - `LOAD * | LOAD <count> <field> [AS <alias>] [...]` (optional): Which fields of the matched keys are loaded into the working set, exactly as for `FT.AGGREGATE`. Without a `LOAD` clause the result carries the key, the fused score, and any per-arm scores that were named. `AS <alias>` is always honored.
 - `PARAMS <count> <name> <value> [...]` (optional): `<count>` is the number of arguments, i.e. twice the number of name/value pairs. Used to supply the `VSIM` query vector. A `$name` reference inside either arm's query text is not substituted — the same limitation `FT.SEARCH` and `FT.AGGREGATE` have.
@@ -62,6 +60,7 @@ FT.HYBRID <index-name>
 
 Fusion sees each arm's results ranked best-first. The `VSIM` arm's distance, defined in [Vector Distance](../topics/search-scoring.md#vector-distance), is converted to a similarity before fusion:
 
+- `SPARSE` uses the dot product as similarity, the negative of the reported distance. Sparse arms reject `EF_RUNTIME` and `POLICY`.
 - `L2`: the similarity is `1 / (1 + distance)`, so a nearer document scores higher.
 - `COSINE`: the similarity is `1 - distance / 2`, so a nearer document scores higher.
 - `IP`: the similarity is `(1 + distance) / 2`, so a nearer document scores lower.
@@ -74,7 +73,7 @@ Fusion sees each arm's results ranked best-first. The `VSIM` arm's distance, def
 COMBINE RRF <count> [CONSTANT <c>] [WINDOW <w>] [YIELD_SCORE_AS <alias>]
 ```
 
-Reciprocal Rank Fusion scores a document by its _rank_ in each arm rather than by the arm's score, which makes it insensitive to the two arms producing scores on entirely different scales. A document at position `r` in an arm, counting from 1 for the arm's best result, contributes `1 / (c + r)`, and the contributions from both arms are summed. With the default constant, a document that is first in both arms scores `2/61`.
+Reciprocal Rank Fusion scores a document by its _rank_ in each arm rather than by the arm's score, which makes it insensitive to the arms producing scores on entirely different scales. A document at position `r` in an arm, counting from 1 for the arm's best result, contributes `1 / (c + r)`, and the contributions from all arms are summed. With the default constant, a document that is first in both arms scores `2/61`.
 
 - `CONSTANT <c>` (optional, default `60`): The `c` above. A larger constant flattens the difference between ranks. Must be a non-negative finite number; fractional values are honored.
 - `WINDOW <w>` (optional, default `20`): How many of each arm's top results take part in fusion.
@@ -147,7 +146,7 @@ An alias cannot be empty.
 
 `__score` cannot be used by `COMBINE ... YIELD_SCORE_AS` when the command has no `LOAD` clause, because that is already the name of the default score column; give the score a different name, or add a `LOAD` clause.
 
-A per-arm `YIELD_SCORE_AS` alias must differ from the fused score's name: `__score`, or the `COMBINE ... YIELD_SCORE_AS` alias if one is given. For example, `SEARCH ... YIELD_SCORE_AS fs ... COMBINE RRF 2 YIELD_SCORE_AS fs` is rejected.
+Per-arm aliases must be unique. A per-arm `YIELD_SCORE_AS` alias must differ from the fused score's name: `__score`, or the `COMBINE ... YIELD_SCORE_AS` alias if one is given. For example, `SEARCH ... YIELD_SCORE_AS fs ... COMBINE RRF 2 YIELD_SCORE_AS fs` is rejected.
 
 A score alias, per-arm or fused, cannot be the same as a column that a named `LOAD` list emits, including a name given with `AS`. Under `LOAD *`, a document field with the same name as a score alias is replaced by the score.
 
@@ -201,9 +200,9 @@ FT.HYBRID idx SEARCH "@title:shoes" YIELD_SCORE_AS ts VSIM @vec $q KNN 2 K 2 YIE
 ## Cluster behavior
 
 - `FT.HYBRID` takes no `SOMESHARDS`, `ALLSHARDS`, `CONSISTENT` or `INCONSISTENT` arguments. Partial and consistent results follow the `search.enable-partial-results` and `search.enable-consistent-results` configurations.
-- A shard where either arm fails is dropped for both arms: none of that shard's results from the other arm are fused either. An arm that no shard answered is an error, even when partial results are enabled. A cluster consistency failure is always an error.
+- A sparse `INVALID_ARGUMENT` error, including score overflow, fails the entire command even when partial results are enabled and other shards succeed. For recoverable shard failures, partial results exclude every arm from the affected shard. An arm that no shard answered is an error, even when partial results are enabled. A cluster consistency failure is always an error.
 - Each shard is asked for up to `max(WINDOW, 10)` results for the `SEARCH` arm and `max(K, WINDOW)` for the `VSIM` arm. A `COMBINE FUNCTION` with no `WINDOW` asks each shard for up to the widest window allowed, which can be costly.
-- In cluster mode each arm is checked against concurrent writes on its own shard, so on a given shard the two arms can see different write states.
+- In cluster mode each arm is checked against concurrent writes on its own shard, so on a given shard different arms can see different write states.
 - Text scores are computed per shard; see [Per-Shard Values](../topics/search-scoring.md#per-shard-values).
 
 ## Common errors
@@ -222,4 +221,4 @@ FT.HYBRID idx SEARCH "@title:shoes" YIELD_SCORE_AS ts VSIM @vec $q KNN 2 K 2 YIE
 - **`POLICY` is active inside a counted VSIM `FILTER`.** `ADHOC` forces exact filter-first execution and `BATCHES` forces vector-search-first execution with inline filtering. Other values, duplicate declarations, and placement outside the counted FILTER block are rejected.
 - **`BATCH_SIZE` is accepted but ignored.** It is valid only after `POLICY BATCHES`; fixed-size batch iteration is tracked separately.
 - **`NOCONTENT` is rejected.** `FT.HYBRID` always returns records; a query wanting keys only can ask for no `LOAD` clause.
-- **`FT.HYBRID` cannot run inside `MULTI`/`EXEC` or a Lua script**, and is unavailable when the reader thread pool is disabled. All three force synchronous execution, which cannot revalidate the two arms' results against concurrent writes.
+- **`FT.HYBRID` cannot run inside `MULTI`/`EXEC` or a Lua script**, and is unavailable when the reader thread pool is disabled. All three force synchronous execution, which cannot revalidate the arms' results against concurrent writes.

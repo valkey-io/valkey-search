@@ -41,53 +41,6 @@
 namespace valkey_search {
 namespace query {
 
-// Converts a pure vector arm's raw distances into the similarity that fusion
-// and the per-arm score alias both report.
-//
-// Every other arm carries a relevance score where higher is better (a text
-// arm's BM25 value), so this is what puts all arms on one footing: fusion can
-// then read Neighbor::score uniformly, LINEAR can sum the arms directly, and a
-// COMBINE FUNCTION expression sees the same number the user sees through
-// YIELD_SCORE_AS.
-//
-// The mapping depends on the metric, and these are the three Redis uses --
-// measured against the 8.4 query engine rather than derived, by reading the
-// distance FT.SEARCH reports for a document and the similarity the same
-// document's arm reports through FT.HYBRID:
-//
-//   L2      1 / (1 + d)   d >= 0, so this is in (0, 1]
-//   IP      (1 + d) / 2   d = 1 - dot, unbounded below, so this is unbounded
-//   COSINE  1 - d / 2     d in [0, 2], so this is in [0, 1]
-//
-// A single formula for all three was wrong in two ways. Inner-product
-// distances go well below -1 -- -499 for a document whose dot product with the
-// query is 500 -- which drove `1 / (1 + d)` through its pole and into the
-// guard, so the three best matches all reported 0 while the worst reported 1,
-// inverting the arm. And for cosine the two formulas agree at d of 0 and 1 but
-// not at 2, where opposed vectors should score 0 and scored 1/3.
-//
-// The guard is kept for L2, where a negative distance should not arise and a
-// pole is not worth risking on a float error.
-void ConvertVectorArmScoresToSimilarity(std::vector<indexes::Neighbor> &ns,
-                                        data_model::DistanceMetric metric) {
-  for (auto &n : ns) {
-    const double d = static_cast<double>(n.distance);
-    double similarity;
-    switch (metric) {
-      case data_model::DISTANCE_METRIC_IP:
-        similarity = (1.0 + d) / 2.0;
-        break;
-      case data_model::DISTANCE_METRIC_COSINE:
-        similarity = 1.0 - d / 2.0;
-        break;
-      default:
-        similarity = d > -1.0 ? 1.0 / (1.0 + d) : 0.0;
-        break;
-    }
-    n.score = static_cast<float>(similarity);
-  }
-}
-
 // Fuses the per-arm results into a single neighbor list using the configured
 // COMBINE method. The fused score lives in Neighbor::score and per-arm score
 // aliases are injected into attribute_contents (see rank_fusion.cc).
@@ -105,11 +58,10 @@ std::vector<indexes::Neighbor> BuildFusedNeighbors(
     // into SearchAsync at dispatch).
     if (i < params.per_arm_score_is_distance.size() &&
         params.per_arm_score_is_distance[i]) {
-      auto metric = i < params.per_arm_distance_metric.size()
-                        ? params.per_arm_distance_metric[i]
-                        : data_model::DISTANCE_METRIC_UNSPECIFIED;
-      ConvertVectorArmScoresToSimilarity(params.per_arm_results[i].neighbors,
-                                         metric);
+      if (i < params.per_arm_knn.size() && params.per_arm_knn[i]) {
+        params.per_arm_knn[i]->ToSimilarity(
+            params.per_arm_results[i].neighbors);
+      }
     }
     rank_fusion::ArmInput in;
     in.neighbors = &params.per_arm_results[i].neighbors;
@@ -352,10 +304,10 @@ absl::StatusOr<RecordsMap> FetchRecordForRevalidation(
 // matching, or newly near enough to enter the vector arm's top K. Those were
 // never in any arm's list and nothing short of re-running the arms would find
 // them. The single-arm path has the same limit.
-void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
+absl::Status RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
   vmsdk::VerifyMainThread();
   if (params.index_schema == nullptr) {
-    return;
+    return absl::OkStatus();
   }
   // Arm parameters come back in completion order, so they are indexed by the
   // arm_index each one recorded. An arm that failed to dispatch left a null.
@@ -407,25 +359,9 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
     const bool arm_score_is_distance =
         i < params.per_arm_score_is_distance.size() &&
         params.per_arm_score_is_distance[i];
-    indexes::VectorBase *vector_index = nullptr;
-    if (arm_score_is_distance) {
-      auto index = params.index_schema->GetIndex(arm->attribute_alias);
-      if (index.ok()) {
-        vector_index = dynamic_cast<indexes::VectorBase *>(index->get());
-      }
-    }
-    // Whether this arm's distances can be refreshed at all. Both operands are
-    // settled above, once for the arm, so this is a property of the arm rather
-    // than a decision to be taken per document -- it is hoisted to say so.
-    //
-    // When it is false, the loop below still drops documents that were deleted
-    // or that stopped matching, but the survivors keep the distance the search
-    // gave them: there is no way to compute a newer one. The arm was built
-    // from this same attribute_alias, so reaching here means the schema
-    // changed underneath the query.
-    const bool can_recompute_distance = arm_score_is_distance &&
-                                        vector_index != nullptr &&
-                                        vector_identifier[i].has_value();
+    const auto *knn = arm->ExecutedKnn();
+    const bool can_recompute_distance =
+        arm_score_is_distance && knn && vector_identifier[i].has_value();
     std::unique_ptr<query::QueryContext> query_ctx;
     std::vector<char> drop(neighbors.size(), 0);
     size_t dropped = 0;
@@ -466,9 +402,12 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
         continue;
       }
       if (can_recompute_distance) {
-        auto distance = vector_index->RecomputeDistance(attribute_data_type,
-                                                        records, arm->query);
+        auto distance = knn->RecomputeDistance(
+            attribute_data_type, records, *vector_identifier[i], arm->query);
         if (!distance.ok()) {
+          if (knn->IsFatal(distance.status())) {
+            return distance.status();
+          }
           // Missing or unusable current vector: no current distance.
           drop[j] = 1;
           ++dropped;
@@ -520,6 +459,7 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
                        });
     }
   }
+  return absl::OkStatus();
 }
 
 // SearchParameters used to drive the SINGLE, atomic, post-fusion content
@@ -615,6 +555,9 @@ class ArmGate : public query::SearchParameters {
  private:
   void DoComplete(std::unique_ptr<query::SearchParameters> /*self*/) {
     auto env = std::move(envelope);
+    if (search_result.status.ok()) {
+      search_result.status = RevalidateArmsBeforeFusion(*env);
+    }
     if (!search_result.status.ok()) {
       // A cancelled query or a dropped index. Surface it rather than fusing
       // whatever the arms happened to return.
@@ -624,7 +567,6 @@ class ArmGate : public query::SearchParameters {
       raw->blocked_client->UnblockClient();
       return;
     }
-    RevalidateArmsBeforeFusion(*env);
     FuseAndResolveLocal(std::move(env));
   }
 };

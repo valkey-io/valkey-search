@@ -143,8 +143,9 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
         cluster: ValkeyCluster = self.new_cluster_client()
         node0: Valkey = self.new_client_for_primary(0)
         # A one-thread pool replies inline on main, skipping that path.
-        assert int(node0.execute_command(
-            "CONFIG", "GET", "search.reader-threads")[1]) > 1
+        for node in self.nodes:
+            node.client.execute_command(
+                "CONFIG", "SET", "search.reader-threads", "4")
         node0.execute_command(
             "FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:",
             "SCHEMA", "n", "NUMERIC")
@@ -301,8 +302,9 @@ class TestFanout(ValkeySearchClusterTestCase):
                 "LIMIT", "0", "0", "LOCALONLY")[0] for p in primaries) == docs,
             timeout=15)
         # The coordinator only sends asynchronously from a pool of 2+ threads.
-        assert int(client.execute_command(
-            "CONFIG", "GET", "search.reader-threads")[1]) > 1
+        for node in self.nodes:
+            node.client.execute_command(
+                "CONFIG", "SET", "search.reader-threads", "4")
 
         # Each query returns a value independent of the order shards reply in,
         # so runs can be compared for equality.

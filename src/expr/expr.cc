@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/inlined_vector.h"
 #include "absl/strings/str_cat.h"
 #include "src/utils/scanner.h"
 #include "src/valkey_search_options.h"
@@ -398,7 +399,9 @@ struct Dyadic : Expression {
     absl::string_view name;
     bool short_circuit = false;
   };
-  Dyadic(ExprPtr lexpr, std::vector<Step> steps)
+  // Most chains have one or two operators, so those need no allocation.
+  using Steps = absl::InlinedVector<Step, 2>;
+  Dyadic(ExprPtr lexpr, Steps steps)
       : lexpr_(std::move(lexpr)), steps_(std::move(steps)) {}
   Value Evaluate(EvalContext &ctx, const Record &record) const override {
     Value value = lexpr_->Evaluate(ctx, record);
@@ -468,7 +471,7 @@ struct Dyadic : Expression {
     return (*step.func)(lvalue, rvalue);
   }
   ExprPtr lexpr_;
-  std::vector<Step> steps_;
+  Steps steps_;
 };
 
 bool IsIdentifierChar(int c) {
@@ -537,7 +540,7 @@ struct Compiler {
       DBG << "Dyadic Failed first: " << ops[0].name << "\n";
       return nullptr;
     }
-    std::vector<Dyadic::Step> steps;
+    Dyadic::Steps steps;
     while (s_.SkipWhiteSpacePeekByte() != EOF) {
       s = s_;
       bool found = false;
@@ -882,7 +885,7 @@ struct Compiler {
       if (!rvalue) {
         return absl::InvalidArgumentError("Invalid or missing expression");
       }
-      std::vector<Dyadic::Step> steps;
+      Dyadic::Steps steps;
       steps.push_back({std::move(rvalue), &FuncPower, "^"});
       lvalue = std::make_unique<Dyadic>(std::move(lvalue), std::move(steps));
     }

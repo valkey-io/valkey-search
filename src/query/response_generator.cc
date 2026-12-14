@@ -19,7 +19,6 @@
 #include "absl/strings/string_view.h"
 #include "src/attribute_data_type.h"
 #include "src/indexes/scoring/scorer.h"
-#include "src/indexes/sparse.h"
 #include "src/indexes/tag.h"
 #include "src/indexes/text/text_index.h"
 #include "src/indexes/vector_base.h"
@@ -413,40 +412,6 @@ void FileSortByContent(RecordsMap &content, SortByContent sortby_content) {
                                             std::move(sortby_content.value)));
 }
 
-// Re-scores a mutated KNN hit from its current fields. A null dense index
-// selects the sparse HASH field, whose query has already been decoded.
-absl::StatusOr<float> RecomputeKnnDistance(
-    const AttributeDataType &data_type, const RecordsMap &records,
-    const SearchParameters &parameters, absl::string_view identifier,
-    const indexes::VectorBase *dense_index, const InternedStringPtr &key) {
-  if (dense_index != nullptr) {
-    return dense_index->RecomputeDistance(data_type, records, parameters.query);
-  }
-  auto it = records.find(identifier);
-  if (it == records.end() || !it->second.value) {
-    return absl::NotFoundError("Sparse field not found");
-  }
-  // Local hybrid arms execute directly. In fanout the local responder owns
-  // the decoded query. Remote hits have already been checked on their shard.
-  const auto &executed =
-      parameters.local_responder_ ? *parameters.local_responder_ : parameters;
-  auto bytes = vmsdk::ToStringView(it->second.value.get());
-  if (bytes.size() > indexes::Sparse::kMaxInlineRecordBytes) {
-    if (executed.sparse_rescores) {
-      auto cached = executed.sparse_rescores->find(key);
-      if (cached != executed.sparse_rescores->end() &&
-          cached->second.sequence ==
-              parameters.index_schema->TryGetDbMutationSequenceNumber(key)) {
-        return cached->second.distance;
-      }
-    }
-    // A synchronous caller cannot yield to the reader pool. Never scan an
-    // unbounded value on the event loop or return a score for a stale version.
-    return absl::AbortedError("Sparse record changed during scoring; retry");
-  }
-  return indexes::Sparse::RecomputeDistance(bytes, executed.sparse_query);
-}
-
 // The distance from the query to the vector this document holds now, or an
 // error if it holds no usable one.
 //
@@ -459,10 +424,10 @@ absl::StatusOr<float> RecomputeCurrentDistance(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     const query::SearchParameters &parameters, const InternedStringPtr &key,
     const std::string &vector_identifier, const RecordsMap &fetched,
-    const indexes::VectorBase *vector_index) {
+    const KnnQuery &knn) {
   if (fetched.contains(vector_identifier)) {
-    return RecomputeKnnDistance(attribute_data_type, fetched, parameters,
-                                vector_identifier, vector_index, key);
+    return knn.RecomputeDistance(attribute_data_type, fetched,
+                                 vector_identifier, parameters.query);
   }
   vmsdk::ValkeySelectDbGuard select_db_guard(ctx, parameters.db_num);
   auto key_str = vmsdk::MakeUniqueValkeyString(key->Str());
@@ -483,8 +448,8 @@ absl::StatusOr<float> RecomputeCurrentDistance(
   VMSDK_ASSIGN_OR_RETURN(auto records, attribute_data_type.FetchAllAttributes(
                                            ctx, vector_identifier,
                                            key_obj.get(), key->Str(), want));
-  return RecomputeKnnDistance(attribute_data_type, records, parameters,
-                              vector_identifier, vector_index, key);
+  return knn.RecomputeDistance(attribute_data_type, records, vector_identifier,
+                               parameters.query);
 }
 
 // Adds all local content for neighbors to the list of neighbors.
@@ -518,17 +483,7 @@ absl::Status ProcessNeighborsForReply(
   // TrimResults already read. This mirrors the coordinator's own
   // per_arm_score_is_distance in ft_hybrid_parser.cc.
   const bool ranks_on_distance = !parameters.ScoreIsRelevance();
-  indexes::VectorBase *vector_index = nullptr;
-  bool sparse_index = false;
-  if (!parameters.IsNonVectorQuery() && vector_identifier.has_value() &&
-      parameters.index_schema != nullptr) {
-    auto index = parameters.index_schema->GetIndex(parameters.attribute_alias);
-    if (index.ok()) {
-      vector_index = dynamic_cast<indexes::VectorBase *>(index->get());
-      sparse_index =
-          (*index)->GetIndexerType() == indexes::IndexerType::kSparse;
-    }
-  }
+  const auto *knn = parameters.ExecutedKnn();
   // Lazily built by VerifyFilter on the first mutated document and reused for
   // the rest of the reply, so leaf resolution runs once instead of once per
   // recomputed document.
@@ -574,7 +529,7 @@ absl::Status ProcessNeighborsForReply(
     // A vector query's distance is stale for the same reason and is refreshed
     // the same way, against the vector the document holds now rather than the
     // one the index was carrying when the search ran.
-    if (vector_index != nullptr || sparse_index) {
+    if (knn && vector_identifier.has_value()) {
       auto db_seq = parameters.index_schema->TryGetDbMutationSequenceNumber(
           neighbor.external_id);
       if (!db_seq.has_value()) {
@@ -588,9 +543,9 @@ absl::Status ProcessNeighborsForReply(
       if (*db_seq != neighbor.sequence_number) {
         auto distance = RecomputeCurrentDistance(
             ctx, attribute_data_type, parameters, neighbor.external_id,
-            *vector_identifier, content.value(), vector_index);
+            *vector_identifier, content.value(), *knn);
         if (!distance.ok()) {
-          if (sparse_index && !absl::IsNotFound(distance.status())) {
+          if (knn->IsFatal(distance.status())) {
             return distance.status();
           }
           continue;

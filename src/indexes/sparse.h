@@ -28,11 +28,9 @@ class Sparse : public IndexBase {
   };
   Sparse() : IndexBase(IndexerType::kSparse) {}
 
-  // Shared by every sparse arm of one command, including repeated PARAMS.
-  static constexpr size_t kMaxQueryBytes = 64 * 1024;
-  // Bound inline rescoring to at most one query budget of input pairs.
-  // This is a scheduling threshold, not an ingestion limit.
-  static constexpr size_t kMaxInlineRecordBytes = kMaxQueryBytes;
+  // Cap each document and the combined query arms at 8,192 encoded pairs.
+  // Count zero weights too so mutation-time rescoring stays bounded.
+  static constexpr size_t kMaxVectorBytes = 64 * 1024;
   // Checks pair framing and charges the payload against the remaining budget.
   static absl::Status CheckQuerySize(absl::string_view blob, size_t &remaining);
 

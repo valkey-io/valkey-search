@@ -153,11 +153,12 @@ class RemoteResponderSearch : public query::SearchParameters {
   }
 
  private:
-  // Forward sparse errors, including score overflow, to the coordinator.
+  // Forward fatal ranking errors even when partial results are enabled.
   // Only the coordinator knows whether other shards can supply partial hits.
   void QueryCompleteImpl() {
     if (!search_result.status.ok() &&
-        (!enable_partial_results || multi_arm || is_sparse_query)) {
+        (!enable_partial_results || multi_arm ||
+         (knn && knn->IsFatal(search_result.status)))) {
       (*on_done)(ToGrpcStatus(search_result.status));
       RecordSearchMetrics(true, std::move(latency_sample));
       return;

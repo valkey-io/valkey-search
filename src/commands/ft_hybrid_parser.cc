@@ -28,7 +28,6 @@
 #include "src/commands/ft_search_parser.h"
 #include "src/expr/expr.h"
 #include "src/indexes/scoring/scorer.h"
-#include "src/indexes/sparse.h"
 #include "src/query/multi_search.h"
 #include "src/query/search.h"
 #include "src/valkey_search_options.h"
@@ -1144,10 +1143,10 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
   // share the params map with each arm so $name resolves identically. Also
   // run the per-arm pre/post-parse so an arm carrying a query string gets its
   // k/ef/query-blob populated.
-  size_t sparse_query_bytes_left = indexes::Sparse::kMaxQueryBytes;
+  KnnQuery::Budget knn_budget;
   for (size_t arm_index = 0; arm_index < env.arms.size(); ++arm_index) {
     auto &arm = env.arms[arm_index];
-    arm->parse_vars.sparse_query_bytes_left = sparse_query_bytes_left;
+    arm->parse_vars.knn_budget = knn_budget;
     arm->parse_vars.params = env.agg->parse_vars.params;
     arm->timeout_ms = env.timeout_ms;
     // Two paths:
@@ -1162,9 +1161,8 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
       // Resolve the vector field is actually a vector index.
       VMSDK_ASSIGN_OR_RETURN(auto index,
                              arm->index_schema->GetIndex(arm->attribute_alias));
-      if (index->GetIndexerType() != indexes::IndexerType::kHNSW &&
-          index->GetIndexerType() != indexes::IndexerType::kSparse &&
-          index->GetIndexerType() != indexes::IndexerType::kFlat) {
+      arm->knn = KnnQuery::Create(index);
+      if (!arm->knn) {
         return absl::InvalidArgumentError(absl::StrCat(
             "Index field `", arm->attribute_alias, "` is not a Vector index"));
       }
@@ -1193,23 +1191,8 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
       // of the same mistake read the same. Without it the wrong size is only
       // caught by VectorHNSW/VectorFlat::Search at execution, where
       // enable-partial-results turns an error into a silently empty arm.
-      auto *vector_index = dynamic_cast<indexes::VectorBase *>(index.get());
-      if (index->GetIndexerType() == indexes::IndexerType::kSparse) {
-        VMSDK_RETURN_IF_ERROR(indexes::Sparse::CheckQuerySize(
-            query_blob, arm->parse_vars.sparse_query_bytes_left));
-        if (arm->ef.has_value() || arm->hybrid_policy != HybridPolicy::kAuto) {
-          return absl::InvalidArgumentError(
-              "SPARSE does not support EF_RUNTIME or POLICY");
-        }
-      } else if (vector_index != nullptr &&
-                 query_blob.size() !=
-                     static_cast<size_t>(vector_index->GetVectorDataSize())) {
-        return absl::InvalidArgumentError(absl::StrCat(
-            "Error parsing vector similarity parameters: query vector blob "
-            "size (",
-            query_blob.size(), ") does not match index's expected size (",
-            vector_index->GetVectorDataSize(), ")."));
-      }
+      VMSDK_RETURN_IF_ERROR(arm->knn->Validate(*arm, query_blob)).SetPrepend()
+          << "Error parsing vector similarity parameters: ";
       arm->query = query_blob;
       // Default score_as if the user didn't YIELD_SCORE_AS.
       if (!arm->score_as) {
@@ -1235,7 +1218,7 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
             "A vector query is not supported in the SEARCH clause; use VSIM");
       }
     }
-    sparse_query_bytes_left = arm->parse_vars.sparse_query_bytes_left;
+    knn_budget = arm->parse_vars.knn_budget;
     // Record now whether this arm's score is a raw distance: `arms` is emptied
     // at dispatch (each shim is moved into SearchAsync), so fusion cannot ask
     // the arm later. Neighbor::score is a KNN distance only for a vector arm;
@@ -1246,23 +1229,7 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
     // overwrites with text relevance, which no FT.HYBRID arm can be written as
     // any more but which costs nothing to keep answering correctly.
     env.per_arm_score_is_distance.push_back(!arm->ScoreIsRelevance());
-    // And which metric produced it: the similarity a distance maps to differs
-    // by metric, and `arms` is emptied at dispatch.
-    auto metric = data_model::DISTANCE_METRIC_UNSPECIFIED;
-    bool sparse = false;
-    if (arm->IsVectorQuery() && env.index_schema != nullptr) {
-      auto index = env.index_schema->GetIndex(arm->attribute_alias);
-      if (index.ok()) {
-        sparse = (*index)->GetIndexerType() == indexes::IndexerType::kSparse;
-        auto *vector_index =
-            dynamic_cast<const indexes::VectorBase *>(index->get());
-        if (vector_index != nullptr) {
-          metric = vector_index->GetDistanceMetric();
-        }
-      }
-    }
-    env.per_arm_distance_metric.push_back(metric);
-    env.per_arm_sparse.push_back(sparse);
+    env.per_arm_knn.push_back(arm->knn);
   }
 
   // Clear the now-stale stack-local index_interface_ pointer.

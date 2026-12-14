@@ -58,6 +58,22 @@ class TestManagedSparse(ValkeySearchTestCaseBase):
             "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2",
         )
 
+    def test_sparse_document_limit(self):
+        """Count encoded pairs, including zeros, on insert and replacement."""
+        c = self.server.get_new_client()
+        self.setup_index(c)
+        q = sparse([(0, 1)])
+        full = q + sparse((i, 0) for i in range(1, 8192))
+        oversized = full + sparse([(8192, 0)])
+        c.hset("doc:a", "s", oversized)
+        c.hset("doc:b", "s", full)
+        waiters.wait_for_true(lambda: search(c, q) == [(b"doc:b", -1)])
+        c.hset("doc:b", "s", oversized)
+        waiters.wait_for_true(lambda: search(c, q) == [])
+        assert c.hget("doc:b", "s") == oversized
+        c.hset("doc:b", "s", q)
+        waiters.wait_for_true(lambda: search(c, q) == [(b"doc:b", -1)])
+
     def test_sparse_return_and_aggregate(self):
         """Both projections preserve the raw value, including embedded NULs."""
         c = self.server.get_new_client()
@@ -209,7 +225,8 @@ class TestManagedSparse(ValkeySearchTestCaseBase):
             with pytest.raises(ResponseError, match="uint32/FLOAT32 pairs"):
                 client.execute_command(*args, half[:-1])
 
-        client.hset("doc:long", "s", full + extra)
+        # A full-size document can still use a dimension beyond the pair cap.
+        client.hset("doc:long", "s", full[8:] + extra)
         waiters.wait_for_true(lambda: search(client, extra) == [(b"doc:long", -1)])
 
     def test_random_dot_products_and_dense_sparse_rrf(self):

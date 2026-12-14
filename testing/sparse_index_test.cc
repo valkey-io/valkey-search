@@ -95,7 +95,7 @@ TEST_F(SparseIndexTest, CancellationAndUnderflowProducePositiveZero) {
 // Invalid tails win over prefix overflow, and long scans honor cancellation.
 TEST_F(SparseIndexTest, StreamingRescoreValidatesTailAndPolls) {
   auto record = Encode({{1, 3e38f}});
-  for (uint32_t dim = 2; dim < 10000; ++dim) {
+  for (uint32_t dim = 2; dim < 8192; ++dim) {
     record += Encode({{dim, 0}});
   }
   auto token = Budget(2);
@@ -328,6 +328,11 @@ TEST_F(SparseIndexTest, CompactsMostlyZeroVectors) {
   ASSERT_EQ(entries->size(), 1);
   EXPECT_EQ(entries->front().dimension, 7);
   EXPECT_LT(entries->capacity(), 4096);
+  ASSERT_EQ(*Add("full", blob), RecordResult::kAdded);
+  blob += Encode({{8192, 0}});
+  EXPECT_EQ(*Add("large", blob), RecordResult::kInvalidData);
+  EXPECT_TRUE(
+      absl::IsNotFound(Sparse::RecomputeDistance(blob, {{7, 1}}).status()));
 }
 
 // Checks bounded cancellation during decode, planning and forward scoring.

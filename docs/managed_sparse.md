@@ -16,20 +16,19 @@ document vector is treated as a missing field. A query may use a zero-weight
 entry to represent an empty vector; FT.SEARCH rejects an empty PARAMS value.
 A command accepts up to 64 KiB (8,192 encoded pairs) of sparse query data in
 total. Each sparse arm counts separately, even when arms reuse a parameter.
-Document vectors and dimension IDs are independent of this query limit.
+The pair count does not restrict dimension IDs, which span the full uint32 range.
 
 The index subscribes to the normal HASH mutation lifecycle. HSET replaces the
 old vector, HDEL removes the field, DEL/expiry removes its postings. Invalid
 values follow the existing invalid-field policy. Schema metadata is persisted;
 postings are rebuilt from the HASH values during RDB loading, like TAG/NUMERIC.
 
-If a retained document changes before the reply, the shard rechecks its score.
-For replacements larger than 64 KiB, a reader validates and scores the
-retained value, then the main thread verifies the mutation sequence before
-using it. A synchronous query (for example inside a Lua script) cannot yield
-to a reader. If it encounters such a concurrent replacement, it returns
-`Sparse record changed during scoring; retry`. Unchanged large records use
-the normal posting lists.
+Each SPARSE field accepts up to 64 KiB (8,192 encoded pairs), including
+zero-weight pairs. An oversized HSET still stores the HASH value, but removes
+the old postings for that field. A subsequent valid update indexes it again.
+If a retained document changes before the reply, the shard rechecks its score
+against the current field using the same limit. Missing, invalid and oversized
+fields drop the hit. Score overflow remains an error even with partial results.
 
 Filtered searches choose between scoring matching forward vectors and
 accumulating the union of query posting lists. The planner compares the

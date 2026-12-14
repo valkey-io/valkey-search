@@ -39,6 +39,7 @@
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/sharded_atomic.h"
 #include "vmsdk/src/thread_pool.h"
+#include "vmsdk/src/time_sliced_mrmw_mutex.h"
 
 namespace valkey_search::query {
 
@@ -136,9 +137,33 @@ inline std::ostream &operator<<(std::ostream &os, const ReturnAttribute &r) {
   return os;
 }
 
-// Wrapper for search results that trims the neighbor deque based on query type
-
 struct SearchParameters;
+
+// One KNN arm. The coordinator validates options and keeps the ranking policy.
+// Each executing shard decodes its own query once, before any early return.
+class KnnQuery {
+ public:
+  // Hybrid arms consume one command budget, including repeated PARAMS.
+  struct Budget {
+    size_t sparse_bytes_left{indexes::Sparse::kMaxVectorBytes};
+  };
+
+  static std::shared_ptr<KnnQuery> Create(
+      const std::shared_ptr<indexes::IndexBase> &index);
+  virtual ~KnnQuery() = default;
+  virtual absl::Status Validate(SearchParameters &params,
+                                absl::string_view blob) const = 0;
+  virtual absl::Status Decode(SearchParameters &params) = 0;
+  virtual absl::StatusOr<std::vector<indexes::Neighbor>> Search(
+      const SearchParameters &params, vmsdk::ReaderMutexLock &lock) const = 0;
+  virtual absl::StatusOr<float> RecomputeDistance(
+      const AttributeDataType &type, const RecordsMap &records,
+      absl::string_view identifier, absl::string_view query) const = 0;
+  virtual void ToSimilarity(std::vector<indexes::Neighbor> &hits) const = 0;
+  virtual bool PreferSmallerKey() const = 0;
+  virtual bool IsFatal(const absl::Status &status) const = 0;
+};
+
 struct SerializationRange;
 
 //
@@ -249,16 +274,11 @@ struct SearchParameters {
   std::string attribute_alias;
   vmsdk::UniqueValkeyString score_as;
   std::string query;
-  // The executing shard retains the decoded query for planning, scoring and
-  // rescoring documents mutated before reply.
-  std::vector<indexes::Sparse::Entry> sparse_query;
-  bool is_sparse_query{false};
-  // Allocated only for retained hits overwritten with large sparse values.
-  struct SparseRescore {
-    MutationSequenceNumber sequence{0};
-    absl::StatusOr<float> distance;
-  };
-  std::unique_ptr<InternedStringHashMap<SparseRescore>> sparse_rescores;
+  std::shared_ptr<KnnQuery> knn;
+  // In fanout only the local responder holds the decoded query for local hits.
+  const KnnQuery *ExecutedKnn() const {
+    return local_responder_ ? local_responder_->knn.get() : knn.get();
+  }
   uint32_t dialect{kDialect};
   uint32_t db_num_{0};
   bool local_only{false};
@@ -322,7 +342,7 @@ struct SearchParameters {
     absl::string_view filter_expression;
     absl::string_view score_as_string;
     absl::string_view query_vector_string;
-    size_t sparse_query_bytes_left{indexes::Sparse::kMaxQueryBytes};
+    KnnQuery::Budget knn_budget;
     absl::string_view k_string;
     absl::string_view ef_string;
     absl::string_view hybrid_policy_string;

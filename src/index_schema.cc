@@ -1089,8 +1089,6 @@ MutationSequenceNumber IndexSchema::UpdateDbInfoKey(
 
     const auto &attr_pos = res.value();
     size_t data_len = mutated_attr.second.GetLength();
-    max_observed_attribute_bytes_ =
-        std::max(max_observed_attribute_bytes_, data_len);
     if (!mutated_attr.second.IsNull()) {
       attr_info_vec.emplace_back(attr_pos, data_len);
     }

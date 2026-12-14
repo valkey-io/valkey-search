@@ -450,6 +450,9 @@ TEST_F(ResponseGeneratorTest, VectorQueryDistanceRecomputedAndReordered) {
   ASSERT_TRUE(vector_index.ok());
   VMSDK_EXPECT_OK(
       parameters.index_schema->AddIndex("vec", "vec", vector_index.value()));
+  // This fixture enters the reply path directly, after KNN resolution.
+  parameters.knn = query::KnnQuery::Create(vector_index.value());
+  ASSERT_NE(parameters.knn, nullptr);
 
   // k1 carries the distance its old vector earned, which put it first.
   std::vector<indexes::Neighbor> neighbors;
@@ -537,6 +540,9 @@ TEST_F(ResponseGeneratorTest, VectorScoreOnlyArmRefreshesScoreWithDistance) {
   ASSERT_TRUE(vector_index.ok());
   VMSDK_EXPECT_OK(
       parameters.index_schema->AddIndex("vec", "vec", vector_index.value()));
+  // This fixture enters the reply path directly, after KNN resolution.
+  parameters.knn = query::KnnQuery::Create(vector_index.value());
+  ASSERT_NE(parameters.knn, nullptr);
 
   // As they arrive from the shard-side search: score == distance, because
   // ApplyHybridTextScore skips a vector_score_only arm.

@@ -216,7 +216,7 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
         """Updated sparse scores, overlap and field removal apply before reply."""
         client = self.server.get_new_client()
         if large and write[0] == "HSET":
-            tail = b"".join(struct.pack("<If", i, 0) for i in range(10, 8210))
+            tail = b"".join(struct.pack("<If", i, 0) for i in range(10, 10 + 8191))
             write = (*write[:-1], write[-1] + tail)
         self.Q = struct.pack("<If", 7, 1.0)
         client.execute_command(
@@ -254,7 +254,7 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
         assert self.knn(client)[0][0] == b"d:1"
         value = struct.pack("<If", 7, 3e38)
         if large:
-            value += b"".join(struct.pack("<If", i, 0) for i in range(10, 8210))
+            value += b"".join(struct.pack("<If", i, 0) for i in range(10, 10 + 8191))
         write = ("HSET", "d:1", "vec", value)
         before = client.info("SEARCH")
         with pytest.raises(ResponseError, match="exceeds FLOAT32"):
@@ -272,33 +272,29 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
             assert after["search_successful_requests_count"] == before["search_successful_requests_count"]
             assert after["search_failure_requests_count"] == before["search_failure_requests_count"] + 1
 
-    def test_sparse_large_rescore_rechecks_version(self):
-        """A newer write supersedes an overflowing snapshot on the reader."""
+    @pytest.mark.parametrize("partial", ["yes", "no"])
+    def test_sparse_oversized_replacement(self, partial):
+        """A stale posting cannot revive an oversized, zero-padded field."""
         client = self.server.get_new_client()
+        client.config_set("search.enable-partial-results", partial)
         self.Q = struct.pack("<If", 7, 2.0)
         client.execute_command("FT.CREATE", self.INDEX, "ON", "HASH",
                                "SCHEMA", "price", "NUMERIC", "vec", "SPARSE")
-        client.hset("d:1", mapping={"price": 1, "vec": struct.pack("<If", 7, 1)})
+        for key in ("d:1", "d:2"):
+            client.hset(key, mapping={"price": 1, "vec": struct.pack("<If", 7, 1)})
         IndexingTestHelper.wait_for_indexing_complete_on_node(client, self.INDEX)
-        tail = b"".join(struct.pack("<If", i, 0) for i in range(10, 8210))
-        point = "sparse_rescore_complete"
-        client.execute_command("FT._DEBUG", "PAUSEPOINT", "SET", point)
-        thread, err = self._park_mutation(
-            client, "HSET", "d:1", "vec", struct.pack("<If", 7, 3e38) + tail)
-        reader, rows, error = run_in_thread(
-            lambda: self.knn(self.server.get_new_client()))
+        assert len(self.knn(client)) == 2
+
+        # The matching prefix alone would overflow, but this field is invalid.
+        value = struct.pack("<If", 7, 3e38)
+        value += b"".join(struct.pack("<If", i, 0) for i in range(8, 8 + 8192))
+        thread, err = self._park_mutation(client, "HSET", "d:1", "vec", value)
         try:
-            waiters.wait_for_true(lambda: client.execute_command(
-                "FT._DEBUG", "PAUSEPOINT", "TEST", point) >= 1, timeout=5)
-            assert client.ping()
-            client.execute_command("FT._DEBUG", "PAUSEPOINT", "RESET", "mutation_processing")
-            client.hset("d:1", "vec", struct.pack("<If", 7, 3) + tail)
+            rows = self.knn(client)
         finally:
-            client.execute_command("FT._DEBUG", "PAUSEPOINT", "RESET", point)
             self._release(client, thread, err)
-            reader.join()
-        assert error[0] is None, error[0]
-        assert [(key, float(d)) for key, d in rows[0]] == [(b"d:1", -6)]
+        assert [(key, float(d)) for key, d in rows] == [(b"d:2", -2)]
+        assert self.knn(client) == rows
 
     def setup_json_index(self, client: Valkey, data_type="FLOAT32") -> bytes:
         """Indexes j:1..j:4 at [i, 0, 0, 0] and returns the origin query."""

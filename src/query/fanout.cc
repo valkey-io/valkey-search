@@ -56,15 +56,10 @@ CONTROLLED_BOOLEAN(ForceInvalidSlotFingerprint, false);
 
 struct NeighborComparator {
   // Selects the shard-local tie order so coordinator top-K agrees with it.
-  explicit NeighborComparator(const SearchParameters &params) {
-    if (params.index_schema && params.IsVectorQuery()) {
-      auto index = params.index_schema->GetIndex(params.attribute_alias);
-      sparse = index.ok() &&
-               (*index)->GetIndexerType() == indexes::IndexerType::kSparse;
-    }
-  }
+  explicit NeighborComparator(const SearchParameters &params)
+      : prefer_smaller_key(params.knn && params.knn->PreferSmallerKey()) {}
 
-  bool sparse = false;
+  bool prefer_smaller_key;
   // Keeps the worst retained hit at the root of the merge heap.
   bool operator()(const indexes::Neighbor &a,
                   const indexes::Neighbor &b) const {
@@ -79,9 +74,9 @@ struct NeighborComparator {
     // Secondary sort: by key for consistent ordering when distances are equal.
     // The full string compare is required because for external keys there is no
     // guarantee of the stability of the InternedStringPtr across invocations.
-    // Sparse shard-local top-K orders equal distances by ascending key. Keep
+    // Some indexes order equal distances by ascending key. Keep
     // the largest tied key at the heap root so it is evicted first.
-    if (sparse) return a.external_id->Str() < b.external_id->Str();
+    if (prefer_smaller_key) return a.external_id->Str() < b.external_id->Str();
     return a.external_id->Str() > b.external_id->Str();
   }
 };
@@ -129,16 +124,16 @@ struct SearchPartitionResultsTracker {
         outstanding_requests(outstanding_requests),
         parameters(std::move(parameters)) {}
 
-  // Invalid sparse inputs and scores invalidate the whole ranking, even if
-  // another shard succeeded or a transport failure arrived first.
-  bool IsSparseError(const absl::Status &status) const {
-    return order.sparse && absl::IsInvalidArgument(status);
+  // Fatal errors win over earlier transport failures and partial results.
+  bool IsFatalError(const absl::Status &status) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+    return parameters->knn && parameters->knn->IsFatal(status);
   }
 
   // Local and remote responders use the same error precedence.
   void RecordError(const absl::Status &status)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
-    if (node_error.ok() || IsSparseError(status)) {
+    if (node_error.ok() || IsFatalError(status)) {
       node_error = status;
     }
   }
@@ -221,7 +216,7 @@ struct SearchPartitionResultsTracker {
     accumulated_total_count.fetch_add(count, std::memory_order_relaxed);
   }
 
-  // Merges one hit, using sparse key ties when the global heap is full.
+  // Merges one hit, using the index tie order when the global heap is full.
   void AddResult(indexes::Neighbor &neighbor)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
     // For non-vector queries, we can add the result directly.
@@ -231,8 +226,9 @@ struct SearchPartitionResultsTracker {
     }
     if (results.size() < parameters->k) {
       results.emplace(std::move(neighbor));
-    } else if (order.sparse ? order(neighbor, results.top())
-                            : neighbor.distance < results.top().distance) {
+    } else if (order.prefer_smaller_key
+                   ? order(neighbor, results.top())
+                   : neighbor.distance < results.top().distance) {
       results.emplace(std::move(neighbor));
       results.pop();
     }
@@ -249,7 +245,7 @@ struct SearchPartitionResultsTracker {
       status = absl::FailedPreconditionError(kFailedPreconditionMsg);
     } else if (!node_error.ok() &&
                (!parameters->enable_partial_results ||
-                !has_successful_node.load() || IsSparseError(node_error))) {
+                !has_successful_node.load() || IsFatalError(node_error))) {
       status = node_error;
     } else {
       // No errors detected - success case

@@ -111,6 +111,9 @@ absl::Status Sparse::CheckQuerySize(absl::string_view blob, size_t &remaining) {
 // Materialize nonzero pairs for the forward index and query planner.
 absl::StatusOr<std::vector<Sparse::Entry>> Sparse::Decode(
     absl::string_view blob, cancel::Token *cancel) {
+  if (blob.size() > kMaxVectorBytes) {
+    return absl::InvalidArgumentError("SPARSE vector exceeds 64 KiB");
+  }
   std::vector<Entry> entries;
   // A malformed or zero-heavy HASH value can be much larger than its index.
   entries.reserve(std::min<size_t>(blob.size() / 8, 4096));
@@ -128,6 +131,9 @@ absl::StatusOr<std::vector<Sparse::Entry>> Sparse::Decode(
 absl::StatusOr<float> Sparse::RecomputeDistance(absl::string_view record,
                                                 const std::vector<Entry> &query,
                                                 cancel::Token *cancel) {
+  if (record.size() > kMaxVectorBytes) {
+    return absl::NotFoundError("Oversized sparse record");
+  }
   // Stream all pairs, including the tail after the last match: malformed
   // records must be dropped even if their matching prefix overflowed.
   size_t i = 0;

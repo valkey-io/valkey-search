@@ -413,11 +413,11 @@ TEST_F(CancellableUnaryReactorTest, OnCancelStopsTokenWithoutPolling) {
   absl::Notification rpc_done;
   grpc::Status rpc_status;
 
-  stub->async()->SearchIndexPartition(
-      &client_ctx, &req, &resp, [&](grpc::Status status) {
-        rpc_status = std::move(status);
-        rpc_done.Notify();
-      });
+  stub->async()->SearchIndexPartition(&client_ctx, &req, &resp,
+                                      [&](grpc::Status status) {
+                                        rpc_status = std::move(status);
+                                        rpc_done.Notify();
+                                      });
 
   ASSERT_TRUE(rpc_entered.WaitForNotificationWithTimeout(absl::Seconds(10)));
   cancel::Token server_token = service.LatestToken();
@@ -496,8 +496,7 @@ TEST_F(CancellableUnaryReactorTest, SynchronousFinishDeletesReactorCleanly) {
   req.set_timeout_ms(60000);
   SearchIndexPartitionResponse resp;
 
-  grpc::Status status =
-      stub->SearchIndexPartition(&client_ctx, req, &resp);
+  grpc::Status status = stub->SearchIndexPartition(&client_ctx, req, &resp);
   EXPECT_TRUE(status.ok()) << status.error_message();
   server->Shutdown();
 }

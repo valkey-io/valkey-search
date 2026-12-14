@@ -855,7 +855,7 @@ class TestCancelCME(ValkeySearchClusterTestCaseDebugMode):
         base_grpc_cancels = self._check_info_sum("search_test-counter-gRPCCancels")
         base_fanout_cancels = self._check_info_sum("search_fanout-cancels")
         base_client_cancels = self._check_info_sum(
-            "coordinator_client_search_index_partition_cancelled_count"
+            "search_coordinator_client_search_index_partition_cancelled_count"
         )
 
         coordinator = self.client_for_primary(0)
@@ -916,7 +916,7 @@ class TestCancelCME(ValkeySearchClusterTestCaseDebugMode):
             assert not thread.is_alive(), "Search thread did not complete"
             waiters.wait_for_equal(
                 lambda: self._check_info_sum(
-                    "coordinator_client_search_index_partition_cancelled_count"
+                    "search_coordinator_client_search_index_partition_cancelled_count"
                 ),
                 base_client_cancels + num_remotes,
             )

@@ -232,14 +232,6 @@ uint64_t RecordHash(const VectorRecord& record, size_t bytes) {
   return hash;
 }
 
-// SVS allocates data and graph in blocks of this size, reserved on the first
-// add. SVS's own default (0) is 2^30 bytes. The block is sized to hold
-// INITIAL_CAP vectors, within these bounds; an index with no INITIAL_CAP
-// (saved before it was honored) uses the maximum. Measured 16–64 MiB behave
-// identically for large indexes.
-constexpr size_t kSvsMinBlockSizeBytes = 64 * 1024;
-constexpr size_t kSvsBlockSizeBytes = 16 * 1024 * 1024;
-
 // Consolidate once deleted slots reach a quarter of the live entries, and at
 // least kConsolidateMinDeleted, so the full-graph pass is amortized.
 constexpr size_t kConsolidateMinDeleted = 1024;

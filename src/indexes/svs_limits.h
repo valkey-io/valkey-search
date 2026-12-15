@@ -8,6 +8,7 @@
 #ifndef VALKEYSEARCH_SRC_INDEXES_SVS_LIMITS_H_
 #define VALKEYSEARCH_SRC_INDEXES_SVS_LIMITS_H_
 
+#include <cstddef>
 #include <cstdint>
 
 namespace valkey_search::indexes {
@@ -24,6 +25,14 @@ inline constexpr uint32_t kMaxSVSSearchWindowSize = 4096;
 // For DISTANCE_METRIC L2 (IP and COSINE are bounded by 1.0). Larger values
 // keep every edge, the same as 2.0.
 inline constexpr float kMaxSVSAlphaL2 = 2.0f;
+
+// SVS allocates data and graph in blocks of this size, reserved on the first
+// add. SVS's own default (0) is 2^30 bytes. The block is sized to hold
+// INITIAL_CAP vectors, within these bounds; an index with no INITIAL_CAP
+// (saved before it was honored) uses the maximum. Measured 16-64 MiB behave
+// identically for large indexes.
+inline constexpr size_t kSvsMinBlockSizeBytes = 64 * 1024;
+inline constexpr size_t kSvsBlockSizeBytes = 16 * 1024 * 1024;
 
 }  // namespace valkey_search::indexes
 

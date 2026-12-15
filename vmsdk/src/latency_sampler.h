@@ -16,7 +16,11 @@
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
+#if __has_include("hdr_histogram.h")
+#include "hdr_histogram.h"
+#else
 #include "third_party/hdrhistogram_c/src/hdr_histogram.h"
+#endif
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/utils.h"
 

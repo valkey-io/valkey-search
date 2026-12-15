@@ -1934,8 +1934,8 @@ TEST_F(VectorSVSTest, InitialCapSizesTheFirstReservation) {
               initial_cap);
     return SvsDataBytes(**index);
   };
-  EXPECT_LE(data_bytes_for(100), 64u * 1024);
-  EXPECT_GE(data_bytes_for(0), 16u * 1024 * 1024);
+  EXPECT_LE(data_bytes_for(100), kSvsMinBlockSizeBytes);
+  EXPECT_GE(data_bytes_for(0), kSvsBlockSizeBytes);
 }
 
 // -- SVS version mismatch on load --------------------------------------------

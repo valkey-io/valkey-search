@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
 #include <queue>
 #include <string>
@@ -44,6 +45,7 @@
 #include "src/valkey_search_options.h"
 #include "third_party/hnswlib/hnswlib.h"
 #include "vmsdk/src/debug.h"
+#include "vmsdk/src/huge_page_allocation.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/memory_allocation.h"
 #include "vmsdk/src/module_config.h"
@@ -206,17 +208,17 @@ svs_threadpool_t kSvsThreadpoolIface{&kSvsThreadpoolOps, nullptr};
 
 namespace {
 
-// Huge-page-aware custom allocator vtable. Requests at least one huge
-// page in size try three tiers in order: 2 MiB huge pages via
-// MAP_HUGETLB, opportunistic THP promotion via madvise(MADV_HUGEPAGE),
-// then bare mmap. Smaller requests skip the huge-page routes and use
-// small-page mmap so we do not round every metadata block up to 2 MiB.
-// Each successful allocation reports its actual size to
+// Custom allocator vtable for SVS's data and graph blocks. Requests of at
+// least one huge page use vmsdk's huge-page allocation, the same path as the
+// vector index chunks: a huge-page-aligned mapping with MADV_HUGEPAGE, when
+// THP is usable and vector-chunk-huge-pages is on. Otherwise they get a plain
+// mapping of the same length, so freeing does not depend on which path was
+// taken. Smaller requests use small-page mmap so we do not round every
+// metadata block up to a huge page. Each allocation reports its mapped size to
 // ValkeyModule_IncrExternalMemory so it counts against used_memory /
 // maxmemory just like the module's own malloc arena, and to the module's own
 // counter, so INFO SEARCH used_memory_bytes includes it as it does the
 // malloc arena.
-constexpr size_t kSvsAllocatorHugePageSize = 2 * 1024 * 1024;
 
 // Hash of a record's vector bytes, saved in the RDB header and compared after
 // a load, so the key is fixed rather than seeded per process.
@@ -293,13 +295,34 @@ size_t SvsAllocatorSmallPageSize() {
   return cached;
 }
 
+bool SvsAllocatorHugeEligible(size_t size) {
+  return size >= vmsdk::kHugePageSize;
+}
+
 // Both alloc and dealloc round the caller's size using this helper so
 // they always agree on the mapping length passed to munmap.
 size_t SvsAllocatorAlignedSize(size_t size, size_t alignment) {
-  const size_t page_size = size >= kSvsAllocatorHugePageSize
-                               ? kSvsAllocatorHugePageSize
-                               : SvsAllocatorSmallPageSize();
-  return RoundUpToPageSize(size, std::max<size_t>(alignment, page_size));
+  if (SvsAllocatorHugeEligible(size)) {
+    return vmsdk::RoundUpToHugePage(RoundUpToPageSize(
+        size, std::max<size_t>(alignment, vmsdk::kHugePageSize)));
+  }
+  return RoundUpToPageSize(
+      size, std::max<size_t>(alignment, SvsAllocatorSmallPageSize()));
+}
+
+// A plain mapping counted as external memory; nullptr when either fails.
+void* SvsAllocatorMapPlain(size_t bytes) {
+  void* ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (ptr == MAP_FAILED) {
+    return nullptr;
+  }
+  if (ValkeyModule_IncrExternalMemory(bytes) != VALKEYMODULE_OK) {
+    munmap(ptr, bytes);
+    return nullptr;
+  }
+  vmsdk::ReportAllocMemorySize(bytes);
+  return ptr;
 }
 
 void* SvsAllocatorAllocate(void* /*self*/, size_t size, size_t alignment,
@@ -307,31 +330,16 @@ void* SvsAllocatorAllocate(void* /*self*/, size_t size, size_t alignment,
   if (size == 0) {
     return nullptr;
   }
-  const bool huge_eligible = size >= kSvsAllocatorHugePageSize;
   const size_t aligned_size = SvsAllocatorAlignedSize(size, alignment);
-
-  void* ptr = MAP_FAILED;
-  if (huge_eligible) {
-    ptr = mmap(nullptr, aligned_size, PROT_READ | PROT_WRITE,
-               MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
-  }
-  if (ptr == MAP_FAILED) {
-    ptr = mmap(nullptr, aligned_size, PROT_READ | PROT_WRITE,
-               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (ptr == MAP_FAILED) {
+  if (SvsAllocatorHugeEligible(size) && vmsdk::UseHugePageAllocation()) {
+    try {
+      return vmsdk::AllocateHugePages(aligned_size);
+    } catch (const std::bad_alloc&) {
+      // SVS reports a null block as an allocation failure.
       return nullptr;
     }
-    if (huge_eligible) {
-      // Opportunistically ask the kernel to back this region with
-      // huge pages if transparent-hugepage is enabled. Best effort;
-      // ignore failures. Skipped for small requests where THP
-      // promotion is unlikely to fire.
-      madvise(ptr, aligned_size, MADV_HUGEPAGE);
-    }
   }
-  ValkeyModule_IncrExternalMemory(aligned_size);
-  vmsdk::ReportAllocMemorySize(aligned_size);
-  return ptr;
+  return SvsAllocatorMapPlain(aligned_size);
 }
 
 void SvsAllocatorDeallocate(void* /*self*/, void* ptr, size_t size,
@@ -340,6 +348,13 @@ void SvsAllocatorDeallocate(void* /*self*/, void* ptr, size_t size,
     return;
   }
   const size_t aligned_size = SvsAllocatorAlignedSize(size, alignment);
+  if (SvsAllocatorHugeEligible(size)) {
+    // Handles both huge-eligible paths: each mapped exactly aligned_size, and
+    // a failed munmap (a merged mapping that cannot be split) still releases
+    // the memory and keeps the counters right.
+    vmsdk::FreeHugePages(static_cast<char*>(ptr), aligned_size);
+    return;
+  }
   munmap(ptr, aligned_size);
   ValkeyModule_DecrExternalMemory(aligned_size);
   vmsdk::ReportFreeMemorySize(aligned_size);

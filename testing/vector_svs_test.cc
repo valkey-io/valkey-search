@@ -13,11 +13,14 @@
 
 #include "src/indexes/vector_svs.h"
 
+#include <sys/mman.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <map>
@@ -36,6 +39,8 @@
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -64,6 +69,7 @@
 #include "svs/c/svs_c.h"
 #include "testing/common.h"
 #include "vmsdk/src/debug.h"
+#include "vmsdk/src/huge_page_allocation.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/module_config.h"
@@ -987,6 +993,110 @@ TEST_F(VectorSVSTest, StreamLoadAllocatesSameBytesAsBuild) {
 
   for (auto *record : records) {
     ValkeyModule_FreeString(nullptr, record);
+  }
+}
+
+// -- SVS blocks and vmsdk's huge-page allocation ------------------------------
+
+// Bytes in this process's mappings flagged MADV_HUGEPAGE ("hg" in smaps).
+size_t MadvisedHugePageBytes() {
+  std::ifstream smaps("/proc/self/smaps");
+  size_t total = 0;
+  size_t size_kb = 0;
+  std::string raw;
+  while (std::getline(smaps, raw)) {
+    absl::string_view line = raw;
+    if (absl::ConsumePrefix(&line, "Size:")) {
+      size_kb = 0;
+      (void)absl::SimpleAtoi(
+          absl::StripSuffix(absl::StripAsciiWhitespace(line), "kB"), &size_kb);
+    } else if (absl::ConsumePrefix(&line, "VmFlags:")) {
+      if (absl::StrContains(absl::StrCat(line, " "), " hg ")) {
+        total += size_kb * 1024;
+      }
+    }
+  }
+  return total;
+}
+
+bool KernelAcceptsMadvHugepage() {
+  void *p = mmap(nullptr, vmsdk::kHugePageSize, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return false;
+  const bool ok = madvise(p, vmsdk::kHugePageSize, MADV_HUGEPAGE) == 0;
+  munmap(p, vmsdk::kHugePageSize);
+  return ok;
+}
+
+class ScopedHugePageAllocation {
+ public:
+  explicit ScopedHugePageAllocation(bool enabled) {
+    vmsdk::SetHugePageAllocationEnabled(enabled);
+  }
+  ~ScopedHugePageAllocation() { vmsdk::SetHugePageAllocationEnabled(true); }
+};
+
+absl::StatusOr<std::shared_ptr<VectorSVS<float>>> BuildSmallFloatIndex(
+    size_t count) {
+  auto proto =
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE);
+  VMSDK_ASSIGN_OR_RETURN(
+      auto index,
+      VectorSVS<float>::Create(proto, "attribute_identifier_1",
+                               data_model::ATTRIBUTE_DATA_TYPE_HASH, 0));
+  auto vectors = DeterministicallyGenerateVectors(count, kDimensions, 2.2);
+  for (size_t i = 0; i < count; ++i) {
+    VMSDK_RETURN_IF_ERROR(testing_infra::AddVectorRecord(
+                              *index, IndexToKey(i), VectorToStr(vectors[i]))
+                              .status());
+  }
+  return index;
+}
+
+// With huge pages on, SVS's 16 MiB blocks come from vmsdk's huge-page
+// allocation (MADV_HUGEPAGE mappings); with the config off they are plain
+// mappings. Either way, dropping the index returns the counters to zero.
+TEST_F(VectorSVSTest, SvsBlocksFollowTheHugePageConfig) {
+  if (!KernelAcceptsMadvHugepage()) {
+    GTEST_SKIP() << "kernel rejects MADV_HUGEPAGE";
+  }
+  for (bool enabled : {true, false}) {
+    SCOPED_TRACE(enabled ? "huge pages on" : "huge pages off");
+    ScopedExternalMemoryCounter guard;
+    ScopedHugePageAllocation huge(enabled);
+    ASSERT_EQ(vmsdk::UseHugePageAllocation(), enabled);
+    const size_t madvised_before = MadvisedHugePageBytes();
+    {
+      auto index = BuildSmallFloatIndex(100);
+      ASSERT_TRUE(index.ok()) << index.status();
+      EXPECT_GT(guard.net_bytes(), 0);
+      const size_t madvised = MadvisedHugePageBytes() - madvised_before;
+      if (enabled) {
+        EXPECT_GE(madvised, vmsdk::kHugePageSize);
+      } else {
+        EXPECT_EQ(madvised, 0u);
+      }
+    }
+    EXPECT_EQ(guard.net_bytes(), 0);
+    EXPECT_EQ(MadvisedHugePageBytes(), madvised_before);
+  }
+}
+
+// The config can change while an index holds blocks from the other path;
+// freeing must not depend on the current setting.
+TEST_F(VectorSVSTest, HugePageConfigChangeWhileIndexLiveKeepsCountersRight) {
+  for (bool enabled_at_build : {true, false}) {
+    SCOPED_TRACE(enabled_at_build ? "built with huge pages on"
+                                  : "built with huge pages off");
+    ScopedExternalMemoryCounter guard;
+    ScopedHugePageAllocation huge(enabled_at_build);
+    auto index = BuildSmallFloatIndex(100);
+    ASSERT_TRUE(index.ok()) << index.status();
+    ASSERT_GT(guard.net_bytes(), 0);
+    vmsdk::SetHugePageAllocationEnabled(!enabled_at_build);
+    index->reset();
+    EXPECT_EQ(guard.net_bytes(), 0);
   }
 }
 

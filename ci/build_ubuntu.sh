@@ -1,6 +1,11 @@
 #!/bin/bash -e
 set -e
 
+# CI verification always runs with the canonical verify profile (LTO enabled).
+export VALKEY_SEARCH_BUILD_PROFILE=verify
+# Preserve CI CCACHE_DIR direct mode in Docker workflows that set CCACHE_DIR without CI=true.
+export CI="${CI:-true}"
+
 INVOCATION_DIR="$(pwd)"
 CI_DIR=$(readlink -f "$(dirname "$0")")
 ROOT_DIR=$(readlink -f "${CI_DIR}/..")
@@ -124,6 +129,10 @@ do
     --skip-prepare-env)
         SKIP_PREPARE_ENV="1"
         shift || true
+        ;;
+    --fast|--fast=*)
+        echo "ERROR: ci/build_ubuntu.sh runs the verify profile and does not support --fast. Use ./build.sh --fast directly for local development." >&2
+        exit 1
         ;;
     *)
         BUILD_SH_ARGS+=("$arg")

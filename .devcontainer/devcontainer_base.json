@@ -32,8 +32,11 @@
   "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
   "workspaceFolder": "${localWorkspaceFolder}",
   "mounts": [
-    "source=${localEnv:HOME}/.ccache-valkey-devcontainer,target=/home/ubuntu/.ccache,type=bind"
+    "source=${localEnv:HOME}/.ccache-valkey-devcontainer,target=/home/ubuntu/.ccache-valkey-search,type=bind"
   ],
+  "containerEnv": {
+    "VALKEY_SEARCH_CCACHE_ROOT": "/home/ubuntu/.ccache-valkey-search"
+  },
   "runArgs": [
     "--network", "host",
     "--security-opt", "seccomp=unconfined",

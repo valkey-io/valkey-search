@@ -41,6 +41,8 @@ RUN apt update && \
         clangd \
         jq \
         ccache \
+        lld \
+        mold \
         lcov \
         memtier-benchmark && \
     # Install precompiled dependencies for fast builds

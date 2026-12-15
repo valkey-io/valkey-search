@@ -12,6 +12,105 @@ USER_GID=$(id -g)
 USER_NAME=$(id -un)
 USER_GNAME=$(id -gn)
 
+resolve_physical_abs_path() {
+  local p="$1"
+  if [[ "${p}" != /* ]] || [[ "${p}" == *$'\n'* || "${p}" == *$'\r'* ]]; then
+    return 1
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    local rp
+    if rp=$(realpath -m -- "${p}" 2>/dev/null && printf x); then
+      rp="${rp%x}"
+      rp="${rp%$'\n'}"
+      if [[ "${rp}" == *$'\n'* || "${rp}" == *$'\r'* ]]; then
+        return 1
+      fi
+      printf '%s' "${rp}"
+      return 0
+    fi
+  fi
+  # Portable fallback without GNU realpath -m: walk component by component,
+  # resolving every existing component physically before collapsing '..'.
+  local IFS='/'
+  local -a parts=()
+  local part cur="/" next resolved
+  read -r -d '' -a parts < <(printf '%s\0' "${p}")
+  for part in "${parts[@]}"; do
+    case "${part}" in
+      ""|".")
+        ;;
+      "..")
+        if [ "${cur}" != "/" ]; then
+          cur="${cur%/*}"
+          cur="${cur:-/}"
+        fi
+        ;;
+      *)
+        next="${cur%/}/${part}"
+        if [ -d "${next}" ] && resolved=$(cd -P -- "${next}" 2>/dev/null && { pwd -P && printf x; }); then
+          resolved="${resolved%x}"
+          resolved="${resolved%$'\n'}"
+          if [[ "${resolved}" == *$'\n'* || "${resolved}" == *$'\r'* ]]; then
+            return 1
+          fi
+          cur="${resolved:-/}"
+        elif [ -e "${next}" ] && command -v readlink >/dev/null 2>&1 && resolved=$(readlink -f -- "${next}" 2>/dev/null && printf x); then
+          resolved="${resolved%x}"
+          resolved="${resolved%$'\n'}"
+          if [[ "${resolved}" == *$'\n'* || "${resolved}" == *$'\r'* ]]; then
+            return 1
+          fi
+          cur="${resolved:-/}"
+        else
+          cur="${next}"
+        fi
+        ;;
+    esac
+  done
+  printf '%s' "${cur}"
+}
+
+docker_csv_quote() {
+  local v="$1"
+  printf '"%s"' "${v//\"/\"\"}"
+}
+
+# Resolve host ccache root:
+#   1. VALKEY_SEARCH_CCACHE_ROOT env var
+#   2. trimmed single-line $WORKSPACE_DIR/.ccache-root
+#   3. $HOME/.ccache-valkey-devcontainer (default)
+DEFAULT_HOST_CCACHE_ROOT="$HOME/.ccache-valkey-devcontainer"
+HOST_CCACHE_ROOT=""
+if [ -n "${VALKEY_SEARCH_CCACHE_ROOT:-}" ]; then
+  HOST_CCACHE_ROOT="${VALKEY_SEARCH_CCACHE_ROOT}"
+elif [ -f "$WORKSPACE_DIR/.ccache-root" ] && [ ! -d "$WORKSPACE_DIR/.ccache-root" ]; then
+  # Trust .ccache-root only when git confirms it is an untracked local file
+  # (ls-files exit 1), so a value committed to the repo, or one git can't
+  # verify, cannot choose a host directory to bind-mount read-write.
+  if command -v git >/dev/null 2>&1 \
+    && git -C "$WORKSPACE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    && { git -C "$WORKSPACE_DIR" ls-files --error-unmatch .ccache-root >/dev/null 2>&1; [ $? -eq 1 ]; }; then
+    HOST_CCACHE_ROOT=$(head -n 1 "$WORKSPACE_DIR/.ccache-root" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  else
+    echo "Warning: ignoring '$WORKSPACE_DIR/.ccache-root' because git can't confirm it is untracked; using default ccache root." >&2
+  fi
+fi
+if [ -z "$HOST_CCACHE_ROOT" ]; then
+  HOST_CCACHE_ROOT="$DEFAULT_HOST_CCACHE_ROOT"
+fi
+HOST_CCACHE_ROOT_RAW="${HOST_CCACHE_ROOT}"
+HOST_CCACHE_ROOT=$(resolve_physical_abs_path "${HOST_CCACHE_ROOT_RAW}" 2>/dev/null || true)
+DEFAULT_HOST_CCACHE_ROOT_NORM=$(resolve_physical_abs_path "${DEFAULT_HOST_CCACHE_ROOT}" 2>/dev/null || true)
+HOME_NORM=""
+if [ -n "${HOME:-}" ]; then
+  HOME_NORM=$(resolve_physical_abs_path "${HOME}" 2>/dev/null || true)
+fi
+if [ -z "${HOST_CCACHE_ROOT}" ] || [ "${HOST_CCACHE_ROOT}" = "/" ] || { [ -n "${HOME_NORM}" ] && [ "${HOST_CCACHE_ROOT}" = "${HOME_NORM}" ]; }; then
+  echo "Error: invalid ccache root '${HOST_CCACHE_ROOT_RAW}': must be an absolute path other than '/' or HOME." >&2
+  exit 2
+fi
+CONTAINER_CCACHE_ROOT="/home/$USER_NAME/.ccache-valkey-search"
+
 # Determine the command to run
 COMMAND=("$@")
 if [ ${#COMMAND[@]} -eq 0 ]; then
@@ -47,8 +146,28 @@ trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
-# Search for a running devcontainer for this workspace
-CONTAINER_ID=$(docker ps --filter "label=devcontainer.local_folder=$WORKSPACE_DIR" -q | head -n 1)
+# Only reuse a running devcontainer when using the default host ccache root.
+CONTAINER_ID=""
+CCACHE_MOUNT_VERIFIED=false
+if [ "$HOST_CCACHE_ROOT" = "$DEFAULT_HOST_CCACHE_ROOT_NORM" ]; then
+  CONTAINER_ID=$(docker ps --filter "label=devcontainer.local_folder=$WORKSPACE_DIR" -q | head -n 1)
+  if [ -n "$CONTAINER_ID" ]; then
+    if ! LIVE_CCACHE_SRC=$(docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$CONTAINER_CCACHE_ROOT\"}}{{.Source}}{{end}}{{end}}" "$CONTAINER_ID" 2>/dev/null); then
+      echo "Note: failed to inspect running devcontainer mounts; starting ephemeral container." >&2
+      CONTAINER_ID=""
+    elif [ -n "$LIVE_CCACHE_SRC" ]; then
+      LIVE_CCACHE_SRC_PHYS=$(resolve_physical_abs_path "$LIVE_CCACHE_SRC")
+      if [ "$LIVE_CCACHE_SRC_PHYS" != "$HOST_CCACHE_ROOT" ]; then
+        echo "Note: running devcontainer mounts ccache from '${LIVE_CCACHE_SRC_PHYS}' (expected '${HOST_CCACHE_ROOT}'); starting ephemeral container." >&2
+        CONTAINER_ID=""
+      else
+        CCACHE_MOUNT_VERIFIED=true
+      fi
+    fi
+  fi
+else
+  echo "Note: custom ccache root '${HOST_CCACHE_ROOT}' set; starting ephemeral container instead of reusing running devcontainer." >&2
+fi
 
 # Run a docker client in the background and wait for it, so INT/TERM traps fire
 # promptly while it runs. The client keeps the caller's stdin through fd 3,
@@ -100,8 +219,23 @@ if [ -n "$CONTAINER_ID" ] && docker exec "$CONTAINER_ID" test -f "$WORKSPACE_DIR
     done
   fi
   
+  EXEC_CCACHE_ROOT="/home/$USER_NAME/.ccache"
+  if [ "$CCACHE_MOUNT_VERIFIED" = "true" ] && docker exec "$CONTAINER_ID" mountpoint -q "$CONTAINER_CCACHE_ROOT" 2>/dev/null; then
+    EXEC_CCACHE_ROOT="$CONTAINER_CCACHE_ROOT"
+  fi
+
   # Execute inside the container
-  ENV_FLAGS=("-e" "TERM=$TERM" "-e" "BUILD_DIR_SUFFIX=-container")
+  ENV_FLAGS=(
+    "-e" "TERM=$TERM"
+    "-e" "BUILD_DIR_SUFFIX=-container"
+    "-e" "VALKEY_SEARCH_CCACHE_ROOT=$EXEC_CCACHE_ROOT"
+  )
+  if [ -n "${VALKEY_SEARCH_JOBS:-}" ]; then
+    ENV_FLAGS+=("-e" "VALKEY_SEARCH_JOBS=${VALKEY_SEARCH_JOBS}")
+  fi
+  if [ -n "${VALKEY_SEARCH_BUILD_PROFILE:-}" ]; then
+    ENV_FLAGS+=("-e" "VALKEY_SEARCH_BUILD_PROFILE=${VALKEY_SEARCH_BUILD_PROFILE}")
+  fi
 
   # Killing the client on a signal leaves the reused devcontainer, and the
   # command inside it, running: docker exec does not forward signals.
@@ -109,9 +243,25 @@ if [ -n "$CONTAINER_ID" ] && docker exec "$CONTAINER_ID" test -f "$WORKSPACE_DIR
   run_docker_client docker exec $INTERACTIVE_FLAGS "${ENV_FLAGS[@]}" -u "$USER_NAME" -w "$WORKSPACE_DIR" "$CONTAINER_ID" "${COMMAND[@]}" || DOCKER_EXIT=$?
   exit "$DOCKER_EXIT"
 else
-  # Fallback: Build and run a new container
+  # Fallback: Build and run a new container using a Dockerfile + user-identity content hash
   CONTAINER_ID=""
-  IMAGE_NAME="valkey-search-dev"
+  _hash_input() {
+    cat "$WORKSPACE_DIR/.devcontainer/Dockerfile"
+    printf '\n%s:%s:%s:%s\n' "$USER_UID" "$USER_GID" "$USER_NAME" "$USER_GNAME"
+  }
+  if command -v sha256sum >/dev/null 2>&1; then
+    DOCKERFILE_HASH=$(_hash_input | sha256sum | cut -c1-12)
+  elif command -v shasum >/dev/null 2>&1; then
+    DOCKERFILE_HASH=$(_hash_input | shasum -a 256 | cut -c1-12)
+  else
+    echo "Error: neither sha256sum nor shasum found to hash Dockerfile." >&2
+    exit 1
+  fi
+  if [ -z "$DOCKERFILE_HASH" ]; then
+    echo "Error: failed to compute Dockerfile hash." >&2
+    exit 1
+  fi
+  IMAGE_NAME="valkey-search-dev-${DOCKERFILE_HASH}"
   
   # Build/update the docker image using the Dockerfile from .devcontainer
   if ! docker build -q -t "$IMAGE_NAME" \
@@ -140,18 +290,27 @@ else
     SSH_MOUNTS+=("-v" "$HOME/.ssh/known_hosts:/home/$USER_NAME/.ssh/known_hosts:ro")
   fi
 
-  # Mount .ccache if it exists on the host, or create it
-  CCACHE_MOUNT=()
-  if [ ! -d "$HOME/.ccache-valkey-devcontainer" ]; then
-    mkdir -p "$HOME/.ccache-valkey-devcontainer"
-  fi
-  CCACHE_MOUNT=("-v" "$HOME/.ccache-valkey-devcontainer:/home/$USER_NAME/.ccache")
+  # Mount host ccache root into container-side path using --mount so paths
+  # containing colons or commas are preserved literally.
+  mkdir -p -- "$HOST_CCACHE_ROOT"
+  CCACHE_MOUNT=("--mount" "type=bind,$(docker_csv_quote "source=$HOST_CCACHE_ROOT"),$(docker_csv_quote "target=$CONTAINER_CCACHE_ROOT")")
 
-  ENV_FLAGS=("-e" "TERM=$TERM" "-e" "BUILD_DIR_SUFFIX=-container")
-  CONTAINER_ID="valkey-search-runner-$$"
+  ENV_FLAGS=(
+    "-e" "TERM=$TERM"
+    "-e" "BUILD_DIR_SUFFIX=-container"
+    "-e" "VALKEY_SEARCH_CCACHE_ROOT=$CONTAINER_CCACHE_ROOT"
+  )
+  if [ -n "${VALKEY_SEARCH_JOBS:-}" ]; then
+    ENV_FLAGS+=("-e" "VALKEY_SEARCH_JOBS=${VALKEY_SEARCH_JOBS}")
+  fi
+  if [ -n "${VALKEY_SEARCH_BUILD_PROFILE:-}" ]; then
+    ENV_FLAGS+=("-e" "VALKEY_SEARCH_BUILD_PROFILE=${VALKEY_SEARCH_BUILD_PROFILE}")
+  fi
+  CONTAINER_ID="valkey-search-runner-$$-${RANDOM}-$(date +%s)"
   CREATED_CONTAINER=true
 
   DOCKER_RUN_ARGS=(
+    --init
     --rm
     --name "$CONTAINER_ID"
     -v "$WORKSPACE_DIR":"$WORKSPACE_DIR"

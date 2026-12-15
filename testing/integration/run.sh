@@ -492,32 +492,49 @@ else
     fi
 fi
 
-if [[ "${SAN_BUILD}" != "no" ]]; then
+if [[ "${SAN_BUILD}" != "no" || "${COVERAGE_BUILD:-no}" == "yes" ]]; then
     printf "Checking for errors...\n"
-    # Terminate valkey-server so the logs will be flushed
+    # Terminate valkey-server so sanitizer/coverage logs are flushed
     if [ -n "${TEST_TMPDIR:-}" ]; then
         pkill -f "valkey-server.*$(ere_escape "${TEST_TMPDIR}")" 2>/dev/null || true
     fi
     # Wait for 3 seconds making sure the processes terminated
     sleep 3
-    # And now we can check the logs
-    san_files=()
-    san_list=$(mktemp "${BUILD_DIR}/san-logs.XXXXXX")
-    if ! find "${TEST_UNDECLARED_OUTPUTS_DIR}" -name "*_stdout.txt" ! -name "valkey_cli_stdout.txt" -print0 > "${san_list}"; then
+    if [[ "${SAN_BUILD}" != "no" ]]; then
+        san_files=()
+        san_list=$(mktemp "${BUILD_DIR}/san-logs.XXXXXX")
+        if ! find "${TEST_UNDECLARED_OUTPUTS_DIR}" -name "*_stdout.txt" ! -name "valkey_cli_stdout.txt" -print0 > "${san_list}"; then
+            rm -f -- "${san_list}"
+            printf "${RED}ERROR: Could not list sanitizer logs under '%s'.${RESET}\n" "${TEST_UNDECLARED_OUTPUTS_DIR}" >&2
+            exit 1
+        fi
+        if ! find_redirected_sanitizer_reports "${san_marker}" >> "${san_list}"; then
+            rm -f -- "${san_list}"
+            exit 1
+        fi
+        while IFS= read -r -d '' san_file; do
+            san_files+=("${san_file}")
+        done < "${san_list}"
         rm -f -- "${san_list}"
-        printf "${RED}ERROR: Could not list sanitizer logs under '%s'.${RESET}\n" "${TEST_UNDECLARED_OUTPUTS_DIR}" >&2
-        exit 1
+        if [ ${#san_files[@]} -gt 0 ]; then
+            check_for_san_errors "${san_files[@]}"
+        fi
     fi
-    if ! find_redirected_sanitizer_reports "${san_marker}" >> "${san_list}"; then
-        rm -f -- "${san_list}"
-        exit 1
-    fi
-    while IFS= read -r -d '' san_file; do
-        san_files+=("${san_file}")
-    done < "${san_list}"
-    rm -f -- "${san_list}"
-    if [ ${#san_files[@]} -gt 0 ]; then
-        check_for_san_errors "${san_files[@]}"
+    if [[ "${COVERAGE_BUILD:-no}" == "yes" ]]; then
+        cov_files=()
+        cov_list=$(mktemp "${BUILD_DIR}/cov-logs.XXXXXX")
+        if ! find "${TEST_UNDECLARED_OUTPUTS_DIR}" -type f \( -name "*_stdout.txt" -o -name "*_stderr.txt" -o -name "*.log" \) -print0 > "${cov_list}"; then
+            rm -f -- "${cov_list}"
+            printf "${RED}ERROR: Could not list coverage logs under '%s'.${RESET}\n" "${TEST_UNDECLARED_OUTPUTS_DIR}" >&2
+            exit 1
+        fi
+        while IFS= read -r -d '' cov_file; do
+            cov_files+=("${cov_file}")
+        done < "${cov_list}"
+        rm -f -- "${cov_list}"
+        if [ ${#cov_files[@]} -gt 0 ]; then
+            check_for_coverage_errors "${cov_files[@]}"
+        fi
     fi
 fi
 

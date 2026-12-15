@@ -41,14 +41,16 @@ target_include_directories(snowball PRIVATE
 )
 
 # Benchmarking confirmed a ~26% overall and ~42% peak speedup over
-# default builds.
-if(NOT SAN_BUILD AND NOT ENABLE_COVERAGE)
+# default builds. Honor ENABLE_LTO and disable IPO for sanitizer/coverage builds.
+if(NOT DEFINED ENABLE_LTO OR ENABLE_LTO)
+  if(NOT SAN_BUILD AND NOT ENABLE_COVERAGE)
     include(CheckIPOSupported)
     check_ipo_supported(RESULT lto_supported OUTPUT lto_error)
     if(lto_supported)
-        set_property(TARGET snowball PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-        target_compile_options(snowball PRIVATE -fno-fat-lto-objects)
+      set_property(TARGET snowball PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+      target_compile_options(snowball PRIVATE -fno-fat-lto-objects)
     endif()
+  endif()
 endif()
 target_compile_options(snowball PRIVATE -O3 -w) # Suppress warnings from third-party code
 

@@ -432,35 +432,48 @@ fi
 
 run_with_retries
 
-if [[ "${SAN_BUILD}" != "no" ]]; then
+if [[ "${SAN_BUILD}" != "no" || "${COVERAGE_BUILD:-no}" == "yes" ]]; then
   printf "Checking for errors...\n"
-  # Terminate valkey-server so the logs will be flushed
+  # Terminate valkey-server so sanitizer/coverage logs are flushed
   if [ -n "${LOGS_DIR:-}" ]; then
     pkill -f "valkey-server.*$(ere_escape "${LOGS_DIR}")" 2>/dev/null || true
   fi
   # Wait for 3 seconds making sure the processes terminated
   sleep 3
   # And now we can check the logs
-  san_files=()
-  san_list=$(mktemp "${WD}/san-logs.XXXXXX")
-  if ! find "${LOGS_DIR}" -name "*.log" -print0 > "${san_list}"; then
-    rm -f -- "${san_list}"
-    LOG_ERROR "Could not list sanitizer logs under '${LOGS_DIR}'."
+  run_log_files=()
+  run_log_list=$(mktemp "${WD}/run-logs.XXXXXX")
+  if ! find "${LOGS_DIR}" -name "*.log" -print0 > "${run_log_list}"; then
+    rm -f -- "${run_log_list}"
+    LOG_ERROR "Could not list integration logs under '${LOGS_DIR}'."
     exit 1
   fi
-  if ! find_redirected_sanitizer_reports "${san_marker}" >> "${san_list}"; then
+  while IFS= read -r -d '' log_file; do
+    run_log_files+=("${log_file}")
+  done < "${run_log_list}"
+  rm -f -- "${run_log_list}"
+  if [[ "${SAN_BUILD}" != "no" ]]; then
+    san_files=("${run_log_files[@]}")
+    san_list=$(mktemp "${WD}/san-logs.XXXXXX")
+    if ! find_redirected_sanitizer_reports "${san_marker}" > "${san_list}"; then
+      rm -f -- "${san_list}"
+      exit 1
+    fi
+    while IFS= read -r -d '' san_file; do
+      san_files+=("${san_file}")
+    done < "${san_list}"
     rm -f -- "${san_list}"
-    exit 1
+    if [ ${#san_files[@]} -gt 0 ]; then
+      check_for_san_errors "${san_files[@]}"
+    fi
+    # Check pytest output for sanitizer errors
+    check_for_san_errors "${PYTEST_OUTPUT_LOG}"
   fi
-  while IFS= read -r -d '' san_file; do
-    san_files+=("${san_file}")
-  done < "${san_list}"
-  rm -f -- "${san_list}"
-  if [ ${#san_files[@]} -gt 0 ]; then
-    check_for_san_errors "${san_files[@]}"
+  if [[ "${COVERAGE_BUILD:-no}" == "yes" ]]; then
+    if [ ${#run_log_files[@]} -gt 0 ]; then
+      check_for_coverage_errors "${run_log_files[@]}"
+    fi
   fi
-  # Check pytest output for sanitizer errors
-  check_for_san_errors "${PYTEST_OUTPUT_LOG}"
 fi
 
 END_TIME=$(date +%s)

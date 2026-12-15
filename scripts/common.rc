@@ -284,6 +284,25 @@ function find_redirected_sanitizer_reports() {
   done
 }
 
+# Fail when any log contains a GCC gcov (.gcda) write/merge error so incomplete
+# coverage runs do not pass silently.
+function check_for_coverage_errors() {
+  local -a files=("$@")
+  if [ ${#files[@]} -eq 0 ]; then
+    return 0
+  fi
+  local matches="" rc=0
+  matches=$(grep -En '(^|[^[:alnum:]_])profiling( error)?:.*\.gcda:' "${files[@]}") || rc=$?
+  if [ "${rc}" -gt 1 ]; then
+    printf 'ERROR: Failed to scan coverage logs for .gcda errors (grep exit %d).\n' "${rc}" >&2
+    return 1
+  fi
+  if [ -n "${matches}" ]; then
+    printf 'ERROR: GCC reported a coverage profile write error (.gcda) during test execution:\n%s\n' "${matches}" >&2
+    return 1
+  fi
+}
+
 if [[ "${SAN_BUILD}" != "no" ]]; then
   if [[ "$(uname -s)" == "Darwin" ]]; then
     # detect_leaks is not support on macOS

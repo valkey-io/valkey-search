@@ -560,9 +560,11 @@ std::unique_ptr<Server> ServerImpl::Create(
         break;
       }
     }
-    VMSDK_LOG(WARNING, ctx)
-        << "Failed to start Coordinator Server on " << server_address;
-    return nullptr;
+    if (server == nullptr) {
+      VMSDK_LOG(WARNING, ctx)
+          << "Failed to start Coordinator Server on " << server_address;
+      return nullptr;
+    }
   }
   VMSDK_LOG(NOTICE, ctx) << "Coordinator Server listening on "
                          << server_address;

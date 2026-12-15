@@ -215,3 +215,5 @@ For development purposes, it is recommended to use <b>VSCode</b>, which is alrea
 
        Once connected, VSCode will open the repository in the context of the remote host.
 
+The dev container mounts the repository at its host path, so `compile_commands.json` source paths work on the host too. Dependency headers live under `/opt/valkey-search-deps` inside the image. To use `clangd` outside the container, install the matching `valkey-search-deps` package on the host, or run `clangd` inside the dev container as VSCode does.
+

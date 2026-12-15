@@ -62,8 +62,8 @@ description: Valkey Search Module INFO SEARCH
 | :--- | :---: | :--- |
 | search_query_queue_size | Count | Current reader thread pool queue size |
 | search_reader_resumed_cnt | Count | Times the reader thread pool was resumed |
-| search_used_read_cpu | Percent | Average CPU used by reader threads (-1 if unavailable) |
-| search_used_write_cpu | Percent | Average CPU used by writer threads (-1 if unavailable) |
+| search_used_read_cpu | Percent | Average CPU used by reader threads; workers without a sample are skipped, 0 if none have one, -1 on error |
+| search_used_write_cpu | Percent | Average CPU used by writer threads; workers without a sample are skipped, 0 if none have one, -1 on error |
 | search_worker_pool_suspend_cnt | Count | Times the worker thread pool was suspended |
 | search_writer_queue_size | Count | Current writer thread pool queue size |
 | search_writer_resumed_cnt | Count | Times the writer thread pool was resumed |
@@ -76,7 +76,7 @@ description: Valkey Search Module INFO SEARCH
 | search_vector_registry_dedup_cnt | Count | Vector updates that reused an already registered copy of an identical vector |
 | search_vector_registry_entry_cnt | Count | Vectors currently tracked by the vector registry |
 | search_vector_registry_pending_unshare_cnt | Count | Vectors queued to stop being shared with the engine, after their index was dropped |
-| search_vector_registry_shared_externally_cnt | Count | Vectors shared with the engine's hash field, so only one copy is kept in memory |
+| search_vector_registry_shared_externally_cnt | Count | Cumulative successful shares of vector memory with the engine's hash field; does not decrease on unshare or delete |
 | search_vector_registry_shared_externally_errors | Count | Failed attempts to share a vector with the engine's hash field |
 | search_vector_registry_sharing_active | Boolean | 1 if vector memory sharing with the engine is enabled, otherwise 0 |
 
@@ -120,7 +120,7 @@ The search module uses the Valkey configuration mechanism. Each configuration be
 
 | Name | Type | Default Value | Description |
 | :--- | :---: | :---: | :--- |
-| search.query-string-bytes | Number | 10240 | Maximum allowable length of the query string for FT.SEARCH or FT.AGGREGATE commands |
+| search.query-string-bytes | Number | 10240 | Maximum allowable length of the query string for FT.SEARCH, FT.AGGREGATE or the FT.HYBRID SEARCH arm |
 | search.hnsw-block-size | Number | 10240 | Number of vectors of space to add to HNSW index size when additional space required. |
 | search.reader-threads | Number | Physical core count | Reader thread pool size; dynamically resizes pool on modification |
 | search.writer-threads | Number | Physical core count | Writer thread pool size; dynamically resizes pool on modification |
@@ -137,7 +137,7 @@ The search module uses the Valkey configuration mechanism. Each configuration be
 | search.thread-pool-wait-time-samples | Number | 100 | Sample queue size for thread pool wait time tracking |
 | search.tag-min-prefix-length | Number | 2 | Minimum number of characters required before trailing `*` in TAG wildcard queries (length excludes `*`) |
 | search.max-term-expansions | Number | 200 | Maximum number of words to search in text operations (prefix, suffix, fuzzy) to limit memory usage |
-| search.search-result-buffer-multiplier | String | 1.5 | Multiplier for search result buffer size to handle rapid data changes. This reduces, but does not prevent, results being dropped when concurrent mutations render in-flight data invalid before the response is sent. |
+| search.search-result-buffer-multiplier | String | 1.5 | Multiplier for search result buffer size to handle rapid data changes. This reduces, but does not prevent, results being dropped when concurrent mutations render in-flight data invalid before the response is sent. Decimal value from 1.0 to 1000.0. |
 | search.drain-mutation-queue-on-save | Boolean | false | Drain the mutation queue before RDB save. |
 | search.query-string-depth | Number | 1000 | Controls the depth of the query string parsing from the FT.SEARCH cmd |
 | search.query-string-terms-count | Number | 1000 | Controls the size of the query string parsing from the FT.SEARCH cmd (number of nodes in predicate tree) |

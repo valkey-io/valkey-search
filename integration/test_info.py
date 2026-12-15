@@ -104,6 +104,28 @@ class TestVSSBasic(ValkeySearchTestCaseBase):
             assert int(info_data[field]) == 0
 
 
+class TestDeprecatedVectorExterningHidden(ValkeySearchTestCaseDebugMode):
+    def test_deprecated_vector_externing_fields_hidden_in_2_0(self):
+        # Debug mode lets emulate-release go above the module version.
+        client: Valkey = self.server.get_new_client()
+        fields = [
+            "search_vector_externing_entry_count",
+            "search_vector_externing_hash_extern_errors",
+            "search_vector_externing_generated_value_cnt",
+            "search_vector_externing_num_lru_entries",
+            "search_vector_externing_lru_promote_cnt",
+            "search_vector_externing_deferred_entry_cnt",
+        ]
+        assert client.execute_command("CONFIG SET search.emulate-release 1.3.0") == b"OK"
+        info_data = client.info("SEARCH")
+        for field in fields:
+            assert field in info_data
+        assert client.execute_command("CONFIG SET search.emulate-release 2.0.0") == b"OK"
+        info_data = client.info("SEARCH")
+        for field in fields:
+            assert field not in info_data, f"{field} should be hidden"
+
+
 class TestAppMetrics(ValkeySearchTestCaseDebugMode):
     """
     Test presence of all expected APP metrics.

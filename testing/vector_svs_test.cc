@@ -1054,6 +1054,8 @@ absl::StatusOr<std::shared_ptr<VectorSVS<float>>> BuildSmallFloatIndex(
   return index;
 }
 
+constexpr size_t kSvsDefaultBlockBytes = 16 * 1024 * 1024;
+
 // With huge pages on, SVS's 16 MiB blocks come from vmsdk's huge-page
 // allocation (MADV_HUGEPAGE mappings); with the config off they are plain
 // mappings. Either way, dropping the index returns the counters to zero.
@@ -1073,7 +1075,10 @@ TEST_F(VectorSVSTest, SvsBlocksFollowTheHugePageConfig) {
       EXPECT_GT(guard.net_bytes(), 0);
       const size_t madvised = MadvisedHugePageBytes() - madvised_before;
       if (enabled) {
-        EXPECT_GE(madvised, vmsdk::kHugePageSize);
+        // At least one 16 MiB SVS block (the default block size with no
+        // INITIAL_CAP). The vector records take one 2 MiB huge-page chunk of
+        // their own, so a 2 MiB bound would pass without any SVS block.
+        EXPECT_GE(madvised, kSvsDefaultBlockBytes);
       } else {
         EXPECT_EQ(madvised, 0u);
       }

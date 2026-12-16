@@ -37,6 +37,7 @@ Clangd = "Clangd"
 mak = "mak" # Turkish suffix *mak in compatibility exclusion comments
 mis = "mis"     # "mis-strides", "mis-decode" in the SIMD kernel tests
 SHLL = "SHLL"   # AArch64 shift-left-long instruction
+countr = "countr" # C++20 std::countr_zero
 
 [type.cpp]
 extend-ignore-re = [

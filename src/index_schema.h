@@ -158,8 +158,6 @@ class IndexSchema : public KeyspaceEventSubscription,
   inline FieldMaskPredicate GetStemTextFieldMask() const {
     return stem_text_field_mask_;
   }
-  const absl::flat_hash_set<std::string> &GetAllTextIdentifiers(
-      bool with_suffix) const;
   FieldMaskPredicate GetAllTextFieldMask(bool with_suffix) const;
   void UpdateTextFieldMasksForIndex(const std::string &identifier,
                                     indexes::IndexBase *index);
@@ -528,8 +526,8 @@ class IndexSchema : public KeyspaceEventSubscription,
   uint64_t all_text_field_mask_{0ULL};
   uint64_t suffix_text_field_mask_{0ULL};
   uint64_t stem_text_field_mask_{0ULL};  // Tracks fields with stemming enabled
-  absl::flat_hash_set<std::string> all_text_identifiers_;
-  absl::flat_hash_set<std::string> suffix_text_identifiers_;
+  // Text field number -> identifier.
+  std::vector<std::string> text_identifier_by_field_number_;
   bool loaded_v2_{false};
   uint64_t fingerprint_{0};
   uint32_t version_{0};

@@ -172,11 +172,19 @@ Build `memtier_benchmark` from the source release pinned in
 ```sh
 MEMTIER_COMMIT=ffcaed71e557d033b7c798577198025cbffd3ae5
 MEMTIER_SHA256=7df5a76c9dffe66041f42cf9e414fea0b77245fc2a504183f5be982a875346a8
-curl -fsSL "https://github.com/RedisLabs/memtier_benchmark/archive/${MEMTIER_COMMIT}.tar.gz" -o /tmp/memtier.tar.gz &&
-  echo "${MEMTIER_SHA256}  /tmp/memtier.tar.gz" | sha256sum -c - &&
-  mkdir -p /tmp/memtier &&
-  tar -xzf /tmp/memtier.tar.gz -C /tmp/memtier --strip-components=1 &&
-  (cd /tmp/memtier && autoreconf -ivf && ./configure && make -j"$(nproc)" && sudo make install)
+MEMTIER_DIR=$(mktemp -d) &&
+  curl -fsSL "https://github.com/RedisLabs/memtier_benchmark/archive/${MEMTIER_COMMIT}.tar.gz" -o "${MEMTIER_DIR}/memtier.tar.gz" &&
+  echo "${MEMTIER_SHA256}  ${MEMTIER_DIR}/memtier.tar.gz" | sha256sum -c - &&
+  mkdir "${MEMTIER_DIR}/src" &&
+  tar -xzf "${MEMTIER_DIR}/memtier.tar.gz" -C "${MEMTIER_DIR}/src" --strip-components=1 &&
+  (cd "${MEMTIER_DIR}/src" && autoreconf -ivf && ./configure && make -j"$(nproc)" && sudo make install)
+```
+
+If you previously added the Redis APT repository for `memtier-benchmark`,
+remove it:
+
+```sh
+sudo rm -f /etc/apt/sources.list.d/redis.list /usr/share/keyrings/redis-archive-keyring.gpg
 ```
 
 Run the integration tests with:

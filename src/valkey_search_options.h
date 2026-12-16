@@ -167,8 +167,7 @@ const config::Boolean &GetRdbReadV2();
 /// (valkey-search#1324)
 const config::Boolean &GetFanoutBoundedContent();
 
-/// Return the target fraction of bounded-content queries that may need a
-/// second round
+/// Return the target fraction of bounded-content queries that may restart
 double GetFanoutContentRefetchRatio();
 
 /// Return the least average content bytes per result at which a query is

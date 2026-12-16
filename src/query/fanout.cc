@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -36,11 +37,10 @@
 #include "src/coordinator/search_converter.h"
 #include "src/coordinator/util.h"
 #include "src/index_schema.h"
+#include "src/indexes/scoring/scorer.h"
 #include "src/indexes/vector_base.h"
 #include "src/metrics.h"
-#include "src/query/content_bounded_fanout.h"
-#include "src/query/fanout_merge.h"
-#include "src/query/fanout_statistics.h"
+#include "src/query/fanout_content_bounding.h"
 #include "src/query/multi_search.h"
 #include "src/query/search.h"
 #include "src/utils/string_interning.h"
@@ -59,15 +59,37 @@ namespace valkey_search::query::fanout {
 
 CONTROLLED_BOOLEAN(ForceInvalidSlotFingerprint, false);
 
-uint64_t TargetSlotFingerprint(const vmsdk::cluster_map::NodeInfo &node,
-                               uint64_t fallback) {
-  if (ForceInvalidSlotFingerprint.GetValue()) {
-    // test only: set an invalid slot fingerprint and force failure
-    return 0;
+struct NeighborComparator {
+  bool operator()(const indexes::Neighbor &a,
+                  const indexes::Neighbor &b) const {
+    // Max heap on distance, to pop off the furthest vector during KNN
+    // aggregation. Hybrid text=>[KNN] sets score to text relevance, so key on
+    // distance (not score) to evict correctly. Non-vector queries all have
+    // distance 0 and are never evicted (see AddResult), falling to the
+    // tie-break.
+    if (a.distance != b.distance) {
+      return a.distance < b.distance;
+    }
+    // Secondary sort: by key for consistent ordering when distances are equal.
+    // The full string compare is required because for external keys there is no
+    // guarantee of the stability of the InternedStringPtr across invocations.
+    return a.external_id->Str() > b.external_id->Str();
   }
-  // avoid accessing node.shard if it is not valid in unit tests
-  return node.shard != nullptr ? node.shard->slots_fingerprint : fallback;
+};
+
+namespace {
+
+// Removes the neighbors without content from position `first` on.
+void DropKeyOnlyFrom(std::vector<indexes::Neighbor> &neighbors, size_t first) {
+  first = std::min(first, neighbors.size());
+  neighbors.erase(std::remove_if(neighbors.begin() + first, neighbors.end(),
+                                 [](const indexes::Neighbor &neighbor) {
+                                   return !neighbor.attribute_contents;
+                                 }),
+                  neighbors.end());
 }
+
+}  // namespace
 
 // SearchPartitionResultsTracker is a thread-safe class that tracks the results
 // of a query fanout. It aggregates the results from multiple nodes and returns
@@ -107,7 +129,8 @@ struct SearchPartitionResultsTracker {
   size_t arm_index_{0};
 
   // Records the replies' content sizes and where the winners came from, if
-  // this query is sampled for bounded content planning (fanout_statistics.h).
+  // this query is sampled for bounded content planning
+  // (fanout_content_bounding.h).
   std::shared_ptr<const FanoutSampler> sampler;
   // For a sampled query: the target index of each remote address and of the
   // local shard, and the target each merged result came from.
@@ -116,7 +139,7 @@ struct SearchPartitionResultsTracker {
   absl::flat_hash_map<std::string, size_t> origin ABSL_GUARDED_BY(mutex);
   // Round 1 of a bounded content fan-out: the shards were bounded to content
   // for their first results, and the merge settles whether to restart
-  // (content_bounded_fanout.h).
+  // (SettleBoundedRoundOne).
   bool bounded_round_one{false};
 
   SearchPartitionResultsTracker(int outstanding_requests, int k,
@@ -168,14 +191,45 @@ struct SearchPartitionResultsTracker {
     while (response.neighbors_size() > 0) {
       auto neighbor_entry = std::unique_ptr<coordinator::NeighborEntry>(
           response.mutable_neighbors()->ReleaseLast());
-      auto neighbor = DecodeNeighborEntry(*neighbor_entry);
+      // A result past the request's content_limit comes as key and score
+      // only (bounded content fan-out): it has no attribute_contents at all.
+      std::optional<RecordsMap> attribute_contents;
+      if (!neighbor_entry->content_omitted()) {
+        auto &contents = attribute_contents.emplace();
+        for (const auto &attribute_content :
+             neighbor_entry->attribute_contents()) {
+          auto identifier =
+              vmsdk::MakeUniqueValkeyString(attribute_content.identifier());
+          auto identifier_view = vmsdk::ToStringView(identifier.get());
+          contents.emplace(identifier_view,
+                           RecordsMapValue(std::move(identifier),
+                                           vmsdk::MakeUniqueValkeyString(
+                                               attribute_content.content())));
+        }
+        if (refile_to.has_value()) {
+          RefileAliasSortByValue(contents, *refile_to,
+                                 parameters->sortby_parameter->field);
+        }
+      }
       if (target != SIZE_MAX) {
         origin.emplace(neighbor_entry->key(), target);
       }
-      if (refile_to.has_value() && neighbor.attribute_contents.has_value()) {
-        RefileAliasSortByValue(*neighbor.attribute_contents, *refile_to,
-                               parameters->sortby_parameter->field);
-      }
+      indexes::Neighbor neighbor{
+          StringInternStore::Intern(neighbor_entry->key()),
+          neighbor_entry->distance(), std::move(attribute_contents)};
+      // Single-VR model: the VR distance is carried in Neighbor::distance
+      // above. Cluster merge concatenates per-shard matches; the merged set is
+      // ordered like any non-vector result.
+      // The wire format is unchanged; a compound-OR match with no VR distance
+      // is transmitted as a +inf distance, so reconstruct has_vr_distance from
+      // the bit pattern rather than adding a proto field. Only +inf is the
+      // marker, since no radius includes a +inf distance; an IP distance of
+      // -inf is a VR distance and is kept. Compare the bits: -ffast-math makes
+      // float comparisons with infinity unreliable.
+      neighbor.has_vr_distance =
+          std::bit_cast<uint32_t>(neighbor_entry->distance()) !=
+          std::bit_cast<uint32_t>(indexes::scoring::PositiveInf());
+      neighbor.score = neighbor_entry->score();
       AddResult(neighbor);
     }
   }
@@ -230,24 +284,43 @@ struct SearchPartitionResultsTracker {
     sampler->RecordWinners(winners, options::GetFanoutContentRefetchRatio());
   }
 
-  // Returns true when the query is to be restarted with full content.
+  // Settles a bounded round 1 from its merged, ranked result. Returns true
+  // when a result the command needs came without content and there is time
+  // to restart the query with full content. Otherwise the query completes
+  // from round 1, its key-only results dropped (they matched, so they stay
+  // counted): past what the reply needs when it is covered; from the first
+  // missing one on when out of time.
   bool SettleBoundedRoundOne() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
-    auto &stats = Metrics::GetStats();
-    switch (FinishRoundOne(parameters->search_result,
-                           *parameters->bounded_content(),
-                           parameters->cancellation_token)) {
-      case RoundOneOutcome::kComplete:
-        return false;
-      case RoundOneOutcome::kTimedOut:
-        ++stats.bounded_content_restart_timeouts;
-        return false;
-      case RoundOneOutcome::kRestart:
-        ++stats.bounded_content_restarts;
-        // Its neighbors may refer into round 1's local search.
-        parameters->search_result = SearchResult();
-        return true;
+    auto &result = parameters->search_result;
+    auto &neighbors = result.neighbors;
+    const size_t needed =
+        std::min(parameters->bounded_content()->ContentNeededEnd(result),
+                 neighbors.size());
+    if (std::all_of(neighbors.begin(), neighbors.begin() + needed,
+                    [](const indexes::Neighbor &neighbor) {
+                      return neighbor.attribute_contents.has_value();
+                    })) {
+      DropKeyOnlyFrom(neighbors, needed);
+      return false;
     }
-    return false;
+    auto &stats = Metrics::GetStats();
+    // Checked now: polling would not reach the deadline at a checkpoint
+    // reached once per query.
+    if (parameters->cancellation_token.IsCancelledNow()) {
+      ++stats.bounded_content_restart_timeouts;
+      // A partial reply of the results ranked ahead of the first one missing
+      // content: lower-ranked results must not take the missing one's place.
+      neighbors.erase(std::find_if(neighbors.begin(), neighbors.end(),
+                                   [](const indexes::Neighbor &neighbor) {
+                                     return !neighbor.attribute_contents;
+                                   }),
+                      neighbors.end());
+      return false;
+    }
+    ++stats.bounded_content_restarts;
+    // Its neighbors may refer into round 1's local search.
+    result = SearchResult();
+    return true;
   }
 
   ~SearchPartitionResultsTracker() {
@@ -435,7 +508,7 @@ absl::Status PerformSearchFanoutAsync(
   // Queue depth admission check is in commands.cc (before BlockedClient
   // creation) so that returning an error doesn't crash the blocked client.
   auto content = bounding == ContentBounding::kAllowed
-                     ? PlanBoundedContentFanout(*parameters, search_targets)
+                     ? DecideFanoutContent(*parameters, search_targets)
                      : FanoutContentDecision{};
   auto request = coordinator::ParametersToGRPCSearchRequest(*parameters);
   uint64_t index_size = parameters->index_schema->GetDbKeyInfoSize();
@@ -528,8 +601,14 @@ absl::Status PerformSearchFanoutAsync(
     auto request_copy =
         std::make_unique<coordinator::SearchIndexPartitionRequest>();
     request_copy->CopyFrom(*request);
-    request_copy->set_slot_fingerprint(
-        TargetSlotFingerprint(node, request->slot_fingerprint()));
+
+    if (ForceInvalidSlotFingerprint.GetValue()) {
+      // test only: set an invalid slot fingerprint and force failure
+      request_copy->set_slot_fingerprint(0);
+    } else if (node.shard != nullptr) {
+      // avoid accessing node.shard if it is not valid in unit tests
+      request_copy->set_slot_fingerprint(node.shard->slots_fingerprint);
+    }
     if (auto limit = content_limit_of(i)) {
       request_copy->set_content_limit(*limit);
     }

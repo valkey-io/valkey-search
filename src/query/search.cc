@@ -2014,15 +2014,7 @@ void SearchResult::TrimResults(std::vector<T> &vec,
     // Content resolution later drops some neighbors, but drops preserve
     // relative order, so this ordering survives. Pure vector queries (no text
     // or tag predicate) fall through and keep their distance-ascending order.
-    std::stable_sort(
-        vec.begin(), vec.end(),
-        [](const indexes::Neighbor &a, const indexes::Neighbor &b) {
-          if (a.score != b.score) {
-            return a.score > b.score;
-          }
-          // Tie-break on key ascending for a deterministic order.
-          return a.external_id->Str() < b.external_id->Str();
-        });
+    std::stable_sort(vec.begin(), vec.end(), RanksBeforeByRelevance());
   }
   // In standalone mode, we can optimize by trimming from front first.
   // In cluster mode on remote searches on individual shards, we cannot trim

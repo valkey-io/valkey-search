@@ -96,7 +96,7 @@ class Metrics {
         0};
     std::atomic<uint64_t> coordinator_bytes_out{0};
     std::atomic<uint64_t> coordinator_bytes_in{0};
-    // Bounded content fan-out (query/content_bounded_fanout.h).
+    // Bounded content fan-out (query/fanout_content_bounding.h).
     std::atomic<uint64_t> bounded_content_queries{0};
     std::atomic<uint64_t> bounded_content_restarts{0};
     std::atomic<uint64_t> bounded_content_restart_timeouts{0};

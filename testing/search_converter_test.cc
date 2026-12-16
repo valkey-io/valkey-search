@@ -15,10 +15,8 @@
 #include "absl/container/flat_hash_set.h"
 #include "gtest/gtest.h"
 #include "src/coordinator/coordinator.pb.h"
-#include "src/query/fanout_merge.h"
 #include "src/query/search.h"
 #include "testing/common.h"
-#include "vmsdk/src/type_conversions.h"
 
 namespace valkey_search {
 
@@ -113,37 +111,6 @@ TEST_F(ValkeySearchTest, ContentLimitPresenceRoundTrip) {
       EXPECT_EQ(parsed.content_limit(), *content_limit);
     }
   }
-}
-
-// A key-only entry decodes without content. An entry with no attributes and
-// no omission mark is valid empty content, and is what a shard predating
-// content_limit always sends.
-TEST_F(ValkeySearchTest, DecodeNeighborEntryHonorsContentOmitted) {
-  coordinator::NeighborEntry omitted;
-  omitted.set_key("a");
-  omitted.set_score(2.0f);
-  omitted.set_content_omitted(true);
-  auto key_only = query::fanout::DecodeNeighborEntry(omitted);
-  EXPECT_FALSE(key_only.attribute_contents.has_value());
-  EXPECT_EQ(key_only.score, 2.0f);
-
-  coordinator::NeighborEntry empty;
-  empty.set_key("b");
-  auto with_content = query::fanout::DecodeNeighborEntry(empty);
-  ASSERT_TRUE(with_content.attribute_contents.has_value());
-  EXPECT_TRUE(with_content.attribute_contents->empty());
-
-  coordinator::NeighborEntry full;
-  full.set_key("c");
-  auto *content = full.add_attribute_contents();
-  content->set_identifier("f");
-  content->set_content("v");
-  auto decoded = query::fanout::DecodeNeighborEntry(full);
-  ASSERT_TRUE(decoded.attribute_contents.has_value());
-  ASSERT_EQ(decoded.attribute_contents->size(), 1u);
-  EXPECT_EQ(
-      vmsdk::ToStringView(decoded.attribute_contents->at("f").value.get()),
-      "v");
 }
 
 }  // namespace

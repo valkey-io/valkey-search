@@ -452,6 +452,21 @@ absl::StatusOr<float> RecomputeCurrentDistance(
                                         parameters.query);
 }
 
+void RankHeadFirst(std::vector<indexes::Neighbor> &neighbors,
+                   const query::SearchParameters &parameters, size_t head) {
+  const auto head_end = neighbors.begin() + std::min(head, neighbors.size());
+  // A KNN query's results are the K nearest, whatever the reply then orders
+  // them by (a tag=>[KNN] query orders by relevance): the coordinator keeps
+  // the K nearest. Any other query's are its most relevant.
+  if (parameters.IsVectorQuery()) {
+    std::partial_sort(neighbors.begin(), head_end, neighbors.end(),
+                      query::RanksBeforeByDistance());
+  } else {
+    std::partial_sort(neighbors.begin(), head_end, neighbors.end(),
+                      query::RanksBeforeByRelevance());
+  }
+}
+
 // Adds all local content for neighbors to the list of neighbors.
 //
 // Any neighbors already contained in the attribute content map will be skipped.
@@ -627,15 +642,8 @@ void ProcessNeighborsForReply(
   // when SORTBY is present (explicit ordering wins).
   if (any_score_recomputed && !neighbors.empty() && !ranks_on_distance &&
       !parameters.sortby_parameter.has_value()) {
-    std::stable_sort(
-        neighbors.begin(), kept_head,
-        [](const indexes::Neighbor &a, const indexes::Neighbor &b) {
-          if (a.score != b.score) {
-            return a.score > b.score;
-          }
-          // Tie-break on key ascending for a deterministic result order
-          return a.external_id->Str() < b.external_id->Str();
-        });
+    std::stable_sort(neighbors.begin(), kept_head,
+                     query::RanksBeforeByRelevance());
   }
 
   // And the same for a refreshed distance, which sorts the other way: a KNN
@@ -644,14 +652,8 @@ void ProcessNeighborsForReply(
   // has just corrected.
   if (any_distance_recomputed && !neighbors.empty() && ranks_on_distance &&
       !parameters.sortby_parameter.has_value()) {
-    std::stable_sort(
-        neighbors.begin(), kept_head,
-        [](const indexes::Neighbor &a, const indexes::Neighbor &b) {
-          if (a.distance != b.distance) {
-            return a.distance < b.distance;
-          }
-          return a.external_id->Str() < b.external_id->Str();
-        });
+    std::stable_sort(neighbors.begin(), kept_head,
+                     query::RanksBeforeByDistance());
   }
 }
 

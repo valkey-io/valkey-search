@@ -68,6 +68,13 @@ FilterVerification VerifyFilter(
     const indexes::Neighbor &n,
     std::unique_ptr<query::QueryContext> &query_ctx);
 
+// Bounded content fan-out: moves the `head` results the coordinator is most
+// likely to keep to the front, in order: for a KNN query the nearest, for any
+// other the most relevant (ties by key). Only the head gets content, and a
+// filtered KNN returns its results ordered by relevance, not distance.
+void RankHeadFirst(std::vector<indexes::Neighbor> &neighbors,
+                   const query::SearchParameters &parameters, size_t head);
+
 // Adds all local content for neighbors to the list of neighbors.
 // Skipping neighbors if one of the following:
 // Neighbor already contained in the attribute content map.

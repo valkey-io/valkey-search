@@ -212,11 +212,43 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
                  "even_json": True, "skew_json": True}
         for name, on_json in names.items():
             self._bounded_load(name, f"{name}:", on_json)
+
+        # FT.AGGREGATE shares the path: a pipeline that reads only the records
+        # up to its LIMIT is bounded, and replies as without bounding. Run
+        # first, while nothing is learned, so its shape is bounded.
+        coordinator = self.new_client_for_primary(0)
+        query = ["FT.AGGREGATE", "skew_hash", "@body:hello",
+                 "LOAD", "2", "@__key", "@body", "LIMIT", "0", "10"]
+        rows = lambda: sorted(map(str, coordinator.execute_command(*query)[1:]))
+        self._bounded_set("no")
+        expected = rows()
+        self._bounded_set("yes")
+        bounded_before = self._bounded_counter("bounded_content_queries")
+        assert rows() == expected
+        assert self._bounded_counter("bounded_content_queries") > bounded_before
+
         self._bounded_set("no")
         restarts_before = self._bounded_counter("bounded_content_restarts")
         self._assert_bounded_matches_single_round(list(names), BOUNDED_QUERIES)
         # The skewed layouts must have exercised the restart.
         assert self._bounded_counter("bounded_content_restarts") > restarts_before
+
+    def test_bounded_content_filtered_knn_restarts_rarely(self):
+        # A text- or tag-filtered KNN orders its reply by relevance, but its
+        # results are the K nearest: each shard must give content to its
+        # nearest, or nearly every query restarts.
+        self._bounded_load("even_hash", "even_hash:")
+        coordinator = self.new_client_for_primary(0)
+        hybrid = BOUNDED_QUERIES[4]
+        self._bounded_set("yes")
+        bounded = lambda: self._bounded_counter("bounded_content_queries")
+        restarts = lambda: self._bounded_counter("bounded_content_restarts")
+        queries_before, restarts_before = bounded(), restarts()
+        for _ in range(32):
+            bounded_rows(coordinator, "even_hash", hybrid)
+        queries = bounded() - queries_before
+        assert queries > 0
+        assert restarts() - restarts_before < queries / 2
 
     def test_bounded_content_uneven_slot_ownership(self):
         # Before loading: move 2000 empty slots from shard 2 to shard 0, so
@@ -328,22 +360,6 @@ class TestFanoutBase(ValkeySearchClusterTestCaseDebugMode):
             owner.execute_command(
                 "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
                 "ForceServerQueueDepthExceeded", "no")
-
-    def test_bounded_content_aggregate_matches_single_round(self):
-        # FT.AGGREGATE shares the path: a pipeline that reads only the records
-        # up to its LIMIT is bounded, and replies as without bounding.
-        self._bounded_load("skew_hash", "skew_hash:")
-        coordinator = self.new_client_for_primary(0)
-        query = ["FT.AGGREGATE", "skew_hash", "@body:hello",
-                 "LOAD", "2", "@__key", "@body", "LIMIT", "0", "10"]
-        rows = lambda: sorted(map(str, coordinator.execute_command(*query)[1:]))
-        self._bounded_set("no")
-        expected = rows()
-        self._bounded_set("yes")
-        bounded = lambda: self._bounded_counter("bounded_content_queries")
-        before = bounded()
-        assert rows() == expected
-        assert bounded() > before
 
     def test_bounded_content_bounds_only_large_content(self):
         """A query is bounded only once its results, for what it returns, are

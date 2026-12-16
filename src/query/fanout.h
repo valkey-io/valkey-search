@@ -21,7 +21,7 @@
 
 namespace valkey_search::query::fanout {
 
-// Whether a fan-out may bound per-shard content (content_bounded_fanout.h).
+// Whether a fan-out may bound per-shard content (fanout_content_bounding.h).
 // A restart runs with kDisabled, so it cannot restart again.
 enum class ContentBounding { kAllowed, kDisabled };
 

@@ -7,12 +7,14 @@
 
 #include "src/query/response_generator.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -369,6 +371,44 @@ TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyHeadLimit) {
   EXPECT_FALSE(neighbors[1].attribute_contents.has_value());
   EXPECT_EQ(std::string(*neighbors[2].external_id), "tail_2");
   EXPECT_FALSE(neighbors[2].attribute_contents.has_value());
+}
+
+// The head that gets content is what the coordinator keeps: a KNN query's
+// nearest, even when its search returned them ordered by relevance, as a
+// tag=>[KNN] query does; any other query's most relevant.
+TEST_F(ResponseGeneratorTest, RankHeadFirstPutsWhatTheCoordinatorKeepsFirst) {
+  // In relevance order, as a filtered KNN returns them; distance disagrees.
+  auto neighbors = [] {
+    std::vector<indexes::Neighbor> out;
+    for (auto [key, distance, score] :
+         std::vector<std::tuple<const char *, float, float>>{
+             {"far", 9, 5}, {"near", 1, 4}, {"mid", 5, 3}, {"nearest", 0, 2}}) {
+      out.push_back(
+          indexes::Neighbor(StringInternStore::Intern(key), distance));
+      out.back().score = score;
+    }
+    return out;
+  };
+  auto head_of = [](const std::vector<indexes::Neighbor> &ranked, size_t n) {
+    std::vector<std::string> keys;
+    for (size_t i = 0; i < n; ++i) {
+      keys.push_back(std::string(*ranked[i].external_id));
+    }
+    return keys;
+  };
+
+  UnitTestSearchParameters knn;
+  knn.attribute_alias = "vec";
+  auto ranked = neighbors();
+  RankHeadFirst(ranked, knn, 2);
+  EXPECT_THAT(head_of(ranked, 2), testing::ElementsAre("nearest", "near"));
+  EXPECT_EQ(ranked.size(), 4u);  // The tail stays, without content.
+
+  UnitTestSearchParameters text;
+  ranked = neighbors();
+  std::reverse(ranked.begin(), ranked.end());
+  RankHeadFirst(ranked, text, 2);
+  EXPECT_THAT(head_of(ranked, 2), testing::ElementsAre("far", "near"));
 }
 
 // --- Score recompute on the main-thread content-fetch path ---

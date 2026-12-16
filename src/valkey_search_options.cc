@@ -583,16 +583,16 @@ static auto fanout_uniformity_min_index_size =
 /// estimated share of them, and restarts the query once with full content when
 /// a winner arrived without it. Applied only to queries whose content is large
 /// enough to pay for that round (fanout-content-min-bytes). See
-/// query/fanout_content_limit.h.
+/// query/fanout_content_bounding.h.
 constexpr absl::string_view kFanoutBoundedContentConfig{
     "fanout-bounded-content"};
 static auto fanout_bounded_content =
     config::BooleanBuilder(kFanoutBoundedContentConfig, true).Build();
 
 /// Register the "fanout-content-refetch-ratio" flag.
-/// Bounded content fan-out: the target fraction of queries that may need the
-/// second round. 0 never needs it (content for all K, as without bounding);
-/// higher values move less content at the cost of more second rounds.
+/// Bounded content fan-out: the target fraction of bounded queries that may
+/// restart with full content. 0 never restarts (content for all K, as without
+/// bounding); higher values move less content at the cost of more restarts.
 constexpr absl::string_view kFanoutContentRefetchRatioConfig{
     "fanout-content-refetch-ratio"};
 constexpr double kDefaultFanoutContentRefetchRatio{0.1};
@@ -607,7 +607,7 @@ static auto fanout_content_refetch_ratio =
 /// Register the "fanout-content-min-bytes" flag.
 /// Bounded content fan-out: the least average content per result, in bytes,
 /// at which a query is bounded. Smaller content saves too little to pay for a
-/// possible second round. 0 bounds every eligible query.
+/// possible restart. 0 bounds every eligible query.
 constexpr absl::string_view kFanoutContentMinBytesConfig{
     "fanout-content-min-bytes"};
 constexpr uint32_t kDefaultFanoutContentMinBytes{1024};

@@ -140,6 +140,31 @@ inline std::ostream &operator<<(std::ostream &os, const ReturnAttribute &r) {
 struct SearchParameters;
 struct SerializationRange;
 
+// The two orders results are ranked in: by relevance, highest score first, or
+// by distance, nearest first. Ties go by key ascending, so a sort by either is
+// total and deterministic. (The cluster merge's KNN cut is a heap that keeps
+// the first of equally distant results to arrive, so an exact tie at a
+// shard's content limit can cost a bounded query its restart -- never its
+// result.) Function objects, so sorts inline them.
+struct RanksBeforeByRelevance {
+  bool operator()(const indexes::Neighbor &a,
+                  const indexes::Neighbor &b) const {
+    if (a.score != b.score) {
+      return a.score > b.score;
+    }
+    return a.external_id->Str() < b.external_id->Str();
+  }
+};
+struct RanksBeforeByDistance {
+  bool operator()(const indexes::Neighbor &a,
+                  const indexes::Neighbor &b) const {
+    if (a.distance != b.distance) {
+      return a.distance < b.distance;
+    }
+    return a.external_id->Str() < b.external_id->Str();
+  }
+};
+
 //
 // The output of the query pipeline
 //
@@ -246,7 +271,7 @@ class SearchParametersInFlightGuard {
 // Implemented by a command whose cluster fan-out may bound per-shard content
 // (valkey-search#1324): each shard then sends content for only its first E_i
 // results, and the command is re-run once with full content when the merged
-// results it needs are not all covered (query/content_bounded_fanout.h).
+// results it needs are not all covered (query/fanout_content_bounding.h).
 class BoundedContentCapable {
  public:
   virtual ~BoundedContentCapable() = default;
@@ -308,7 +333,7 @@ struct SearchParameters {
   bool sortby_by_lookup_key{true};
   // Bounded content fan-out, shard side: when set, results are still ranked
   // and returned up to the limit, but content is resolved only for the first
-  // `content_limit` of them. See query/fanout_content_limit.h.
+  // `content_limit` of them. See query/fanout_content_bounding.h.
   std::optional<uint64_t> content_limit;
   FilterParseResults filter_parse_results;
   // True when the filter tree contains a (single) VectorRangePredicate. In the

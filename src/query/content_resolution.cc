@@ -44,11 +44,15 @@ void ResolveContent(std::unique_ptr<SearchParameters> params) {
   // Bounded content fan-out: only the first `content_limit` results (the head)
   // are resolved here; the rest go back to the coordinator as key and score,
   // and if one of them wins, the coordinator restarts the query with full
-  // content (see query/content_bounded_fanout.h).
+  // content (see query/fanout_content_bounding.h).
   // Without a content limit the head is every result.
   const size_t result_count = params->search_result.neighbors.size();
   const size_t head = std::min<size_t>(
       params->content_limit.value_or(result_count), result_count);
+  if (head < result_count) {
+    // The head must be the results the coordinator keeps first.
+    query::RankHeadFirst(params->search_result.neighbors, *params, head);
+  }
 
   // 3. If kContentionCheckRequired, check for in-flight mutations. Only the
   // head is read below, so only the head needs its mutations applied first.

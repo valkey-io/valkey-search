@@ -5,7 +5,7 @@
  *
  */
 
-#include "src/query/content_bounded_fanout.h"
+#include "src/query/fanout.h"
 
 #include <cstdint>
 #include <memory>
@@ -19,8 +19,7 @@
 #include "src/coordinator/client.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/util.h"
-#include "src/query/fanout.h"
-#include "src/query/fanout_statistics.h"
+#include "src/query/fanout_content_bounding.h"
 #include "src/query/search.h"
 #include "src/utils/cancel.h"
 #include "src/valkey_search_options.h"
@@ -169,6 +168,17 @@ class BoundedContentFanoutTest : public ValkeySearchTest {
     call.done(status, response);
   }
 
+  // The keys the completed query replies with, in order.
+  std::vector<std::string> Keys() const {
+    std::vector<std::string> keys;
+    const auto &result = completed_->search_result;
+    const auto range = result.GetSerializationRange(*completed_);
+    for (size_t i = range.start_index; i < range.end_index; ++i) {
+      keys.push_back(std::string(*result.neighbors[i].external_id));
+    }
+    return keys;
+  }
+
   // Whether every neighbor the completed query replies with has content.
   bool AllHaveContent() const {
     for (const auto &neighbor : completed_->search_result.neighbors) {
@@ -211,6 +221,8 @@ TEST_F(BoundedContentFanoutTest, CoveredWindowCompletesWithoutRestart) {
   ASSERT_NE(completed_, nullptr);
   EXPECT_TRUE(completed_->search_result.status.ok());
   EXPECT_TRUE(AllHaveContent());
+  EXPECT_EQ(Keys(), (std::vector<std::string>{"a0", "b0", "a1", "b1", "a2",
+                                              "b2", "a3", "b3", "a4", "b4"}));
   EXPECT_EQ(completed_->search_result.total_count, 2 * kLimit);
 }
 
@@ -224,6 +236,23 @@ TEST_F(BoundedContentFanoutTest, WinnerWithoutContentRestarts) {
   ASSERT_NE(restarted_, nullptr);
   // Round 1's results are discarded, not carried into the restart.
   EXPECT_TRUE(restarted_->search_result.neighbors.empty());
+}
+
+TEST_F(BoundedContentFanoutTest, EmptyContentIsNotMissingContent) {
+  Start(MakeSearch(0, kLimit));
+  // Every winner is on shard a, its last 2 with no attributes and no omission
+  // mark: valid empty content, as a document missing the returned fields, or
+  // a shard predating content_limit, sends.
+  auto reply = ShardReply("a", kLimit, 100, kLimit);
+  for (int i = kBounded; i < static_cast<int>(kLimit); ++i) {
+    reply.mutable_neighbors(i)->clear_attribute_contents();
+  }
+  Reply(0, std::move(reply));
+  Reply(1, ShardReply("b", kLimit, 50, kBounded));
+
+  EXPECT_EQ(restarted_, nullptr);
+  ASSERT_NE(completed_, nullptr);
+  EXPECT_TRUE(AllHaveContent());
 }
 
 TEST_F(BoundedContentFanoutTest, ResultInsideTheOffsetMustHaveContentToo) {
@@ -259,14 +288,14 @@ TEST_F(BoundedContentFanoutTest, OutOfTimeCompletesWithoutRestart) {
   Reply(0, ShardReply("a", kLimit, 100, kBounded));
   Reply(1, ShardReply("b", kLimit, 50, kBounded));
 
-  // No time for a restart: a partial reply of the results with content, the
-  // key-only ones still counted, as they matched.
+  // No time for a restart: a partial reply of the 8 results ranked ahead of
+  // a's first key-only one -- not b's, which rank below it -- the key-only
+  // ones still counted, as they matched.
   EXPECT_EQ(restarted_, nullptr);
   ASSERT_NE(completed_, nullptr);
   EXPECT_TRUE(AllHaveContent());
-  const auto range =
-      completed_->search_result.GetSerializationRange(*completed_);
-  EXPECT_EQ(range.end_index - range.start_index, kLimit);
+  EXPECT_EQ(Keys(), (std::vector<std::string>{"a0", "a1", "a2", "a3", "a4",
+                                              "a5", "a6", "a7"}));
   EXPECT_EQ(completed_->search_result.total_count, 2 * kLimit);
 }
 
@@ -293,13 +322,14 @@ TEST_F(BoundedContentFanoutTest, FailedShardFailsWithoutRestart) {
   EXPECT_FALSE(completed_->search_result.status.ok());
 }
 
-TEST_F(BoundedContentFanoutTest, SingleRoundQueryLearnsWhereItsWinnersAre) {
-  // Still warming up, so not bounded: the query runs single-round, and its
-  // winners, all on shard a, are measured against the binomial limit of 8.
+TEST_F(BoundedContentFanoutTest, SingleRoundQueryLearnsItsShape) {
+  // Still warming up, so not bounded: the query runs single-round, and the
+  // index learns its shape from it. Its winners, all on shard a, are measured
+  // against the binomial limit of 8; each shard returned 10 results.
   VMSDK_EXPECT_OK(
       vmsdk::debug::ControlledSet("BoundedContentWarmupSamples", "8"));
   auto search = MakeSearch(0, kLimit);
-  auto stats = FanoutStatistics::Instance().For(search->index_schema);
+  auto index = search->index_schema;
   const uint64_t shape = QueryShapeKey(*search);
   Start(std::move(search));
   EXPECT_FALSE(searches_[0][0].request->has_content_limit());
@@ -307,33 +337,21 @@ TEST_F(BoundedContentFanoutTest, SingleRoundQueryLearnsWhereItsWinnersAre) {
   Reply(1, ShardReply("b", kLimit, 50, kLimit));
 
   ASSERT_NE(completed_, nullptr);
-  auto load = stats->winner_loads().Get(shape);
-  ASSERT_TRUE(load.has_value());
-  EXPECT_EQ(load->samples, 1u);
-  EXPECT_GT(load->scale, 1.0);  // 10 winners over a limit of 8.
+  auto learned = index->GetFanoutShapeStats()->Get(shape);
+  ASSERT_TRUE(learned.has_value());
+  EXPECT_EQ(learned->samples, 1u);
+  EXPECT_GT(learned->winner_scale, 1.0);  // 10 winners over a limit of 8.
+  EXPECT_EQ(learned->results_per_shard, static_cast<double>(kLimit));
+  EXPECT_TRUE(learned->content_bytes.has_value());
 }
 
-TEST_F(BoundedContentFanoutTest, PlanningSkipsBoundsBeyondTheResultsCap) {
+TEST_F(BoundedContentFanoutTest, NoBoundBeyondTheResultsCap) {
   auto search = MakeSearch(0, kLimit);
-  EXPECT_TRUE(PlanBoundedContentFanout(*search, targets_).plan.has_value());
+  EXPECT_TRUE(DecideFanoutContent(*search, targets_).plan.has_value());
+  // A shard resolves content for at most this many results anyway.
   search->limit = LimitParameter{
       0, options::GetMaxNonVectorSearchResultsFetched().GetValue() + 1ull};
-  EXPECT_FALSE(PlanBoundedContentFanout(*search, targets_).plan.has_value());
-}
-
-TEST_F(BoundedContentFanoutTest, PlanningBoundsOnlyOnceContentIsSeenLarge) {
-  VMSDK_EXPECT_OK(
-      options::GetFanoutContentMinBytes().SetValue(default_min_bytes_));
-  auto search = MakeSearch(0, kLimit);
-  // Content size not seen yet: single round, as without the setting.
-  EXPECT_FALSE(PlanBoundedContentFanout(*search, targets_).plan.has_value());
-
-  auto &sizes =
-      FanoutStatistics::Instance().For(search->index_schema)->content_sizes();
-  sizes.Record(ProjectionKey(*search), default_min_bytes_ - 1);
-  EXPECT_FALSE(PlanBoundedContentFanout(*search, targets_).plan.has_value());
-  sizes.Record(ProjectionKey(*search), 1u << 20);
-  EXPECT_TRUE(PlanBoundedContentFanout(*search, targets_).plan.has_value());
+  EXPECT_FALSE(DecideFanoutContent(*search, targets_).plan.has_value());
 }
 
 }  // namespace

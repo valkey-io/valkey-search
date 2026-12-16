@@ -10,8 +10,12 @@
 #include <absl/log/check.h>
 
 #include <cctype>
+#include <charconv>
+#include <cstdlib>
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <system_error>
 
 #include "absl/strings/string_view.h"
 
@@ -256,32 +260,83 @@ class Scanner {
   }
 
   std::optional<double> PopDouble() {
-    if (pos_ >= sv_.size()) {
+    // Same grammar as strtod: leading whitespace, optional sign, then a
+    // decimal, hex, inf or nan literal. The longest valid prefix is consumed.
+    size_t p = pos_;
+    while (p < sv_.size() && std::isspace(static_cast<unsigned char>(sv_[p]))) {
+      ++p;
+    }
+    if (p >= sv_.size()) {
+      return std::nullopt;
+    }
+    bool negative = false;
+    if (sv_[p] == '+' || sv_[p] == '-') {
+      negative = sv_[p] == '-';
+      ++p;
+    }
+    const char* first = sv_.data() + p;
+    const char* last = sv_.data() + sv_.size();
+    if (first == last || *first == '+' || *first == '-') {
       return std::nullopt;
     }
     double d = 0.0;
-#if 0
-    // CLANG doesn't support from_chars for floating point types.
-    auto [ptr, ec] = std::from_chars(&sv_[pos_], sv_.data() + sv_.size(), d);
-    if (ec == std::errc::invalid_argument) {
+    const char* end = nullptr;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+    // std::from_chars needs no null terminator, so no copy is made.
+    std::from_chars_result r{first, std::errc::invalid_argument};
+    // Take the hex path only when "0x" is followed by a hex significand (a hex
+    // digit, or '.' then a hex digit). Otherwise from_chars would accept "-1",
+    // "inf" or "nan" after the prefix, which strtod does not (it stops at "0").
+    auto is_xdigit = [](char c) {
+      return std::isxdigit(static_cast<unsigned char>(c)) != 0;
+    };
+    if (last - first >= 3 && first[0] == '0' &&
+        (first[1] == 'x' || first[1] == 'X') &&
+        (is_xdigit(first[2]) ||
+         (first[2] == '.' && last - first >= 4 && is_xdigit(first[3])))) {
+      r = std::from_chars(first + 2, last, d, std::chars_format::hex);
+    }
+    if (r.ec == std::errc::invalid_argument) {
+      // Not hex ("0x" alone parses as the number 0, like strtod).
+      r = std::from_chars(first, last, d);
+    }
+    if (r.ec == std::errc::invalid_argument) {
       return std::nullopt;
     }
-    CHECK(ec == std::errc());
-    pos_ = ptr - sv_.data();
-    CHECK(pos_ <= sv_.size());
+    if (r.ec == std::errc::result_out_of_range) {
+      // from_chars leaves d untouched; strtod gives +-HUGE_VAL or the
+      // denormal/zero. Reparse just this token to keep that behavior.
+      std::string token(first, r.ptr);
+      d = std::strtod(token.c_str(), nullptr);
+    }
+    end = r.ptr;
 #else
-    absl::string_view s(sv_);
-    s.remove_prefix(pos_);
-    std::string null_terminated(s);
+    // libc++ before LLVM 20 has no floating point from_chars. Copy only the
+    // span strtod can consume (not the whole tail, which would be quadratic).
+    size_t n = 0;
+    while (first + n < last) {
+      const char c = first[n];
+      const char prev = n > 0 ? first[n - 1] : '\0';
+      if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' ||
+          c == '(' || c == ')' || c == '_' ||
+          ((c == '+' || c == '-') &&
+           (prev == 'e' || prev == 'E' || prev == 'p' || prev == 'P'))) {
+        ++n;
+      } else {
+        break;
+      }
+    }
+    std::string token(first, n);
     char* scanned{nullptr};
-    d = std::strtod(null_terminated.data(), &scanned);
-    if (scanned == null_terminated.data()) {
+    d = std::strtod(token.c_str(), &scanned);
+    if (scanned == token.c_str()) {
       return std::nullopt;
     }
-    pos_ += scanned - null_terminated.data();
-    CHECK(pos_ <= sv_.size());
+    end = first + (scanned - token.c_str());
 #endif
-    return d;
+    pos_ = end - sv_.data();
+    CHECK(pos_ <= sv_.size());
+    return negative ? -d : d;
   }
 
   absl::string_view GetUnscanned() const {

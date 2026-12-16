@@ -208,6 +208,21 @@ TEST_F(ExprTest, NotOperatorRequiresOperand) {
   }
 }
 
+TEST_F(ExprTest, AttributeNamesTakeNonAsciiCharacters) {
+  // As in Redis, every code point past ASCII belongs to the name: `@café`
+  // names the field `café`, and `@a😀` the field `a😀`.
+  for (std::string name : {"café", "a\U0001F600", "a\U00029F34"}) {
+    cc.known_attr.insert(name);
+    record_->attrs[name] = Value(3.0);
+    auto e = Expression::Compile(cc, "@" + name + " + 1");
+    ASSERT_TRUE(e.ok()) << name << ": " << e.status();
+    Expression::EvalContext ec;
+    EXPECT_EQ((*e)->Evaluate(ec, *record_), Value(4.0)) << name;
+  }
+  // A malformed UTF-8 byte ends the name and is a syntax error.
+  EXPECT_FALSE(Expression::Compile(cc, "@one\xff").ok());
+}
+
 TEST_F(ExprTest, ResultTypes) {
   using Type = Expression::Type;
   std::vector<std::pair<absl::string_view, Type>> cases = {

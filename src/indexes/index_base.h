@@ -147,6 +147,8 @@ class EntriesFetcherBase {
  public:
   virtual size_t Size() const = 0;
   virtual ~EntriesFetcherBase() = default;
+  // The returned iterator may borrow index state, so the caller must hold the
+  // time-sliced mutex in read phase until the iterator is destroyed.
   virtual std::unique_ptr<EntriesFetcherIteratorBase> Begin() = 0;
 };
 

@@ -189,11 +189,11 @@ TEST_F(MultiExecTest, SmallGroupAppliedBeforeFork) {
   std::thread::id add_record_thread;
   EXPECT_CALL(*mock_index, AddRecord(testing::_, testing::_))
       .WillRepeatedly([this, &add_record_thread](const InternedStringPtr &key,
-                                                 AttributeData &&data) {
+                                                 absl::string_view record) {
         absl::MutexLock lock(&mutex);
         add_record_thread = std::this_thread::get_id();
         added_keys.push_back(std::string(*key));
-        return indexes::RecordResult::kAdded;
+        return true;
       });
 
   const std::string key = key_prefix + "0";

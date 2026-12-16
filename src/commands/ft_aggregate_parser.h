@@ -275,7 +275,7 @@ struct AggregateParameters : public expr::Expression::CompileContext,
     // Variables here are only used during parsing and are cleared at the end.
 
     // For testing
-    IndexInterface* index_interface_;
+    IndexInterface* index_interface_{nullptr};
 
   } parse_vars_;
   // Populated by ParseCommand: the single VR predicate's distance field name —
@@ -337,8 +337,8 @@ struct Attribute : expr::Expression::AttributeReference {
 
 class Limit : public Stage {
  public:
-  size_t offset_;
-  size_t limit_;
+  size_t offset_{0};
+  size_t limit_{0};
   void Dump(std::ostream& os) const override {
     os << "LIMIT: " << offset_ << " " << limit_;
   }

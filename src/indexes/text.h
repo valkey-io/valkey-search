@@ -134,7 +134,7 @@ class Text : public IndexBase {
 
     size_t size_;
     std::shared_ptr<text::TextIndex> text_index_;
-    const query::TextPredicate *predicate_;
+    const query::TextPredicate *predicate_{nullptr};
     text::FieldMaskPredicate field_mask_;
     bool require_positions_;
     // Product of the enclosing OR group weights, which no iterator carries.

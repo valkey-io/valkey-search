@@ -162,7 +162,8 @@ struct Postings {
     friend struct Postings;
 
     // Iterator state - pointer to key_to_positions map
-    const absl::btree_map<Key, PostingValue, InternedStringPtrLess>* key_map_;
+    const absl::btree_map<Key, PostingValue, InternedStringPtrLess>* key_map_ =
+        nullptr;
     absl::btree_map<Key, PostingValue, InternedStringPtrLess>::const_iterator
         current_;
     absl::btree_map<Key, PostingValue, InternedStringPtrLess>::const_iterator

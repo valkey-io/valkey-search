@@ -492,7 +492,7 @@ class MetadataManagerReconciliationTest
     : public ValkeySearchTestWithParam<MetadataManagerReconciliationTestParam> {
  public:
   std::unique_ptr<MockClientPool> mock_client_pool_;
-  MetadataManager* test_metadata_manager_;
+  MetadataManager* test_metadata_manager_{nullptr};
 
   // Queues a reconciliation of kV2Metadata over kV1Metadata, runs
   // before_apply just before the queued main-thread callback, and expects
@@ -2034,7 +2034,7 @@ class MetadataManagerTimestampTest : public MetadataManagerTest {
         .WillByDefault(testing::Return(mock_current_time_));
   }
 
-  mstime_t mock_current_time_;
+  mstime_t mock_current_time_{0};
 };
 
 TEST_F(MetadataManagerTimestampTest, TestTimestampInitialization) {

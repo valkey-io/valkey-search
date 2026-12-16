@@ -156,12 +156,26 @@ sudo apt install -y lsb-release      \
                      python3.12-venv \
                      locales-all     \
                      locales         \
-                     gpg
+                     build-essential \
+                     autoconf        \
+                     automake        \
+                     pkg-config      \
+                     libevent-dev    \
+                     zlib1g-dev      \
+                     libssl-dev
+```
 
-curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-sudo apt update
-sudo apt-get install -y memtier-benchmark
+Build `memtier_benchmark` from the source release pinned in
+[.devcontainer/Dockerfile](.devcontainer/Dockerfile) (`MEMTIER_COMMIT` and
+`MEMTIER_SHA256`):
+
+```sh
+MEMTIER_COMMIT=ffcaed71e557d033b7c798577198025cbffd3ae5
+MEMTIER_SHA256=7df5a76c9dffe66041f42cf9e414fea0b77245fc2a504183f5be982a875346a8
+curl -fsSL "https://github.com/RedisLabs/memtier_benchmark/archive/${MEMTIER_COMMIT}.tar.gz" -o /tmp/memtier.tar.gz
+echo "${MEMTIER_SHA256}  /tmp/memtier.tar.gz" | sha256sum -c -
+mkdir -p /tmp/memtier && tar -xzf /tmp/memtier.tar.gz -C /tmp/memtier --strip-components=1
+(cd /tmp/memtier && autoreconf -ivf && ./configure && make -j"$(nproc)" && sudo make install)
 ```
 
 Run the integration tests with:

@@ -499,7 +499,12 @@ std::shared_ptr<absl::BlockingCounter> ScheduleTasks(
 // GetThreadCPUPercentage may only be called on the main thread, as INFO is.
 void TrackMainThreadOnce() {
   static absl::once_flag flag;
-  absl::call_once(flag, []() { vmsdk::TrackCurrentAsMainThread(); });
+  absl::call_once(flag, []() {
+    // A test that sets up the mock module may have tracked it already.
+    if (!vmsdk::IsMainThread()) {
+      vmsdk::TrackCurrentAsMainThread();
+    }
+  });
 }
 }  // namespace
 

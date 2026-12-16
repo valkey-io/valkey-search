@@ -7,7 +7,6 @@ from valkey_search_test_case import ValkeySearchClusterTestCase, LOGS_DIR
 from valkeytestframework.conftest import resource_port_tracker
 
 
-
 def coordinator_port(valkey_port):
     # Mirrors GetCoordinatorPort in src/coordinator/util.h.
     return valkey_port + 20294 + (1 if valkey_port == 6378 else 0)

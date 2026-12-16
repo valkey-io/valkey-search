@@ -130,6 +130,8 @@ class Tag : public IndexBase {
     InternedStringPtr current_;
   };
 
+  // Reads the index in place, so the caller must hold the time-sliced mutex in
+  // read phase for the life of the fetcher and its iterators.
   class EntriesFetcher : public EntriesFetcherBase {
    public:
     EntriesFetcher(std::vector<void *> matched_slots,
@@ -138,8 +140,6 @@ class Tag : public IndexBase {
           matched_slots_(std::move(matched_slots)),
           extras_(std::move(extras)) {}
     size_t Size() const override { return size_; }
-    // The returned iterator reads the index in place, so the caller must hold
-    // the time-sliced mutex in read phase until the iterator is destroyed.
     std::unique_ptr<EntriesFetcherIteratorBase> Begin() override;
 
    private:

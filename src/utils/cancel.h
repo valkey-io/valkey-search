@@ -83,6 +83,14 @@ Token Make(long long timeout_ms, grpc::CallbackServerContext *context);
 //
 Token MakeForTesting(std::function<bool()> check);
 
+//
+// Cancel every token made by Make(), existing and future, at its next check
+// of its sources. Called once on SHUTDOWN, after which the server always
+// exits, so it is never undone outside tests.
+//
+void CancelAllForShutdown();
+void ResetCancelAllForTesting();
+
 }  // namespace cancel
 }  // namespace valkey_search
 

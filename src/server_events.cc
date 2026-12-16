@@ -13,6 +13,7 @@
 #include "src/coordinator/metadata_manager.h"
 #include "src/cursor.h"
 #include "src/schema_manager.h"
+#include "src/utils/cancel.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search.h"
 #include "src/vector_registry.h"
@@ -75,22 +76,25 @@ void OnServerCronCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
 
 void OnShutdownCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
                         uint64_t subevent, void *data) {
-  // Clear all PausePoints so any waiting worker threads wake up and exit
-  // their spin loops, then join all thread pools so every in-flight task
-  // completes before we tear down index schemas.  This ordering matters:
-  //   1. ClearAllPausePoints       – unblocks workers stuck in PausePoint().
-  //   2. JoinAllThreadPools        – drains task queues and waits for every
-  //                                  worker thread to exit.
-  //   3. MarkAsShuttingDown        – stops accepting new RunByMain() tasks now
+  // Cancel running queries and clear all PausePoints so worker threads finish
+  // quickly, then join all thread pools so every in-flight task completes
+  // before we tear down index schemas.  This ordering matters:
+  //   1. CancelAllForShutdown      – queries stop at their next cancel check.
+  //   2. ClearAllPausePoints       – unblocks workers stuck in PausePoint().
+  //   3. JoinAllThreadPools        – drains task queues and waits, up to the
+  //                                  join deadline, for every worker thread
+  //                                  to exit. On timeout, teardown is skipped.
+  //   4. MarkAsShuttingDown        – stops accepting new RunByMain() tasks now
   //                                  that background workers have exited.
-  //   4. DrainPendingMainCallbacks – executes and frees any RunByMain()
+  //   5. DrainPendingMainCallbacks – executes and frees any RunByMain()
   //   one-shots
   //                                  that workers enqueued (e.g. deferred
   //                                  deleters); the event loop won't run them
   //                                  now and they'd otherwise leak.
-  //   5. OnShutdownCallback        – removes all index schemas on the main
+  //   6. OnShutdownCallback        – removes all index schemas on the main
   //                                  thread.
-  //   6. Destruct                  – cleans up VectorRegistry tracked entries.
+  //   7. Destruct                  – cleans up VectorRegistry tracked entries.
+  cancel::CancelAllForShutdown();
   vmsdk::debug::ClearAllPausePoints();
   // Cursors own query results; destroy them while the pools still run.
   if (CursorTable::HasInstance()) {
@@ -100,7 +104,7 @@ void OnShutdownCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
     // A worker may still use schemas and the vector registry, so skip teardown
     // and let the process exit with the worker still running.
     VMSDK_LOG(WARNING, ctx)
-        << "Skipping index teardown on shutdown: search workers still running";
+        << "Skipping index teardown on shutdown: worker threads still running";
     return;
   }
   vmsdk::MarkAsShuttingDown();

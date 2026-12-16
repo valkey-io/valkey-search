@@ -461,6 +461,14 @@ bool IsIdentifierChar(int c) {
   return c != EOF && (std::isalnum(c) || c == '_');
 }
 
+// As in Redis, an attribute name also takes every code point past ASCII.
+// std::isalnum takes only EOF and 0..255. The bound rejects kEOF and
+// kInvalidCp, so a malformed byte ends the name.
+bool IsAttributeChar(utils::Scanner::Char c) {
+  return utils::Scanner::IsAscii(c) ? IsIdentifierChar(c)
+                                    : c <= utils::Scanner::kMaxCodepoint;
+}
+
 struct DepthGuard {
   int &depth;
   DepthGuard(int &d) : depth(d) { ++depth; }
@@ -646,7 +654,7 @@ struct Compiler {
     CHECK(s_.PopByte('@'));
     size_t pos = s_.GetPosition();
     std::string identifier;
-    while (IsIdentifierChar(s_.PeekUtf8())) {
+    while (IsAttributeChar(s_.PeekUtf8())) {
       utils::Scanner::PushBackUtf8(identifier, s_.NextUtf8());
     }
     DBG << "Identifier: " << identifier << " Remainder:'" << s_.GetUnscanned()

@@ -11,6 +11,8 @@
 #include <limits>
 #include <utility>
 
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
@@ -21,6 +23,9 @@ namespace cancel {
 
 CONTROLLED_SIZE_T(TimeoutPollFrequency, 100);
 CONTROLLED_BOOLEAN(ForceTimeout, false);
+// Test only: a worker sleeps this long at each check of the sources that does
+// not cancel, so a test can keep a query running for a known time.
+CONTROLLED_SIZE_T(ForcePollDelayMs, 0);
 
 static vmsdk::info_field::Integer Timeouts(
     "timeouts", "cancel-timeouts", vmsdk::info_field::IntegerBuilder().Dev());
@@ -96,6 +101,9 @@ bool Token::CheckSources() {
       }
     } else if (!vmsdk::IsMainThread()) {
       PAUSEPOINT("Cancel");
+      if (const size_t delay_ms = ForcePollDelayMs.GetValue(); delay_ms > 0) {
+        absl::SleepFor(absl::Milliseconds(delay_ms));
+      }
     }
   }
   return stop_.stop_requested();

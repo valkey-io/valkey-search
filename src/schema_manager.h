@@ -102,9 +102,13 @@ class SchemaManager {
 
   void OnServerCronCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
                             uint64_t subevent, void *data);
-  // pthread_atfork prepare hook: applies every index's multi/exec queue so the
-  // snapshot does not copy an index that is missing a small group (#1651).
-  static void AtFork() ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
+  // Applies every index's queued MULTI/EXEC and Lua mutations. Main thread
+  // only; no-op before the manager exists.
+  static void ProcessAllMultiQueues()
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
+  // pthread_atfork prepare hook: applies the queued mutations so the snapshot
+  // does not copy an index that is missing a small group (#1651).
+  static void AtForkPrepare() ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
   void OnShutdownCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
                           uint64_t subevent, void *data)
       ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);

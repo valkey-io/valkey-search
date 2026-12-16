@@ -1074,7 +1074,7 @@ void ValkeySearch::Info(ValkeyModuleInfoCtx *ctx, bool for_crash_report) const {
 void ValkeySearch::AtForkPrepare() {
   // Apply queued multi/exec mutations while the writer pool can still run them,
   // so the child does not copy an index that is missing them (#1651).
-  SchemaManager::AtFork();
+  SchemaManager::AtForkPrepare();
   // Sanity: fork can occur (by example: calling to "popen") before the thread
   // pool is initialized
   if (writer_thread_pool_ == nullptr || reader_thread_pool_ == nullptr ||

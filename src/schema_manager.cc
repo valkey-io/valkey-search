@@ -964,10 +964,10 @@ void SchemaManager::OnServerCronCallback(ValkeyModuleCtx *ctx,
   }
 }
 
-void SchemaManager::AtFork() {
-  // The queue is main-thread state, so a fork from another thread (popen)
-  // skips it; the manager may not exist yet for an early fork.
-  if (!vmsdk::IsMainThread() || *schema_manager_instance == nullptr) {
+void SchemaManager::ProcessAllMultiQueues() {
+  vmsdk::VerifyMainThread();
+  // The manager may not exist yet, e.g. for an early fork.
+  if (*schema_manager_instance == nullptr) {
     return;
   }
   auto &manager = Instance();
@@ -985,6 +985,15 @@ void SchemaManager::AtFork() {
   for (const auto &schema : schemas) {
     schema->ProcessMultiQueue();
   }
+}
+
+void SchemaManager::AtForkPrepare() {
+  // The queue is main-thread state, so a fork from another thread (popen)
+  // skips it.
+  if (!vmsdk::IsMainThread()) {
+    return;
+  }
+  ProcessAllMultiQueues();
 }
 
 void SchemaManager::OnShutdownCallback(ValkeyModuleCtx *ctx,

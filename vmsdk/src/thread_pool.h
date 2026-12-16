@@ -55,7 +55,8 @@ class ThreadPool {
   /// Notify all active workers to terminate and join them. In addition, this
   /// method will internally call `JoinTerminatedWorkers`. Waits up to the join
   /// timeout; returns false if a worker is still running after that, leaving it
-  /// in the pool. The pool must then outlive that worker.
+  /// in the pool. The pool must then outlive that worker: the destructor
+  /// aborts if a worker is still running.
   bool JoinWorkers();
 
   /// Reap any workers that have flagged themselves as joinable (e.g. after a

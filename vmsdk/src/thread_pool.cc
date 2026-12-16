@@ -146,7 +146,12 @@ absl::Status ThreadPool::MarkForStop(StopMode stop_mode) {
   return absl::OkStatus();
 }
 
-ThreadPool::~ThreadPool() { JoinWorkers(); }
+ThreadPool::~ThreadPool() {
+  // Workers hold a pointer to this pool, so freeing it under one is a
+  // use-after-free.
+  CHECK(JoinWorkers())
+      << "ThreadPool destroyed while workers are still running";
+}
 
 bool ThreadPool::JoinWorkers() {
   {

@@ -75,11 +75,31 @@ TEST_F(ThreadPoolShutdownTest,
       ThreadPool::Priority::kHigh));
   started.WaitForNotification();
 
-  // The busy worker misses the 5s deadline: report it instead of aborting.
+  // The busy worker misses the join deadline: report it instead of aborting.
   EXPECT_FALSE(thread_pool.JoinWorkers());
 
   release.Notify();
   EXPECT_TRUE(thread_pool.JoinWorkers());
+}
+
+TEST_F(ThreadPoolShutdownTest, DestructorAbortsWhenWorkerOutlivesDeadline) {
+  VMSDK_EXPECT_DEATH(
+      {
+        // Declared before the pool, so they outlive its destructor.
+        absl::Notification started;
+        absl::Notification never;
+        ThreadPool thread_pool("test-pool", 1, /*sample_queue_size=*/100,
+                               /*join_timeout=*/absl::Milliseconds(10));
+        thread_pool.StartWorkers();
+        ASSERT_TRUE(thread_pool.Schedule(
+            [&] {
+              started.Notify();
+              never.WaitForNotification();
+            },
+            ThreadPool::Priority::kHigh));
+        started.WaitForNotification();
+      },
+      "ThreadPool destroyed while workers are still running");
 }
 
 TEST_P(ThreadPoolTest, StartSuspendAndJoin) {

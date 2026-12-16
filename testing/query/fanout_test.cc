@@ -27,6 +27,7 @@
 #include "testing/coordinator/common.h"
 #include "vmsdk/src/cluster_map.h"
 #include "vmsdk/src/debug.h"
+#include "vmsdk/src/thread_pool.h"
 
 namespace valkey_search::query::fanout {
 namespace {
@@ -155,9 +156,8 @@ class BoundedContentFanoutTest : public ValkeySearchTest {
 
   void Start(std::unique_ptr<SearchParameters> search,
              ContentBounding bounding = ContentBounding::kAllowed) {
-    VMSDK_EXPECT_OK(
-        PerformSearchFanoutAsync(nullptr, targets_, &pool_, std::move(search),
-                                 /*thread_pool=*/nullptr, bounding));
+    VMSDK_EXPECT_OK(PerformSearchFanoutAsync(
+        nullptr, targets_, &pool_, std::move(search), &thread_pool_, bounding));
   }
 
   void Reply(int shard, coordinator::SearchIndexPartitionResponse response,
@@ -195,6 +195,8 @@ class BoundedContentFanoutTest : public ValkeySearchTest {
   };
 
   testing::NiceMock<coordinator::MockClientPool> pool_;
+  // One thread: requests go out synchronously, as the tests assume.
+  vmsdk::ThreadPool thread_pool_{"bounded-fanout-test", 1};
   std::shared_ptr<coordinator::MockClient> clients_[kShards];
   std::vector<vmsdk::cluster_map::NodeInfo> targets_;
   std::vector<Pending> searches_[kShards];

@@ -130,6 +130,8 @@ class Text : public IndexBase {
 
     // Factory method that creates the appropriate text iterator
     // based on the text predicate's operation type.
+    // The returned iterator reads the index in place, so the caller must hold
+    // the time-sliced mutex in read phase until the iterator is destroyed.
     std::unique_ptr<EntriesFetcherIteratorBase> Begin() override;
 
     size_t size_;
@@ -174,6 +176,8 @@ class TextIteratorFetcher : public EntriesFetcherBase {
   TextIteratorFetcher(std::unique_ptr<TextIterator> iter, size_t size)
       : iter_(std::move(iter)), size_(size) {}
   size_t Size() const override { return size_; }
+  // The returned iterator reads the index in place, so the caller must hold
+  // the time-sliced mutex in read phase until the iterator is destroyed.
   std::unique_ptr<EntriesFetcherIteratorBase> Begin() override {
     return std::make_unique<TextFetcher>(std::move(iter_));
   }

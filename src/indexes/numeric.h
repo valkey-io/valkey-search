@@ -109,6 +109,8 @@ class Numeric : public IndexBase {
           additional_entries_range_(additional_entries_range),
           untracked_keys_(untracked_keys) {}
     size_t Size() const override;
+    // The returned iterator reads the index in place, so the caller must hold
+    // the time-sliced mutex in read phase until the iterator is destroyed.
     std::unique_ptr<EntriesFetcherIteratorBase> Begin() override;
 
    private:

@@ -62,7 +62,7 @@ namespace aggregate {
 
 expr::Value Attribute::GetValue(expr::Expression::EvalContext &ctx,
                                 const expr::Expression::Record &record) const {
-  auto rec = reinterpret_cast<const Record &>(record);
+  const auto &rec = static_cast<const Record &>(record);
   return rec.fields_.at(record_index_);
 };
 

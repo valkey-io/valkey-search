@@ -1,3 +1,8 @@
+---
+title: "Valkey Search - SVS_VAMANA Vector Index"
+description: Valkey Search Module SVS_VAMANA Vector Index Compression, Tuning and Behavior
+---
+
 # SVS_VAMANA vector index
 
 `SVS_VAMANA` is a graph index from Intel's [Scalable Vector Search](https://github.com/intel/ScalableVectorSearch) (SVS) library, built on the Vamana graph. Like `HNSW` it gives approximate answers; it can also store the vectors compressed. It is available on x86_64 and aarch64 Linux builds; on other platforms `FT.CREATE` with `SVS_VAMANA` returns an error.

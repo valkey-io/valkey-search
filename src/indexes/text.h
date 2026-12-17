@@ -130,6 +130,8 @@ class Text : public IndexBase {
 
     // Factory method that creates the appropriate text iterator
     // based on the text predicate's operation type.
+    // The returned iterator reads the index in place, so the caller must hold
+    // the time-sliced mutex in read phase until the iterator is destroyed.
     std::unique_ptr<EntriesFetcherIteratorBase> Begin() override;
 
     size_t size_;
@@ -169,6 +171,9 @@ namespace text {
 // Fetcher to handle ComposedAND by wrapping on the built TextIterator which can
 // be nested across multiple levels of AND/OR. Note: Standalone text predicates
 // use Text::EntriesFetcher directly.
+// The wrapped iterator reads the index in place, so the caller must hold the
+// time-sliced mutex in read phase for the life of the fetcher and its
+// iterators.
 class TextIteratorFetcher : public EntriesFetcherBase {
  public:
   TextIteratorFetcher(std::unique_ptr<TextIterator> iter, size_t size)

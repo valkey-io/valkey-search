@@ -943,16 +943,6 @@ TEST_F(RecomputeDistanceBf16, AnswersForBytesTheIndexHasNeverSeen) {
 TEST_F(RecomputeDistanceBf16, RecomputedDistancesRankTheSameWayTheIndexDoes) {
   RecomputedDistancesRankTheSameWayTheIndexDoes();
 }
-// Counts cancellation polls and never fires.
-class CountingToken : public cancel::Base {
- public:
-  bool IsCancelled() override {
-    ++polls;
-    return false;
-  }
-  void Cancel() override {}
-  int polls = 0;
-};
 
 // Range search over every storage type, metric and algorithm. The expected
 // neighbors come from scoring each tracked key with IsWithinVectorRange
@@ -1065,8 +1055,8 @@ class SearchRangeTest : public VectorIndexTest {
         VMSDK_EXPECT_OK(
             testing_infra::AddVectorRecord(*index, IndexToKey(i), query));
       }
-      auto counting = std::make_shared<CountingToken>();
-      cancel::Token token = counting;
+      auto counting = std::make_shared<PollCountingToken>();
+      cancel::Token token = counting->token();
       auto searched =
           index->SearchRange(query, {.radius = 2.0f, .epsilon = 0.01f}, token);
       ASSERT_TRUE(searched.ok()) << searched.status();
@@ -1074,7 +1064,7 @@ class SearchRangeTest : public VectorIndexTest {
                 static_cast<size_t>(std::min(count, cap)));
       EXPECT_LE(searched->neighbors.size(), static_cast<size_t>(cap));
       EXPECT_EQ(searched->truncated, expected_truncated);
-      EXPECT_EQ(counting->polls, expected_polls);
+      EXPECT_EQ(counting->polls(), expected_polls);
       // FLAT always scans. HNSW scans for a COSINE radius of 2, and for a cap
       // of 0 before that.
       EXPECT_EQ(searched->fallback, !hnsw ? RangeFallback::kNone
@@ -1325,8 +1315,8 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
     const auto reference = PerKeyReference(*index, query, kRadius);
     ASSERT_EQ(reference.size(), static_cast<size_t>(ball));
 
-    auto counting = std::make_shared<CountingToken>();
-    cancel::Token token = counting;
+    auto counting = std::make_shared<PollCountingToken>();
+    cancel::Token token = counting->token();
     auto searched = index->SearchRange(
         query, {.radius = kRadius, .epsilon = kEpsilon, .ef_runtime = 10},
         token);
@@ -1340,7 +1330,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
       EXPECT_EQ(distance, it->second) << key;
     }
     if (ball > kCap) {
-      EXPECT_LT(counting->polls, kCap + 1)
+      EXPECT_LT(counting->polls(), kCap + 1)
           << "the normal walk entered the bounded exact fallback";
     }
     // The witness ends the walk; without one, a shell holding N or more keys
@@ -1396,14 +1386,14 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
     VMSDK_EXPECT_OK(fetch_cap.SetValue(saved_cap));
   };
   VMSDK_EXPECT_OK(fetch_cap.SetValue(1));
-  auto counting = std::make_shared<CountingToken>();
-  cancel::Token token = counting;
+  auto counting = std::make_shared<PollCountingToken>();
+  cancel::Token token = counting->token();
   auto searched = index.SearchRange(
       query, {.radius = kRadius, .epsilon = kEpsilon, .ef_runtime = 10}, token);
   ASSERT_TRUE(searched.ok()) << searched.status();
   EXPECT_EQ(ToMap(searched->neighbors), expected);
   EXPECT_FALSE(searched->truncated);
-  EXPECT_GT(counting->polls, std::size(kKeys))
+  EXPECT_GT(counting->polls(), std::size(kKeys))
       << "the full HNSW fetch did not run its bounded exact fallback";
   EXPECT_EQ(searched->fallback, indexes::RangeFallback::kShellFilled);
 }
@@ -2058,28 +2048,17 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   }
 }
 
-// A token that reports cancelled once it has been polled `polls` times.
-class CancelAfter : public cancel::Base {
- public:
-  explicit CancelAfter(int polls) : polls_(polls) {}
-  bool IsCancelled() override { return polls_-- <= 0; }
-  void Cancel() override { polls_ = 0; }
-
- private:
-  int polls_;
-};
-
 // Parks the scan at its first poll until released.
-class ParkingToken : public cancel::Base {
- public:
-  bool IsCancelled() override {
-    if (!parked.HasBeenNotified()) {
-      parked.Notify();
-      release.WaitForNotification();
-    }
-    return false;
+struct ParkingToken {
+  cancel::Token token() {
+    return cancel::MakeForTesting([this] {
+      if (!parked.HasBeenNotified()) {
+        parked.Notify();
+        release.WaitForNotification();
+      }
+      return false;
+    });
   }
-  void Cancel() override {}
   absl::Notification parked;
   absl::Notification release;
 };
@@ -2120,7 +2099,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   };
   for (int polls : {0, 1, 50, kCount}) {
     SCOPED_TRACE(absl::StrCat("polls ", polls));
-    cancel::Token token = std::make_shared<CancelAfter>(polls);
+    cancel::Token token = PollCountingToken(polls).token();
     auto res =
         (*flat)->SearchRange(query, {.radius = 1.0f, .epsilon = 0.01f}, token);
     ASSERT_TRUE(res.ok()) << res.status();
@@ -2137,7 +2116,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   // COSINE radius 2 takes the exact fallback, which polls once per tracked key.
   for (int polls : {0, 1, 50, kCount}) {
     SCOPED_TRACE(absl::StrCat("scan polls ", polls));
-    cancel::Token token = std::make_shared<CancelAfter>(polls);
+    cancel::Token token = PollCountingToken(polls).token();
     auto res =
         (*hnsw)->SearchRange(query, {.radius = 2.0f, .epsilon = 0.01f}, token);
     ASSERT_TRUE(res.ok()) << res.status();
@@ -2159,16 +2138,16 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
                                                    Bytes(RandomVector(seed))));
   }
   const std::string query = Bytes(RandomVector(seed));
-  auto counting = std::make_shared<CountingToken>();
-  cancel::Token token = counting;
+  auto counting = std::make_shared<PollCountingToken>();
+  cancel::Token token = counting->token();
   auto searched =
       index->SearchRange(query, {.radius = 1000.0f, .epsilon = 0.01f}, token);
   ASSERT_TRUE(searched.ok()) << searched.status();
   ASSERT_EQ(searched->neighbors.size(), static_cast<size_t>(kVectors));
-  EXPECT_GE(counting->polls, kVectors);
+  EXPECT_GE(counting->polls(), kVectors);
 
   // Cancelled after two expansions, the walk returns the keys it has reached.
-  cancel::Token early = std::make_shared<CancelAfter>(2);
+  cancel::Token early = PollCountingToken(2).token();
   auto stopped =
       index->SearchRange(query, {.radius = 1000.0f, .epsilon = 0.01f}, early);
   ASSERT_TRUE(stopped.ok()) << stopped.status();
@@ -2202,13 +2181,13 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   }
   for (int i = 0; i < kVectors; i += 30) {
     SCOPED_TRACE(absl::StrCat("query ", i));
-    auto counting = std::make_shared<CountingToken>();
-    cancel::Token token = counting;
+    auto counting = std::make_shared<PollCountingToken>();
+    cancel::Token token = counting->token();
     auto searched = index->SearchRange(
         stored[i], {.radius = 1e-3f, .epsilon = 0.01f}, token);
     ASSERT_TRUE(searched.ok()) << searched.status();
     EXPECT_EQ(searched->neighbors.size(), 1u);
-    EXPECT_LT(counting->polls, 4 * kEf);
+    EXPECT_LT(counting->polls(), 4 * kEf);
   }
 }
 
@@ -2234,7 +2213,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
 
   auto parking = std::make_shared<ParkingToken>();
   std::thread parked_scan([&]() {
-    cancel::Token token = parking;
+    cancel::Token token = parking->token();
     auto res =
         (*index)->SearchRange(query, {.radius = 1.0f, .epsilon = 0.01f}, token);
     ASSERT_TRUE(res.ok()) << res.status();
@@ -2244,7 +2223,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
 
   absl::Notification done;
   std::thread other_reader([&]() {
-    cancel::Token token = std::make_shared<CancelAfter>(kCount + 1);
+    cancel::Token token = PollCountingToken(kCount + 1).token();
     auto res =
         (*index)->SearchRange(query, {.radius = 1.0f, .epsilon = 0.01f}, token);
     ASSERT_TRUE(res.ok()) << res.status();
@@ -2339,6 +2318,55 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
       index.value()->RecomputeDistance(bytes({0.0f, 2.0f, 0.0f, 0.0f}), query);
   ASSERT_TRUE(orthogonal.ok());
   EXPECT_NEAR(*orthogonal, 1.0f, 1e-5f);
+}
+
+TEST_F(VectorIndexTest, RecomputeDistanceFromRecords)
+ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  const int dimensions = 4;
+  auto index = VectorFlat<float>::Create(
+      CreateFlatVectorIndexProto(dimensions, data_model::DISTANCE_METRIC_L2, 10,
+                                 10),
+      attribute_identifier, attribute_data_type, 0);
+  ASSERT_TRUE(index.ok());
+
+  auto bytes = [](std::vector<float> v) {
+    return std::string(reinterpret_cast<const char *>(v.data()),
+                       v.size() * sizeof(float));
+  };
+  auto records = [&](absl::string_view value) {
+    RecordsMap map;
+    map.emplace(
+        attribute_identifier,
+        RecordsMapValue(vmsdk::MakeUniqueValkeyString(attribute_identifier),
+                        vmsdk::MakeUniqueValkeyString(value)));
+    return map;
+  };
+  const std::string query = bytes({0.0f, 0.0f, 0.0f, 0.0f});
+  JsonAttributeDataType json_attribute_data_type;
+
+  auto hash = index.value()->RecomputeDistance(
+      hash_attribute_data_type_, records(bytes({9.0f, 0.0f, 0.0f, 0.0f})),
+      query);
+  ASSERT_TRUE(hash.ok());
+  EXPECT_NEAR(*hash, 81.0f, 1e-4f);
+
+  auto json = index.value()->RecomputeDistance(json_attribute_data_type,
+                                               records("[9, 0, 0, 0]"), query);
+  ASSERT_TRUE(json.ok());
+  EXPECT_NEAR(*json, 81.0f, 1e-4f);
+
+  EXPECT_FALSE(
+      index.value()
+          ->RecomputeDistance(hash_attribute_data_type_, RecordsMap(), query)
+          .ok());
+  EXPECT_FALSE(index.value()
+                   ->RecomputeDistance(json_attribute_data_type,
+                                       records("[1, 0, 0]"), query)
+                   .ok());
+  EXPECT_FALSE(index.value()
+                   ->RecomputeDistance(json_attribute_data_type,
+                                       records("[\"bad\", 0, 0, 0]"), query)
+                   .ok());
 }
 
 float CalcRecall(VectorFlat<float> *flat_index, VectorHNSW<float> *hnsw_index,
@@ -4474,12 +4502,12 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
     VMSDK_EXPECT_OK(fetch_cap.SetValue(saved_cap));
   };
   auto search = [&](size_t ef, bool &truncated, int &polls) {
-    auto counting = std::make_shared<CountingToken>();
-    cancel::Token token = counting;
+    auto counting = std::make_shared<PollCountingToken>();
+    cancel::Token token = counting->token();
     auto searched = index.SearchRange(
         query, {.radius = kRadius, .epsilon = 0.01f, .ef_runtime = ef}, token);
     EXPECT_TRUE(searched.ok()) << searched.status();
-    polls = counting->polls;
+    polls = counting->polls();
     if (!searched.ok()) {
       return std::map<std::string, float>{};
     }

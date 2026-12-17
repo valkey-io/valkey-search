@@ -6,6 +6,7 @@ from valkey.exceptions import ResponseError
 import threading
 import pytest
 from test_fanout_base import MAX_RETRIES
+from valkeytestframework.util import waiters
 
 def create_index_on_node(node, node_id, index_name, results, exceptions, barrier):
     try:
@@ -144,3 +145,30 @@ class TestFTCreateConsistency(ValkeySearchClusterTestCaseDebugMode):
         assert node1.execute_command(
             "FT._DEBUG CONTROLLED_VARIABLE SET ForceRemoteFailCount 0", 
         ) == b"OK"
+
+    def test_create_while_remote_writes_paused(self):
+        node0 = self.new_client_for_primary(0)
+        node1 = self.new_client_for_primary(1)
+        index_name = "index1"
+
+        # Without AOF or a replica the server skips propagating the
+        # FT.INTERNAL_UPDATE that node1 replicates, and the crash needs that.
+        node1.config_set("appendonly", "yes")
+        # Longer than FT.CREATE's consistency check, so node1 is still paused
+        # when the check gives up.
+        assert node1.execute_command("CLIENT", "PAUSE", 8000, "WRITE") == b"OK"
+        with pytest.raises(ResponseError) as excinfo:
+            node0.execute_command(
+                "FT.CREATE", index_name,
+                "ON", "HASH",
+                "PREFIX", "1", "doc:",
+                "SCHEMA", "price", "NUMERIC"
+            )
+        assert "Unable to contact all cluster members" in str(excinfo.value)
+        assert node1.ping()
+        assert index_name.encode() not in node1.execute_command("FT._LIST")
+
+        waiters.wait_for_true(
+            lambda: index_name.encode() in node1.execute_command("FT._LIST"),
+            timeout=60,
+        )

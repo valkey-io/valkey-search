@@ -523,9 +523,12 @@ FilterParser::ParseVectorRangePredicate(const std::string& attribute_alias) {
         score_as = std::move(attrs.yield_distance_as);
       }
       if (attrs.epsilon.has_value()) {
-        // For compatibility, $epsilon is an HNSW-only knob and must be strictly
-        // positive: reject it on FLAT indexes and reject a value of 0.
-        if (index.value()->GetIndexerType() != indexes::IndexerType::kHNSW) {
+        // For compatibility, $epsilon is a graph-index knob and must be
+        // strictly positive: reject it on FLAT indexes and reject a value of
+        // 0. HNSW's range traversal uses it; SVS_VAMANA accepts it but its
+        // range search doesn't use it yet.
+        if (index.value()->GetIndexerType() != indexes::IndexerType::kHNSW &&
+            index.value()->GetIndexerType() != indexes::IndexerType::kSVS) {
           return absl::InvalidArgumentError(
               "Invalid option (Error parsing vector similarity parameters)");
         }

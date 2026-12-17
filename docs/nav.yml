@@ -9,6 +9,8 @@
   topics:
     - topic: search-query
       title: Queries
+    - topic: search-svs-vamana
+      title: SVS_VAMANA vector index
     - topic: search-scoring
       title: Scoring
     - topic: search-scoring-examples

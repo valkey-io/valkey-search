@@ -50,6 +50,14 @@ class Token {
     return CheckSources();
   }
 
+  // Like IsCancelled, but checks the deadline and the other sources now
+  // instead of on every Nth poll. For callers that poll rarely, e.g. once
+  // after a search they can't interrupt.
+  bool IsCancelledNow() {
+    polls_ = 0;
+    return CheckSources();
+  }
+
   void Cancel() { stop_.request_stop(); }
 
  private:

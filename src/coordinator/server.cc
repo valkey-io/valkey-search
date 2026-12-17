@@ -354,7 +354,7 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
                         completion =
                             CompleteArmOnDrop(std::move(on_done))]() mutable {
         ArmCompletionCallback on_done = completion.Release();
-        search_operation->index_schema->EnsureMultiQueueAppliedOutsideUnit();
+        search_operation->index_schema->EnsureMultiQueueAppliedFromEventLoop();
         // The wait for this thread may have filled the reader queue.
         if (auto status = CheckReaderQueueDepth(); !status.ok()) {
           RecordSearchMetrics(true, std::move(latency_sample));
@@ -547,8 +547,7 @@ Service::GenerateInfoResponse(
     }
   }
 
-  // Every caller runs this from the event loop (RunByMain).
-  schema->EnsureMultiQueueAppliedOutsideUnit();
+  schema->EnsureMultiQueueAppliedFromEventLoop();
   IndexSchema::InfoIndexPartitionData data =
       schema->GetInfoIndexPartitionData();
 

@@ -330,9 +330,9 @@ class IndexSchema : public KeyspaceEventSubscription,
       ProcessMultiQueue();
     }
   }
-  // As EnsureMultiQueueApplied, for work the main thread runs from its event
-  // loop. Inside a slow script or an RDB load it applies nothing.
-  void EnsureMultiQueueAppliedOutsideUnit();
+  // As EnsureMultiQueueApplied, for RunByMain callbacks. Inside a slow script
+  // or an RDB load it applies nothing.
+  void EnsureMultiQueueAppliedFromEventLoop();
   // Any thread may call this: true from a write queued by MULTI/EXEC or a
   // script until ProcessMultiQueue has applied it.
   bool HasQueuedMultiMutations() const {

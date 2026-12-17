@@ -516,15 +516,19 @@ TEST_F(EnqueueRefusedTest, ShardInfoAppliesQueuedTransactionWrites) {
 // applying the queue, so it never counts part of an unfinished script.
 TEST_F(EnqueueRefusedTest, ShardInfoDoesNotApplyQueueWhileScriptRuns) {
   auto schema = QueueOneMultiWrite();
-  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(::testing::_))
-      .WillRepeatedly(::testing::Return(VALKEYMODULE_CTX_FLAGS_LUA));
+  for (int flags :
+       {VALKEYMODULE_CTX_FLAGS_LUA, VALKEYMODULE_CTX_FLAGS_LOADING}) {
+    SCOPED_TRACE(flags == VALKEYMODULE_CTX_FLAGS_LUA ? "script" : "loading");
+    EXPECT_CALL(*kMockValkeyModule, GetContextFlags(::testing::_))
+        .WillRepeatedly(::testing::Return(flags));
 
-  InfoIndexPartitionResponse response;
-  grpc::Status status = InfoIndexPartition(*schema, &response);
+    InfoIndexPartitionResponse response;
+    grpc::Status status = InfoIndexPartition(*schema, &response);
 
-  EXPECT_TRUE(status.ok()) << "error_message: " << status.error_message();
-  EXPECT_EQ(response.num_records(), 0);
-  EXPECT_TRUE(schema->HasQueuedMultiMutations());
+    EXPECT_TRUE(status.ok()) << "error_message: " << status.error_message();
+    EXPECT_EQ(response.num_records(), 0);
+    EXPECT_TRUE(schema->HasQueuedMultiMutations());
+  }
 }
 
 // A node whose reader queue is already full refuses the request before it
@@ -577,21 +581,26 @@ TEST_F(EnqueueRefusedTest, ShardSearchChecksQueueDepthAfterApplying) {
 // so it never sees part of an unfinished script.
 TEST_F(EnqueueRefusedTest, ShardSearchDoesNotApplyQueueWhileScriptRuns) {
   auto schema = QueueOneMultiWrite();
-  std::optional<std::vector<std::string>> added_at_enqueue;
-  EXPECT_CALL(*reader_pool_, Schedule(::testing::_, ::testing::_))
-      .WillOnce([&](absl::AnyInvocable<void()>, vmsdk::ThreadPool::Priority) {
-        added_at_enqueue = Added();
-        return false;
-      });
-  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(::testing::_))
-      .WillRepeatedly(::testing::Return(VALKEYMODULE_CTX_FLAGS_LUA));
-  grpc::Status status = SearchIndexPartition(*schema);
+  for (int flags :
+       {VALKEYMODULE_CTX_FLAGS_LUA, VALKEYMODULE_CTX_FLAGS_LOADING}) {
+    SCOPED_TRACE(flags == VALKEYMODULE_CTX_FLAGS_LUA ? "script" : "loading");
+    std::optional<std::vector<std::string>> added_at_enqueue;
+    EXPECT_CALL(*reader_pool_, Schedule(::testing::_, ::testing::_))
+        .WillOnce([&](absl::AnyInvocable<void()>, vmsdk::ThreadPool::Priority) {
+          added_at_enqueue = Added();
+          return false;
+        })
+        .RetiresOnSaturation();
+    EXPECT_CALL(*kMockValkeyModule, GetContextFlags(::testing::_))
+        .WillRepeatedly(::testing::Return(flags));
+    grpc::Status status = SearchIndexPartition(*schema);
 
-  EXPECT_EQ(status.error_code(), grpc::StatusCode::UNAVAILABLE)
-      << "error_message: " << status.error_message();
-  ASSERT_TRUE(added_at_enqueue.has_value());
-  EXPECT_TRUE(added_at_enqueue->empty());
-  EXPECT_TRUE(schema->HasQueuedMultiMutations());
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::UNAVAILABLE)
+        << "error_message: " << status.error_message();
+    ASSERT_TRUE(added_at_enqueue.has_value());
+    EXPECT_TRUE(added_at_enqueue->empty());
+    EXPECT_TRUE(schema->HasQueuedMultiMutations());
+  }
 }
 
 }  // namespace valkey_search::coordinator

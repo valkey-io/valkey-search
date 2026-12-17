@@ -936,9 +936,8 @@ std::unique_ptr<vmsdk::StopWatch> CreateQueueDelayCapturer() {
   return ret;
 }
 
-// ProcessMultiQueue is used to flush pending mutations occurring in a
-// multi/exec transaction. This function is called lazily on the next FT.SEARCH
-// command.
+// ProcessMultiQueue applies the mutations queued by MULTI/EXEC or a script.
+// Readers call it through EnsureMultiQueueApplied.
 void IndexSchema::ProcessMultiQueue() {
   schedule_multi_exec_processing_ = false;
   auto &multi_mutations_keys = multi_mutations_keys_.Get();
@@ -987,6 +986,18 @@ void IndexSchema::ProcessMultiQueueInline() {
     // recursive.
     ProcessSingleMutationAsync(detached_ctx_.get(), /*from_backfill=*/false,
                                key, /*delay_capturer=*/nullptr);
+  }
+}
+
+void IndexSchema::EnsureMultiQueueAppliedOutsideUnit() {
+  // A slow script or an RDB load runs the event loop. Applying the queue there
+  // would apply part of an unfinished script.
+  constexpr int kInsideUnit =
+      VALKEYMODULE_CTX_FLAGS_LUA | VALKEYMODULE_CTX_FLAGS_LOADING;
+  if (!(ValkeyModule_GetContextFlags(
+            ValkeySearch::Instance().GetBackgroundCtx()) &
+        kInsideUnit)) {
+    EnsureMultiQueueApplied();
   }
 }
 

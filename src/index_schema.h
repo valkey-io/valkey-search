@@ -323,14 +323,16 @@ class IndexSchema : public KeyspaceEventSubscription,
   void MarkAsDestructing();
   bool IsMarkedDestructing() const { return is_destructing_.load(); }
   void ProcessMultiQueue();
-  // Main thread only. Applies the writes queued by MULTI/EXEC or a script, so
-  // the caller reads an index that holds every committed write. Every reader
-  // of the index calls this first.
+  // Main thread only. Applies every write queued so far by MULTI/EXEC or a
+  // script. A reader that needs every queued write calls this first.
   void EnsureMultiQueueApplied() {
     if (ABSL_PREDICT_FALSE(HasQueuedMultiMutations())) {
       ProcessMultiQueue();
     }
   }
+  // As EnsureMultiQueueApplied, for work the main thread runs from its event
+  // loop. Inside a slow script or an RDB load it applies nothing.
+  void EnsureMultiQueueAppliedOutsideUnit();
   // Any thread may call this: true from a write queued by MULTI/EXEC or a
   // script until ProcessMultiQueue has applied it.
   bool HasQueuedMultiMutations() const {

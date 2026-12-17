@@ -354,15 +354,7 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
                         completion =
                             CompleteArmOnDrop(std::move(on_done))]() mutable {
         ArmCompletionCallback on_done = completion.Release();
-        // A slow script or an RDB load runs this callback from inside the
-        // event loop. Draining there would apply part of an unfinished
-        // script, so search the index as it is, as without the queue check.
-        constexpr int kInsideUnit =
-            VALKEYMODULE_CTX_FLAGS_LUA | VALKEYMODULE_CTX_FLAGS_LOADING;
-        if (!(ValkeyModule_GetContextFlags(detached_ctx_.get()) &
-              kInsideUnit)) {
-          search_operation->index_schema->EnsureMultiQueueApplied();
-        }
+        search_operation->index_schema->EnsureMultiQueueAppliedOutsideUnit();
         // The wait for this thread may have filled the reader queue.
         if (auto status = CheckReaderQueueDepth(); !status.ok()) {
           RecordSearchMetrics(true, std::move(latency_sample));
@@ -555,7 +547,8 @@ Service::GenerateInfoResponse(
     }
   }
 
-  schema->EnsureMultiQueueApplied();
+  // Every caller runs this from the event loop (RunByMain).
+  schema->EnsureMultiQueueAppliedOutsideUnit();
   IndexSchema::InfoIndexPartitionData data =
       schema->GetInfoIndexPartitionData();
 

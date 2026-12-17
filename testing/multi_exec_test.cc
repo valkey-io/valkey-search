@@ -17,6 +17,7 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "gmock/gmock.h"
@@ -438,6 +439,12 @@ TEST_F(MultiExecTest, FtInfoMulti) {
                                          "event", key_valkey_str.get());
   }
   EXPECT_TRUE(index_schema->HasQueuedMultiMutations());
+  // num_records counts the keys the index holds when the reply is written.
+  EXPECT_CALL(*mock_index, GetTrackedKeyCount())
+      .WillRepeatedly([this]() -> uint64_t {
+        absl::MutexLock lock(&mutex);
+        return added_keys.size();
+      });
 
   std::vector<std::string> argv = {"FT.INFO", "index_schema_name"};
   std::vector<ValkeyModuleString *> cmd_argv;
@@ -446,6 +453,9 @@ TEST_F(MultiExecTest, FtInfoMulti) {
         ValkeyModule_CreateString(&fake_ctx_, val.data(), val.size()));
   }
   VMSDK_EXPECT_OK(FTInfoCmd(&fake_ctx_, cmd_argv.data(), cmd_argv.size()));
+  EXPECT_THAT(fake_ctx_.reply_capture.GetReply(),
+              testing::HasSubstr(absl::StrCat(
+                  "+num_records\r\n:", expected_keys.size(), "\r\n")));
   {
     absl::MutexLock lock(&mutex);
     EXPECT_THAT(expected_keys, testing::UnorderedElementsAreArray(added_keys));

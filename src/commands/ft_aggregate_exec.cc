@@ -7,6 +7,7 @@
 #include "src/commands/ft_aggregate_exec.h"
 
 #include <algorithm>
+#include <cmath>
 #include <queue>
 
 #include "absl/container/flat_hash_map.h"
@@ -126,6 +127,10 @@ absl::Status Filter::Execute(RecordSet& records) const {
   return absl::OkStatus();
 }
 
+static bool IsNaNValue(const expr::Value& v) {
+  return v.IsDouble() && std::isnan(v.GetDouble());
+}
+
 template <typename T>
 struct SortFunctor {
   const absl::InlinedVector<SortBy::SortKey, 4>* sortkeys_;
@@ -133,6 +138,16 @@ struct SortFunctor {
     for (auto& sk : *sortkeys_) {
       auto lvalue = sk.expr_->Evaluate(ctx, *l);
       auto rvalue = sk.expr_->Evaluate(ctx, *r);
+      // NaN sorts last in both directions. A tie with every value would not
+      // be a strict weak ordering.
+      const bool l_nan = IsNaNValue(lvalue);
+      const bool r_nan = IsNaNValue(rvalue);
+      if (l_nan != r_nan) {
+        return r_nan;
+      }
+      if (l_nan) {
+        continue;
+      }
       auto cmp = expr::Compare(lvalue, rvalue);
       switch (cmp) {
         case expr::Ordering::kEQUAL:

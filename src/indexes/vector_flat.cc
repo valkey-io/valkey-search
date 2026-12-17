@@ -99,7 +99,7 @@ void VectorFlat<T>::UnTrackVector(uint64_t internal_id) {
 // A FLAT delete frees its label (no tombstones), so the labels still present
 // are the only ones a key added after the load could collide with.
 template <typename T>
-uint64_t VectorFlat<T>::GetMaxInternalLabel() const {
+uint64_t VectorFlat<T>::GetMaxLoadedLabel() const {
   uint64_t max_label = 0;
   for (const auto &[label, _] : algo_->dict_external_to_internal) {
     max_label = std::max(max_label, static_cast<uint64_t>(label));

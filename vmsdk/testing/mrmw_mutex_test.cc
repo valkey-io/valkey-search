@@ -238,8 +238,8 @@ TEST_F(MRMWMutexTest, VerifyMayProlong) {
   absl::Notification may_prolong_release_notification;
   const size_t read_tasks = 40;
   absl::BlockingCounter blocking_refcount(read_tasks);
-  std::atomic<bool> run_write;
-  std::atomic<bool> in_prolong_read;
+  std::atomic<bool> run_write{false};
+  std::atomic<bool> in_prolong_read{false};
   thread_pool.Schedule(
       [&mrmw_mutex, &may_prolong_notification,
        &read_tasks_completed_notification, &in_prolong_read,

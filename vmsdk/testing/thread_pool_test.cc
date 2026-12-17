@@ -265,55 +265,44 @@ TEST_P(ThreadPoolTest, ConcurrentWorkers) {
 }
 
 TEST_F(ThreadPoolTest, priority) {
-  // Test that high priority tasks are executed before low priority tasks
-  const size_t thread_count = 5;
-  ThreadPool thread_pool("test-pool", thread_count);
-  const size_t tasks = thread_count * 2;
+  // Test that high priority tasks are dequeued (and executed) before low
+  // priority tasks. A single-threaded pool ensures dequeue order matches
+  // execution order, eliminating the race that existed with multiple threads.
+  ThreadPool thread_pool("test-pool", 1);
+  const size_t tasks = 10;
   std::atomic<int> pending_run_low_priority = tasks;
   std::atomic<int> pending_run_high_priority = tasks;
   absl::BlockingCounter pending_tasks(tasks * 2);
-  absl::Mutex mutex;
-  {
-    absl::MutexLock lock(&mutex);
-    for (size_t i = 0; i < thread_count; ++i) {
-      EXPECT_TRUE(
-          thread_pool.Schedule([&mutex] { absl::MutexLock lock(&mutex); },
-                               ThreadPool::Priority::kHigh));
-    }
-
-    for (size_t i = 0; i < tasks; ++i) {
-      EXPECT_TRUE(thread_pool.Schedule(
-          [&pending_run_low_priority, &pending_run_high_priority,
-           &pending_tasks, &mutex]() {
-            absl::MutexLock lock(&mutex);
-            // Making sure that all high priority tasks were executed before any
-            // low priority
-            EXPECT_EQ(pending_run_high_priority, 0);
-            --pending_run_low_priority;
-            pending_tasks.DecrementCount();
-          },
-          ThreadPool::Priority::kLow));
-    }
-    for (size_t i = 0; i < tasks; ++i) {
-      EXPECT_TRUE(thread_pool.Schedule(
-          [&pending_run_low_priority, &pending_run_high_priority, &tasks,
-           &pending_tasks, &mutex]() {
-            absl::MutexLock lock(&mutex);
-            // Making sure that no low priority tasks were executed before
-            // high priority tasks
-            EXPECT_EQ(pending_run_low_priority, tasks);
-            --pending_run_high_priority;
-            pending_tasks.DecrementCount();
-          },
-          ThreadPool::Priority::kHigh));
-    }
-    EXPECT_GE(thread_pool.QueueSize(), tasks * 2);
+  // Queue low-priority tasks first, then high-priority tasks.
+  // The priority queue should still execute high-priority tasks first.
+  for (size_t i = 0; i < tasks; ++i) {
+    EXPECT_TRUE(thread_pool.Schedule(
+        [&pending_run_low_priority, &pending_run_high_priority,
+         &pending_tasks]() {
+          // All high priority tasks should have completed before any low
+          // priority task runs
+          EXPECT_EQ(pending_run_high_priority, 0);
+          --pending_run_low_priority;
+          pending_tasks.DecrementCount();
+        },
+        ThreadPool::Priority::kLow));
   }
+  for (size_t i = 0; i < tasks; ++i) {
+    EXPECT_TRUE(thread_pool.Schedule(
+        [&pending_run_low_priority, &pending_run_high_priority, &tasks,
+         &pending_tasks]() {
+          // No low priority tasks should have run yet
+          EXPECT_EQ(pending_run_low_priority, tasks);
+          --pending_run_high_priority;
+          pending_tasks.DecrementCount();
+        },
+        ThreadPool::Priority::kHigh));
+  }
+  EXPECT_GE(thread_pool.QueueSize(), tasks * 2);
   // Now that tasks have been loaded to the thread pool, start the workers
   thread_pool.StartWorkers();
-  // wait for all tasks to finish
+  // Wait for all tasks to finish
   pending_tasks.Wait();
-  // EXPECT_EQ(thread_pool.QueueSize(), 0);
 }
 
 TEST_F(ThreadPoolTest, DynamicSizing) {

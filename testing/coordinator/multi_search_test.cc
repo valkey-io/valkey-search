@@ -478,6 +478,30 @@ TEST_F(EnqueueRefusedTest, ShardSearchAppliesQueuedTransactionWrites) {
   EXPECT_FALSE(schema->HasQueuedMultiMutations());
 }
 
+// A shard answers a fan-out FT.INFO after it applies the MULTI/EXEC writes
+// queued on its node, so the counts include the whole transaction.
+TEST_F(EnqueueRefusedTest, ShardInfoAppliesQueuedTransactionWrites) {
+  auto schema = QueueOneMultiWrite();
+  EXPECT_TRUE(schema->HasQueuedMultiMutations());
+
+  InfoIndexPartitionRequest request;
+  request.set_db_num(0);
+  request.set_index_name(std::string(kMultiIndexName));
+  request.mutable_index_fingerprint_version()->set_fingerprint(
+      schema->GetFingerprint());
+  request.mutable_index_fingerprint_version()->set_version(
+      schema->GetVersion());
+  auto context = MakeContext();
+  InfoIndexPartitionResponse response;
+  grpc::Status status = CallWhileRunningMain([&] {
+    return stub_->InfoIndexPartition(context.get(), request, &response);
+  });
+
+  EXPECT_TRUE(status.ok()) << "error_message: " << status.error_message();
+  EXPECT_THAT(Added(), ::testing::ElementsAre("key0"));
+  EXPECT_FALSE(schema->HasQueuedMultiMutations());
+}
+
 // A node whose reader queue is already full refuses the request before it
 // waits for the main thread.
 TEST_F(EnqueueRefusedTest, ShardSearchChecksQueueDepthBeforeApplying) {

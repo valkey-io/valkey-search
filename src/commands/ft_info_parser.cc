@@ -124,6 +124,8 @@ absl::Status InfoCommand::Execute(ValkeyModuleCtx *ctx) {
   VMSDK_RETURN_IF_ERROR(AclPrefixCheck(ctx, acl::KeyAccess::kRead,
                                        index_schema->GetKeyPrefixes()));
 
+  index_schema->EnsureMultiQueueApplied();
+
   const bool is_loading =
       ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING;
   const bool inside_multi_exec = vmsdk::MultiOrLua(ctx);

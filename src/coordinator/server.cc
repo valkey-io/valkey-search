@@ -361,7 +361,7 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
             VALKEYMODULE_CTX_FLAGS_LUA | VALKEYMODULE_CTX_FLAGS_LOADING;
         if (!(ValkeyModule_GetContextFlags(detached_ctx_.get()) &
               kInsideUnit)) {
-          search_operation->index_schema->ProcessMultiQueue();
+          search_operation->index_schema->EnsureMultiQueueApplied();
         }
         // The wait for this thread may have filled the reader queue.
         if (auto status = CheckReaderQueueDepth(); !status.ok()) {
@@ -555,6 +555,7 @@ Service::GenerateInfoResponse(
     }
   }
 
+  schema->EnsureMultiQueueApplied();
   IndexSchema::InfoIndexPartitionData data =
       schema->GetInfoIndexPartitionData();
 

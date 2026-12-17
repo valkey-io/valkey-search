@@ -168,7 +168,7 @@ absl::Status ExecuteCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
         AclPrefixCheck(ctx, acl::KeyAccess::kRead,
                        parameters->index_schema->GetKeyPrefixes()));
 
-    parameters->index_schema->ProcessMultiQueue();
+    parameters->index_schema->EnsureMultiQueueApplied();
 
     const bool inside_multi_exec = vmsdk::MultiOrLua(ctx);
     const bool do_fanout = ValkeySearch::Instance().UsingCoordinator() &&

@@ -423,5 +423,39 @@ TEST_F(MultiExecTest, FtSearchMulti) {
   index_schema = nullptr;
 }
 
+// FT.INFO applies the writes queued by MULTI/EXEC before it reports, as a
+// query does.
+TEST_F(MultiExecTest, FtInfoMulti) {
+  EXPECT_CALL(*kMockValkeyModule, EventLoopAddOneShot(testing::_, testing::_))
+      .Times(0);
+  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_CTX_FLAGS_MULTI));
+  std::vector<std::string> expected_keys;
+  for (size_t i = 0; i < mutations_thread_pool->Size() - 1; ++i) {
+    expected_keys.push_back(key_prefix + std::to_string(i));
+    auto key_valkey_str = vmsdk::MakeUniqueValkeyString(expected_keys.back());
+    index_schema->OnKeyspaceNotification(&fake_ctx_, VALKEYMODULE_NOTIFY_HASH,
+                                         "event", key_valkey_str.get());
+  }
+  EXPECT_TRUE(index_schema->HasQueuedMultiMutations());
+
+  std::vector<std::string> argv = {"FT.INFO", "index_schema_name"};
+  std::vector<ValkeyModuleString *> cmd_argv;
+  for (const auto &val : argv) {
+    cmd_argv.push_back(
+        ValkeyModule_CreateString(&fake_ctx_, val.data(), val.size()));
+  }
+  VMSDK_EXPECT_OK(FTInfoCmd(&fake_ctx_, cmd_argv.data(), cmd_argv.size()));
+  {
+    absl::MutexLock lock(&mutex);
+    EXPECT_THAT(expected_keys, testing::UnorderedElementsAreArray(added_keys));
+  }
+  EXPECT_FALSE(index_schema->HasQueuedMultiMutations());
+  for (auto cmd_arg : cmd_argv) {
+    TestValkeyModule_FreeString(&fake_ctx_, cmd_arg);
+  }
+  index_schema = nullptr;
+}
+
 }  // namespace
 }  // namespace valkey_search

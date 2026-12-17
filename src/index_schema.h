@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
@@ -322,6 +323,14 @@ class IndexSchema : public KeyspaceEventSubscription,
   void MarkAsDestructing();
   bool IsMarkedDestructing() const { return is_destructing_.load(); }
   void ProcessMultiQueue();
+  // Main thread only. Applies the writes queued by MULTI/EXEC or a script, so
+  // the caller reads an index that holds every committed write. Every reader
+  // of the index calls this first.
+  void EnsureMultiQueueApplied() {
+    if (ABSL_PREDICT_FALSE(HasQueuedMultiMutations())) {
+      ProcessMultiQueue();
+    }
+  }
   // Any thread may call this: true from a write queued by MULTI/EXEC or a
   // script until ProcessMultiQueue has applied it.
   bool HasQueuedMultiMutations() const {

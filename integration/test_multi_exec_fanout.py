@@ -7,6 +7,7 @@ node right after EXEC therefore sees every key that the transaction wrote.
 
 import struct
 
+from ft_info_parser import FTInfoParser
 from valkey.client import Valkey
 from valkey_search_test_case import ValkeySearchClusterTestCaseDebugMode
 from valkeytestframework.conftest import resource_port_tracker
@@ -77,6 +78,34 @@ class TestMultiExecFanout(ValkeySearchClusterTestCaseDebugMode):
             "PARAMS", "2", "q", VEC,
         )
         assert reply[0] == 2, reply
+
+    def _commit_new_keys(self):
+        """MULTI; HSET two new keys; EXEC on the keys' primary."""
+        tag = self.k1[self.k1.index("{") + 1:self.k1.index("}")]
+        tx = self.owner.pipeline(transaction=True)
+        tx.hset(f"w:{{{tag}}}3", mapping={"n": 1})
+        tx.hset(f"w:{{{tag}}}4", mapping={"n": 1})
+        tx.execute()
+
+    def test_local_info_sees_whole_transaction(self):
+        self._setup()
+        before = IndexingTestHelper.get_ft_info(self.owner, "hw").num_records
+        self._commit_new_keys()
+        # num_docs is counted when the write arrives; num_records only when a
+        # writer indexes it.
+        after = IndexingTestHelper.get_ft_info(self.owner, "hw").num_records
+        assert after == before + 2, (before, after)
+
+    def test_fanout_info_sees_whole_transaction(self):
+        self._setup()
+        reply = self.coordinator.execute_command("FT.INFO", "hw", "PRIMARY")
+        before = FTInfoParser(reply).num_records
+        self._commit_new_keys()
+        # PRIMARY scope sums num_records over the primaries; CLUSTER scope does
+        # not report it.
+        reply = self.coordinator.execute_command("FT.INFO", "hw", "PRIMARY")
+        after = FTInfoParser(reply).num_records
+        assert after == before + 2, (before, after)
 
     def test_fanout_sees_transaction_over_inflight_write(self):
         """A writer still applies a client's write to k1 when a transaction

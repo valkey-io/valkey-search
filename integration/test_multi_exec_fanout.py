@@ -1,8 +1,9 @@
-"""A fan-out search sees a MULTI/EXEC whole.
+"""A search or FT.INFO sent right after a MULTI/EXEC sees it whole.
 
 A shard that serves a fan-out request applies the index's queued MULTI/EXEC
-writes before it searches, as a local query does. A search sent to another
-node right after EXEC therefore sees every key that the transaction wrote.
+writes before it searches or reports, as a local query does. A search or
+FT.INFO sent to any node right after EXEC therefore counts every key that the
+transaction wrote.
 """
 
 import struct
@@ -31,8 +32,8 @@ class TestMultiExecFanout(ValkeySearchClusterTestCaseDebugMode):
         """Index hw; keys k1 and k2 live on primary 1, queries go to primary 0."""
         self.coordinator: Valkey = self.client_for_primary(0)
         self.owner: Valkey = self.client_for_primary(1)
-        tag = find_local_key(self.owner, "tag")
-        self.k1, self.k2 = f"w:{{{tag}}}1", f"w:{{{tag}}}2"
+        self.tag = find_local_key(self.owner, "tag")
+        self.k1, self.k2 = f"w:{{{self.tag}}}1", f"w:{{{self.tag}}}2"
         self.coordinator.execute_command(
             "FT.CREATE", "hw", "ON", "HASH", "PREFIX", "1", "w:", "SCHEMA",
             "t", "TEXT", "n", "NUMERIC",
@@ -81,10 +82,9 @@ class TestMultiExecFanout(ValkeySearchClusterTestCaseDebugMode):
 
     def _commit_new_keys(self):
         """MULTI; HSET two new keys; EXEC on the keys' primary."""
-        tag = self.k1[self.k1.index("{") + 1:self.k1.index("}")]
         tx = self.owner.pipeline(transaction=True)
-        tx.hset(f"w:{{{tag}}}3", mapping={"n": 1})
-        tx.hset(f"w:{{{tag}}}4", mapping={"n": 1})
+        tx.hset(f"w:{{{self.tag}}}3", mapping={"n": 1})
+        tx.hset(f"w:{{{self.tag}}}4", mapping={"n": 1})
         tx.execute()
 
     def test_local_info_sees_whole_transaction(self):

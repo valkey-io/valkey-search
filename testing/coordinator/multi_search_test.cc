@@ -514,7 +514,7 @@ TEST_F(EnqueueRefusedTest, ShardInfoAppliesQueuedTransactionWrites) {
 
 // While a slow script runs or data loads, a shard answers FT.INFO without
 // applying the queue, so it never counts part of an unfinished script.
-TEST_F(EnqueueRefusedTest, ShardInfoDoesNotApplyQueueWhileScriptRuns) {
+TEST_F(EnqueueRefusedTest, ShardInfoDoesNotApplyQueueWhileScriptRunsOrLoading) {
   auto schema = QueueOneMultiWrite();
   for (int flags :
        {VALKEYMODULE_CTX_FLAGS_LUA, VALKEYMODULE_CTX_FLAGS_LOADING}) {
@@ -579,7 +579,8 @@ TEST_F(EnqueueRefusedTest, ShardSearchChecksQueueDepthAfterApplying) {
 // While a slow script runs or data loads, the main thread runs callbacks from
 // inside the event loop. The shard then searches without applying the queue,
 // so it never sees part of an unfinished script.
-TEST_F(EnqueueRefusedTest, ShardSearchDoesNotApplyQueueWhileScriptRuns) {
+TEST_F(EnqueueRefusedTest,
+       ShardSearchDoesNotApplyQueueWhileScriptRunsOrLoading) {
   auto schema = QueueOneMultiWrite();
   for (int flags :
        {VALKEYMODULE_CTX_FLAGS_LUA, VALKEYMODULE_CTX_FLAGS_LOADING}) {

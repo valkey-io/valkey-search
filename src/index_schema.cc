@@ -991,7 +991,7 @@ void IndexSchema::ProcessMultiQueueInline() {
 
 void IndexSchema::EnsureMultiQueueAppliedFromEventLoop() {
   // A slow script or an RDB load runs the event loop. Applying the queue there
-  // would apply part of an unfinished script.
+  // would apply part of an unfinished transaction or script.
   constexpr int kScriptOrLoading =
       VALKEYMODULE_CTX_FLAGS_LUA | VALKEYMODULE_CTX_FLAGS_LOADING;
   if (!(ValkeyModule_GetContextFlags(

@@ -355,7 +355,7 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
                             CompleteArmOnDrop(std::move(on_done))]() mutable {
         ArmCompletionCallback on_done = completion.Release();
         search_operation->index_schema->EnsureMultiQueueAppliedFromEventLoop();
-        // The wait for this thread may have filled the reader queue.
+        // The wait for the main thread may have filled the reader queue.
         if (auto status = CheckReaderQueueDepth(); !status.ok()) {
           RecordSearchMetrics(true, std::move(latency_sample));
           on_done(ToGrpcStatus(status));

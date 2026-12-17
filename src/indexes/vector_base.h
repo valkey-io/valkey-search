@@ -354,13 +354,6 @@ struct Neighbor {
   }
 };
 
-const absl::NoDestructor<absl::flat_hash_map<
-    absl::string_view, data_model::VectorIndex::AlgorithmCase>>
-    kVectorAlgoByStr({
-        {"HNSW", data_model::VectorIndex::AlgorithmCase::kHnswAlgorithm},
-        {"FLAT", data_model::VectorIndex::AlgorithmCase::kFlatAlgorithm},
-    });
-
 const absl::NoDestructor<
     absl::flat_hash_map<absl::string_view, data_model::DistanceMetric>>
     kDistanceMetricByStr(

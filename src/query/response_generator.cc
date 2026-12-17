@@ -467,6 +467,21 @@ void RankHeadFirst(std::vector<indexes::Neighbor> &neighbors,
   }
 }
 
+size_t MoveChangedIntoHead(std::vector<indexes::Neighbor> &neighbors,
+                           const query::SearchParameters &parameters,
+                           size_t head) {
+  const auto &index_schema = *parameters.index_schema;
+  // A key the index no longer tracks has no sequence number: it left the
+  // index, and the head's checks drop it, as the single-round reply does.
+  const auto changed_end = std::stable_partition(
+      neighbors.begin() + std::min(head, neighbors.size()), neighbors.end(),
+      [&index_schema](const indexes::Neighbor &neighbor) {
+        return index_schema.TryGetDbMutationSequenceNumber(
+                   neighbor.external_id) != neighbor.sequence_number;
+      });
+  return static_cast<size_t>(changed_end - neighbors.begin());
+}
+
 // Adds all local content for neighbors to the list of neighbors.
 //
 // Any neighbors already contained in the attribute content map will be skipped.

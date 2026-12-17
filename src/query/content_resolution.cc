@@ -47,11 +47,15 @@ void ResolveContent(std::unique_ptr<SearchParameters> params) {
   // content (see query/fanout_content_bounding.h).
   // Without a content limit the head is every result.
   const size_t result_count = params->search_result.neighbors.size();
-  const size_t head = std::min<size_t>(
-      params->content_limit.value_or(result_count), result_count);
+  size_t head = std::min<size_t>(params->content_limit.value_or(result_count),
+                                 result_count);
   if (head < result_count) {
-    // The head must be the results the coordinator keeps first.
+    // The head must be the results the coordinator keeps first, and every
+    // result whose document changed since the search, which is refreshed
+    // below as in the single-round reply.
     query::RankHeadFirst(params->search_result.neighbors, *params, head);
+    head = query::MoveChangedIntoHead(params->search_result.neighbors, *params,
+                                      head);
   }
 
   // 3. If kContentionCheckRequired, check for in-flight mutations. Only the

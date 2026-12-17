@@ -75,6 +75,16 @@ FilterVerification VerifyFilter(
 void RankHeadFirst(std::vector<indexes::Neighbor> &neighbors,
                    const query::SearchParameters &parameters, size_t head);
 
+// Bounded content fan-out: moves every result past the `head` whose document
+// changed since the search (or left the index) into the head, and returns the
+// new head size. The head is checked for in-flight writes, re-verified and
+// re-scored as the single-round reply is; a changed result left in the tail
+// would go back with the score it had before the write, and could be ranked
+// out of a window it now belongs in without the coordinator noticing.
+size_t MoveChangedIntoHead(std::vector<indexes::Neighbor> &neighbors,
+                           const query::SearchParameters &parameters,
+                           size_t head);
+
 // Adds all local content for neighbors to the list of neighbors.
 // Skipping neighbors if one of the following:
 // Neighbor already contained in the attribute content map.

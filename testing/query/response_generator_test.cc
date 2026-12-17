@@ -411,6 +411,36 @@ TEST_F(ResponseGeneratorTest, RankHeadFirstPutsWhatTheCoordinatorKeepsFirst) {
   EXPECT_THAT(head_of(ranked, 2), testing::ElementsAre("far", "near"));
 }
 
+// A result past the head whose document changed since the search, or left the
+// index, joins the head, to be refreshed or dropped there as in the
+// single-round reply; an unchanged one stays behind, in order.
+TEST_F(ResponseGeneratorTest, MoveChangedIntoHeadTakesEveryChangedResult) {
+  UnitTestSearchParameters parameters;
+  parameters.index_schema = CreateIndexSchema("index").value();
+  std::vector<indexes::Neighbor> neighbors;
+  for (const char *key : {"head", "same_1", "rewritten", "same_2", "gone"}) {
+    neighbors.push_back(indexes::Neighbor(StringInternStore::Intern(key), 0));
+    neighbors.back().sequence_number = 0;
+  }
+  for (const char *key : {"head", "same_1", "same_2"}) {
+    parameters.index_schema->SetDbMutationSequenceNumber(
+        StringInternStore::Intern(key), 0);
+  }
+  parameters.index_schema->SetDbMutationSequenceNumber(
+      StringInternStore::Intern("rewritten"), 1);
+  // "gone" has no sequence number: the index no longer tracks it.
+
+  EXPECT_EQ(MoveChangedIntoHead(neighbors, parameters, /*head=*/1), 3u);
+  std::vector<std::string> keys;
+  for (const auto &neighbor : neighbors) {
+    keys.push_back(std::string(*neighbor.external_id));
+  }
+  EXPECT_THAT(keys, testing::ElementsAre("head", "rewritten", "gone", "same_1",
+                                         "same_2"));
+  // Nothing changed past the head: the head stays as it is.
+  EXPECT_EQ(MoveChangedIntoHead(neighbors, parameters, /*head=*/3), 3u);
+}
+
 // --- Score recompute on the main-thread content-fetch path ---
 //
 // When a document mutates between shard-side scoring and content fetch

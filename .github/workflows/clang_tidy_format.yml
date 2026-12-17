@@ -79,15 +79,15 @@ jobs:
           echo "Processing the following files:"
           echo "$MODIFIED_FILES"
 
-          # Thread-safety-only clang-tidy config: -* drops every check from
-          # .clang-tidy, then we re-enable thread-safety. A single benign
-          # readability check is added because clang-tidy refuses to run with
-          # no real checks selected (clang-diagnostic-* checks alone don't
-          # count). ExtraArgs ensures -Wthread-safety is passed even when
+          # Gating clang-tidy config: -* drops every check from .clang-tidy,
+          # then we enable thread-safety and pro-type-member-init. The latter
+          # flags members and locals left uninitialized, which compiler
+          # warnings miss once the object's address is passed to a function.
+          # ExtraArgs ensures -Wthread-safety is passed even when
           # compile_commands.json was produced by a non-Clang build, and
           # -fno-openmp works around clang 18 rejecting lambda captures of
           # structured bindings when OpenMP is on (no first-party code uses it).
-          TS_CONFIG="{Checks: '-*,readability-redundant-control-flow,clang-diagnostic-thread-safety*', WarningsAsErrors: 'clang-diagnostic-thread-safety*', ExtraArgs: ['-Wthread-safety', '-fno-openmp'], HeaderFilterRegex: '^(/workspace/|\./)(src|testing)\/.*\.(cc|h)$|^(/workspace/|\./)vmsdk/src/[a-zA-Z0-9_]+(\.cc|\.h)$|^(/workspace/|\./)vmsdk/testing/.*'}"
+          TS_CONFIG="{Checks: '-*,cppcoreguidelines-pro-type-member-init,clang-diagnostic-thread-safety*', WarningsAsErrors: 'cppcoreguidelines-pro-type-member-init,clang-diagnostic-thread-safety*', ExtraArgs: ['-Wthread-safety', '-fno-openmp'], HeaderFilterRegex: '^(/workspace/|\./)(src|testing)\/.*\.(cc|h)$|^(/workspace/|\./)vmsdk/src/[a-zA-Z0-9_]+(\.cc|\.h)$|^(/workspace/|\./)vmsdk/testing/.*'}"
 
           for FILE in $MODIFIED_FILES; do
             echo "Running clang-format check on $FILE"
@@ -109,9 +109,9 @@ jobs:
                   continue
                 fi
               fi
-              echo "Header modified: running clang-tidy thread-safety check on translation unit $TS_FILE instead"
+              echo "Header modified: running gating clang-tidy checks on translation unit $TS_FILE instead"
             else
-              echo "Running clang-tidy thread-safety check on $TS_FILE"
+              echo "Running gating clang-tidy checks on $TS_FILE"
             fi
 
             docker run --rm -v "$(pwd):/workspace" --user "ubuntu:ubuntu" \

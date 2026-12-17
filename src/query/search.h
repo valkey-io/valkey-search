@@ -380,6 +380,8 @@ struct SearchParameters {
   // caller. Paranoid implementations of these functions could start with
   // the code: CHECK(this == self.get());
   //
+  // Before handing `self` to another thread, release main-only state.
+  //
   virtual void QueryCompleteBackground(
       std::unique_ptr<SearchParameters> self) = 0;
   virtual void QueryCompleteMainThread(
@@ -456,7 +458,8 @@ size_t EvaluateFilterAsPrimary(
     const SearchParameters &parameters, const Predicate *predicate,
     std::queue<std::unique_ptr<indexes::EntriesFetcherBase>> &entries_fetchers,
     bool negate, float or_weight_multiplier = 1.0f, bool *truncated = nullptr,
-    size_t range_probe_limit = SIZE_MAX);
+    size_t range_probe_limit = SIZE_MAX)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex());
 
 // Defined in the header to support testing
 absl::StatusOr<std::vector<indexes::Neighbor>> PerformVectorSearch(

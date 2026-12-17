@@ -386,8 +386,8 @@ bool MayExecuteVectorRange(const Predicate *predicate, bool negate) {
 }
 
 struct PrimaryFilterEstimate {
-  size_t size;
-  bool executes_vector_range;
+  size_t size{0};
+  bool executes_vector_range{false};
   // An HNSW walk's cost follows the matches it finds, so a probe capped at a
   // sibling's size stays cheap. A FLAT scan visits every vector regardless,
   // which already costs more than checking that sibling's candidates.
@@ -1175,7 +1175,8 @@ static absl::Status ForEachVectorRangePredicate(
 // VectorHNSW::SearchRange and VectorFlat::SearchRange). Otherwise the predicate
 // tree is evaluated per key over the entries fetched for it.
 absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
-    const SearchParameters &parameters, QueryContext &query_ctx) {
+    const SearchParameters &parameters, QueryContext &query_ctx)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex()) {
   // The type check is not redundant with has_vector_range: a negated VR
   // query has has_vector_range == true but root->GetType() == kNegate.
   if (!parameters.inkeys.has_value() && parameters.has_vector_range &&
@@ -1860,7 +1861,8 @@ absl::StatusOr<std::vector<indexes::BorrowedNeighbor>> DoSearchNonVector(
 
 absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
     const SearchParameters &parameters, SearchMode search_mode,
-    vmsdk::ReaderMutexLock &lock) {
+    vmsdk::ReaderMutexLock &lock)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex()) {
   VMSDK_ASSIGN_OR_RETURN(auto index, parameters.index_schema->GetIndex(
                                          parameters.attribute_alias));
   auto *vector_index = dynamic_cast<indexes::VectorBase *>(index.get());
@@ -2176,18 +2178,10 @@ vmsdk::ShardedAtomic<uint64_t> *RemoteCPUTimeAccumulator(
 absl::Status SearchAsync(std::unique_ptr<SearchParameters> parameters,
                          vmsdk::ThreadPool *thread_pool,
                          SearchMode search_mode) {
-  // The parameters are parked in a holder shared between this frame and the
-  // scheduled task. ThreadPool::Schedule refuses -- and destroys -- the task
-  // once the pool is in stop mode; because the holder outlives the task, a
-  // refusal hands the parameters back here instead of dropping them (and the
-  // completion callback they carry) inside a task that never runs. On the
-  // accepted path the task moves them out of the holder on its single run, so
-  // they are owned in exactly one place at any time.
-  auto holder = std::make_shared<std::unique_ptr<SearchParameters>>(
-      std::move(parameters));
-  const bool scheduled = thread_pool->Schedule(
-      [holder, search_mode]() mutable {
-        std::unique_ptr<SearchParameters> parameters = std::move(*holder);
+  // ScheduleOrReturn hands a refused task back so it is freed here.
+  auto refused = vmsdk::ScheduleOrReturn(
+      *thread_pool,
+      [parameters = std::move(parameters), search_mode]() mutable {
         vmsdk::ScopedThreadCPUMonitor remote_cpu_monitor(
             RemoteCPUTimeAccumulator(search_mode));
         auto res = Search(*parameters, search_mode);
@@ -2210,13 +2204,9 @@ absl::Status SearchAsync(std::unique_ptr<SearchParameters> parameters,
         }
       },
       vmsdk::ThreadPool::Priority::kHigh);
-  if (!scheduled) {
-    // Reclaim and destroy the parameters here; the caller is told the search
-    // will never run so it can terminate whatever is waiting on it. Unavailable
-    // is deliberate: the only way Schedule refuses is a pool in stop mode, i.e.
-    // this node is shutting down, which the coordinator maps to gRPC
-    // UNAVAILABLE ("retry elsewhere") rather than a query defect.
-    parameters = std::move(*holder);
+  if (refused) {
+    // Refused: the pool is stopping (node shutdown), so the search won't run.
+    // Unavailable maps to gRPC UNAVAILABLE ("retry elsewhere"), not a defect.
     return absl::UnavailableError(kShuttingDownMsg);
   }
   return absl::OkStatus();

@@ -51,6 +51,11 @@ void TimeSlicedMRMWMutex::IncMayProlongCount() {
   ++may_prolong_count_;
 }
 
+bool TimeSlicedMRMWMutex::InWritePhase() const {
+  absl::MutexLock lock(&mutex_);
+  return current_mode_ == Mode::kLockWrite || writer_waiters_ > 0;
+}
+
 void TimeSlicedMRMWMutex::ReaderLock(bool& may_prolong,
                                      bool ignore_time_quota) {
   Lock(Mode::kLockRead, may_prolong, ignore_time_quota);

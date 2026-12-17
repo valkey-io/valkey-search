@@ -4,6 +4,10 @@ FROM ubuntu:noble
 # Set non-interactive mode for APT
 ENV DEBIAN_FRONTEND=noninteractive
 
+# memtier_benchmark 2.6.2. To upgrade, update both values together.
+ARG MEMTIER_COMMIT=ffcaed71e557d033b7c798577198025cbffd3ae5
+ARG MEMTIER_SHA256=7df5a76c9dffe66041f42cf9e414fea0b77245fc2a504183f5be982a875346a8
+
 # Combine all apt operations into fewer layers
 RUN apt update && \
     apt install -y --no-install-recommends \
@@ -13,11 +17,6 @@ RUN apt update && \
         gpg \
         sudo \
         wget && \
-    # Add Redis repository
-    curl -fsSL https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg && \
-    echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/redis.list && \
-    # Single apt update after all repos are added
-    apt update && \
     # Install all packages in one command
     apt install -y --no-install-recommends \
         libssl-dev \
@@ -42,7 +41,17 @@ RUN apt update && \
         jq \
         ccache \
         lcov \
-        memtier-benchmark && \
+        autoconf \
+        automake \
+        pkg-config \
+        libevent-dev \
+        zlib1g-dev && \
+    # Build memtier_benchmark from a pinned, checksummed source release
+    curl -fsSL --retry 3 --retry-all-errors "https://github.com/RedisLabs/memtier_benchmark/archive/${MEMTIER_COMMIT}.tar.gz" -o /tmp/memtier.tar.gz && \
+    echo "${MEMTIER_SHA256}  /tmp/memtier.tar.gz" | sha256sum -c - && \
+    mkdir /tmp/memtier && \
+    tar -xzf /tmp/memtier.tar.gz -C /tmp/memtier --strip-components=1 && \
+    (cd /tmp/memtier && autoreconf -ivf && ./configure && make -j"$(nproc)" && make install) && \
     # Install precompiled dependencies for fast builds
     ARCH=$(dpkg --print-architecture) && \
     wget -q "https://github.com/valkey-io/valkey-search/releases/download/1.0.0-rc1/valkey-search-deps-ubuntu-noble-${ARCH}.deb" -O /tmp/valkey-search-deps.deb && \

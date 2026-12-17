@@ -166,5 +166,17 @@ TEST_F(CancelTest, CopiesShareCancelAndCountOwnPolls) {
   EXPECT_TRUE(other.IsCancelled());
 }
 
+// SHUTDOWN cancels tokens made before it and tokens made after it.
+TEST_F(CancelTest, CancelAllForShutdownCancelsTokens) {
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("TimeoutPollFrequency", "0"));
+  auto before = cancel::Make(kOneHourMs, nullptr);
+  EXPECT_FALSE(before.IsCancelled());
+  cancel::CancelAllForShutdown();
+  auto after = cancel::Make(kOneHourMs, nullptr);
+  EXPECT_TRUE(before.IsCancelled());
+  EXPECT_TRUE(after.IsCancelled());
+  cancel::ResetCancelAllForTesting();
+}
+
 }  // namespace
 }  // namespace valkey_search

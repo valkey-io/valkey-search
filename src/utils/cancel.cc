@@ -7,9 +7,12 @@
 
 #include "src/utils/cancel.h"
 
+#include <atomic>
 #include <limits>
 #include <utility>
 
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
@@ -20,14 +23,20 @@ namespace cancel {
 
 CONTROLLED_SIZE_T(TimeoutPollFrequency, 100);
 CONTROLLED_BOOLEAN(ForceTimeout, false);
+// Test only: a worker sleeps this long at each check of the sources that does
+// not cancel, so a test can keep a query running for a known time.
+CONTROLLED_SIZE_T(ForcePollDelayMs, 0);
 
 static vmsdk::info_field::Integer Timeouts(
     "timeouts", "cancel-timeouts", vmsdk::info_field::IntegerBuilder().Dev());
 
 TEST_COUNTER(gRPCCancels);
 TEST_COUNTER(ForceCancels);
+TEST_COUNTER(ShutdownCancels);
 
 namespace {
+
+std::atomic<bool> cancel_all_for_shutdown{false};
 
 // Only the call that stops `stop` counts it and returns true.
 bool StopAndCount(std::stop_source &stop, vmsdk::info_field::Integer &counter) {
@@ -73,7 +82,11 @@ bool Token::CheckSources() {
       stop_.request_stop();
     }
   } else if (!stop_.stop_requested()) {
-    if (ValkeyModule_Milliseconds() >= deadline_ms_) {
+    if (cancel_all_for_shutdown.load(std::memory_order_relaxed)) {
+      if (StopAndCount(stop_, ShutdownCancels)) {
+        VMSDK_LOG(DEBUG, nullptr) << "CANCEL: Server shutting down";
+      }
+    } else if (ValkeyModule_Milliseconds() >= deadline_ms_) {
       if (StopAndCount(stop_, Timeouts)) {
         VMSDK_LOG(DEBUG, nullptr)
             << "CANCEL: Timeout reached, cancelling operation";
@@ -88,6 +101,9 @@ bool Token::CheckSources() {
       }
     } else if (!vmsdk::IsMainThread()) {
       PAUSEPOINT("Cancel");
+      if (const size_t delay_ms = ForcePollDelayMs.GetValue(); delay_ms > 0) {
+        absl::SleepFor(absl::Milliseconds(delay_ms));
+      }
     }
   }
   return stop_.stop_requested();
@@ -102,6 +118,14 @@ Token Make(long long timeout_ms, grpc::CallbackServerContext *context) {
 Token MakeForTesting(std::function<bool()> check) {
   return Token(std::numeric_limits<long long>::max(), nullptr,
                /*poll_frequency=*/0, std::move(check));
+}
+
+void CancelAllForShutdown() {
+  cancel_all_for_shutdown.store(true, std::memory_order_relaxed);
+}
+
+void ResetCancelAllForTesting() {
+  cancel_all_for_shutdown.store(false, std::memory_order_relaxed);
 }
 
 }  // namespace cancel

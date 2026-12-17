@@ -58,6 +58,50 @@ TEST_F(ThreadPoolTest, StartAndJoin) {
   thread_pool.JoinWorkers();
 }
 
+class ThreadPoolShutdownTest : public vmsdk::ValkeyTest {};
+
+TEST_F(ThreadPoolShutdownTest,
+       JoinWorkersReturnsFalseWhenWorkerOutlivesDeadline) {
+  ThreadPool thread_pool("test-pool", 2, /*sample_queue_size=*/100,
+                         /*join_timeout=*/absl::Milliseconds(10));
+  thread_pool.StartWorkers();
+  absl::Notification started;
+  absl::Notification release;
+  ASSERT_TRUE(thread_pool.Schedule(
+      [&] {
+        started.Notify();
+        release.WaitForNotification();
+      },
+      ThreadPool::Priority::kHigh));
+  started.WaitForNotification();
+
+  // The busy worker misses the join deadline: report it instead of aborting.
+  EXPECT_FALSE(thread_pool.JoinWorkers());
+
+  release.Notify();
+  EXPECT_TRUE(thread_pool.JoinWorkers());
+}
+
+TEST_F(ThreadPoolShutdownTest, DestructorAbortsWhenWorkerOutlivesDeadline) {
+  VMSDK_EXPECT_DEATH(
+      {
+        // Declared before the pool, so they outlive its destructor.
+        absl::Notification started;
+        absl::Notification never;
+        ThreadPool thread_pool("test-pool", 1, /*sample_queue_size=*/100,
+                               /*join_timeout=*/absl::Milliseconds(10));
+        thread_pool.StartWorkers();
+        ASSERT_TRUE(thread_pool.Schedule(
+            [&] {
+              started.Notify();
+              never.WaitForNotification();
+            },
+            ThreadPool::Priority::kHigh));
+        started.WaitForNotification();
+      },
+      "ThreadPool destroyed while workers are still running");
+}
+
 TEST_P(ThreadPoolTest, StartSuspendAndJoin) {
   auto priority = GetParam();
   ThreadPool thread_pool("test-pool", 10);
@@ -499,7 +543,12 @@ std::shared_ptr<absl::BlockingCounter> ScheduleTasks(
 // GetThreadCPUPercentage may only be called on the main thread, as INFO is.
 void TrackMainThreadOnce() {
   static absl::once_flag flag;
-  absl::call_once(flag, []() { vmsdk::TrackCurrentAsMainThread(); });
+  absl::call_once(flag, []() {
+    // A test that sets up the mock module may have tracked it already.
+    if (!vmsdk::IsMainThread()) {
+      vmsdk::TrackCurrentAsMainThread();
+    }
+  });
 }
 }  // namespace
 

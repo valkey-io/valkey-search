@@ -1850,7 +1850,12 @@ inline void TestValkeyModule_Init() {
     return ++fake_time;
   });
   static absl::once_flag flag;
-  absl::call_once(flag, []() { vmsdk::TrackCurrentAsMainThread(); });
+  absl::call_once(flag, []() {
+    // A test may have tracked it already, e.g. thread_pool_test.
+    if (!vmsdk::IsMainThread()) {
+      vmsdk::TrackCurrentAsMainThread();
+    }
+  });
   CHECK(vmsdk::InitLogging(nullptr, "debug").ok());
 }
 

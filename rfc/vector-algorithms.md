@@ -1,5 +1,5 @@
 ---
-RFC: (PR number)
+RFC: 1877
 Status: Draft
 ---
 

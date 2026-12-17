@@ -29,28 +29,29 @@ contributor edits, at least:
 | `src/indexes/index_base.h`, `IndexerType` | One enumerator per algorithm, tested by name in `IsVectorIndex`, the aggregate, hybrid and filter parsers, the planner, `search.cc` and the ingest metrics |
 | `src/indexes/vector_hnsw.cc`, `vector_flat.cc` | The FT.INFO algorithm name, looked up in `kVectorAlgoByStr` |
 
-The SVS_VAMANA integration
-([#1577](https://github.com/valkey-io/valkey-search/pull/1577), proposed in
-[#1256](https://github.com/valkey-io/valkey-search/pull/1256)) shows the cost.
-Besides its own files, it changes about twenty shared files. Most of those
-changes add a third arm to a two-way choice: a name in `kVectorAlgoByStr`, a
-parameter struct in `ft_create_parser`, a `case` in `IndexFactory`, an
-`IndexerType::kSVS` that every `kHNSW || kFlat` test now has to list, an
-epsilon check in `filter_parser.cc`, a planner branch, a latency sampler in
-`search.cc`, and load hooks in `VectorBase`.
+Any algorithm onboarding must change these places, and more. Besides its own
+files, adding a third algorithm changes about twenty shared files. Most of
+those changes add a third arm to a two-way choice: a name in
+`kVectorAlgoByStr`, a parameter struct in `ft_create_parser`, a `case` in
+`IndexFactory`, a new `IndexerType` enumerator that every `kHNSW || kFlat`
+test then has to list, an epsilon check in `filter_parser.cc`, a planner
+branch, a latency sampler in `search.cc`, and load hooks in `VectorBase` for
+an index whose saved content does not hold its vectors.
 
-At the valkey-search community meeting on 2026-12-10, maintainers asked for:
+The cost grows with every algorithm, and each one spreads the contract for a
+vector index further across the module. This RFC proposes an architecture
+that keeps onboarding a future algorithm to a known, small set of changes:
 
-- table-based, pluggable creation of vector algorithms;
-- a base class with virtual parsers, so that FT.CREATE calls the parser of the
+- vector algorithms are created from a table;
+- a base class has virtual parsers, so that FT.CREATE calls the parser of the
   chosen algorithm for its parameters;
-- load and save defined by the base class API, instead of following HNSW;
-- code that belongs in the vector base class consolidated there, so the
-  contract for a new algorithm is clear;
-- a design signed off before the implementation is merged.
+- load and save are defined by the base class API, instead of following
+  HNSW;
+- code that belongs in the vector base class is consolidated there, so the
+  contract for a new algorithm is written in one place.
 
-This RFC is that proposal. It comes with a reference implementation for
-`HNSW` and `FLAT`, so reviewers can judge the design against real code.
+It comes with a reference implementation for `HNSW` and `FLAT`, so reviewers
+can judge the design against real code before it is merged.
 
 ## Design considerations
 
@@ -191,7 +192,7 @@ algorithm-by-name checks into that contract. In valkey-search today:
 | `filter_parser.cc` accepts `$EPSILON` only for `kHNSW` | A `VectorBase` capability, e.g. `SupportsRangeEpsilon()` |
 | `planner.cc` always pre-filters `kFlat`, costs `kHNSW` as a graph, and `search.cc` passes `kHNSW` to the planner | A `VectorBase` capability for the planner's cost choice |
 | `search.cc` picks the search latency sampler with a `switch` on `IndexerType` that fails a `CHECK` for anything else | The index, or its algorithm, names its sampler |
-| `LoadTrackedKeys` assumes the index content holds every node's vector | Load hooks in the base class, for indexes that rebuild their records from the keyspace (the hooks SVS_VAMANA adds in #1577) |
+| `LoadTrackedKeys` assumes the index content holds every node's vector | Load hooks in the base class, for indexes that rebuild their records from the keyspace |
 | The minimum-version stamp in `index_schema.cc` lists algorithms that need a newer module | A per-algorithm minimum version |
 
 Each row is a separate, behavior-neutral change, so each can be reviewed on
@@ -235,9 +236,6 @@ message.
 3. Add one line to `VectorAlgorithms()`.
 4. Add its tests and docs.
 
-The SVS_VAMANA integration (#1577) would be rebased onto this change and
-become the first algorithm added this way.
-
 ## Open questions
 
 1. Should `IndexerType` keep one enumerator per algorithm, or move to a
@@ -249,8 +247,3 @@ become the first algorithm added this way.
    table, or stay hand-written?
 4. Should an algorithm that is compiled in but cannot run on the current
    CPU or build be in the table, and report why in FT.INFO, or be left out?
-
-## Appendix
-
-- SVS_VAMANA integration: [#1577](https://github.com/valkey-io/valkey-search/pull/1577)
-- SVS_VAMANA RFC: [#1256](https://github.com/valkey-io/valkey-search/pull/1256)

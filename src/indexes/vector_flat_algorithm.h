@@ -27,7 +27,7 @@ struct FlatParameters : public FTCreateVectorParameters {
   std::unique_ptr<data_model::VectorIndex> ToProto() const;
 };
 
-// The FLAT entry in VectorAlgorithms().
+// The FLAT entry in VectorAlgorithmRegistry.
 const VectorAlgorithm &FlatVectorAlgorithm();
 
 }  // namespace valkey_search::indexes

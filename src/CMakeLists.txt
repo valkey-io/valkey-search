@@ -221,7 +221,7 @@ target_link_libraries(index_schema PUBLIC tag)
 target_link_libraries(index_schema PUBLIC text)
 
 target_link_libraries(index_schema PUBLIC vector_base)
-target_link_libraries(index_schema PUBLIC vector_algorithms)
+target_link_libraries(index_schema PUBLIC vector_algorithm_registry)
 target_link_libraries(index_schema PUBLIC string_interning)
 target_link_libraries(index_schema PUBLIC valkey_module)
 target_link_libraries(index_schema PUBLIC expr)

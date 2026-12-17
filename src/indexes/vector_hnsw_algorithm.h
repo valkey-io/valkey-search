@@ -47,7 +47,7 @@ struct HNSWParameters : public FTCreateVectorParameters {
   std::unique_ptr<data_model::VectorIndex> ToProto() const;
 };
 
-// The HNSW entry in VectorAlgorithms().
+// The HNSW entry in VectorAlgorithmRegistry.
 const VectorAlgorithm &HnswVectorAlgorithm();
 
 }  // namespace indexes

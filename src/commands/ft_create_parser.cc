@@ -30,7 +30,7 @@
 #include "src/indexes/text/language.h"
 #include "src/indexes/text/language_registry.h"
 #include "src/indexes/vector_algorithm.h"
-#include "src/indexes/vector_algorithms.h"
+#include "src/indexes/vector_algorithm_registry.h"
 #include "src/indexes/vector_base.h"
 #include "src/valkey_search_options.h"
 #include "vmsdk/src/command_parser.h"
@@ -323,8 +323,9 @@ absl::Status ParseVector(vmsdk::ArgsIterator &itr,
                          data_model::Index &index_proto) {
   absl::string_view algo_str;
   VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, algo_str));
-  VMSDK_ASSIGN_OR_RETURN(const indexes::VectorAlgorithm *algorithm,
-                         indexes::FindVectorAlgorithm(algo_str));
+  VMSDK_ASSIGN_OR_RETURN(
+      const indexes::VectorAlgorithm *algorithm,
+      indexes::VectorAlgorithmRegistry::Instance().Find(algo_str));
   uint32_t params_num;
   VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, params_num));
   if (params_num > static_cast<uint32_t>(itr.DistanceEnd() + 1)) {

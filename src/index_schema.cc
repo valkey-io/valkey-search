@@ -43,7 +43,7 @@
 #include "src/indexes/text.h"
 #include "src/indexes/text/language_registry.h"
 #include "src/indexes/vector_algorithm.h"
-#include "src/indexes/vector_algorithms.h"
+#include "src/indexes/vector_algorithm_registry.h"
 #include "src/indexes/vector_base.h"
 #include "src/keyspace_event_manager.h"
 #include "src/metrics.h"
@@ -189,9 +189,9 @@ absl::StatusOr<std::shared_ptr<indexes::IndexBase>> IndexFactory(
       // TODO: Create an empty index in case of an error loading the index
       // contents from RDB.
       const auto &vector_index_proto = index.vector_index();
-      VMSDK_ASSIGN_OR_RETURN(
-          const indexes::VectorAlgorithm *algorithm,
-          indexes::FindVectorAlgorithm(vector_index_proto.algorithm_case()));
+      VMSDK_ASSIGN_OR_RETURN(const indexes::VectorAlgorithm *algorithm,
+                             indexes::VectorAlgorithmRegistry::Instance().Find(
+                                 vector_index_proto.algorithm_case()));
       if (!iter.has_value()) {
         return algorithm->Create(vector_index_proto, attribute.identifier(),
                                  index_schema->GetAttributeDataType().ToProto(),

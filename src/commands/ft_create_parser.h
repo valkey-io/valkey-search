@@ -19,9 +19,6 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "src/index_schema.pb.h"
-#include "src/indexes/vector_algorithm.h"
-#include "src/indexes/vector_flat_algorithm.h"
-#include "src/indexes/vector_hnsw_algorithm.h"
 #include "vmsdk/src/module_config.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
@@ -34,17 +31,6 @@ struct FTCreateTagParameters {
   bool explicit_separator{false};
   bool case_sensitive{false};
 };
-
-// Vector parameters are defined with their algorithms
-// (src/indexes/vector_*_algorithm.h) and re-exported for existing callers.
-using indexes::FlatParameters;
-using indexes::FTCreateVectorParameters;
-using indexes::HNSWParameters;
-using indexes::kDefaultBlockSize;
-using indexes::kDefaultEFConstruction;
-using indexes::kDefaultEFRuntime;
-using indexes::kDefaultInitialCap;
-using indexes::kDefaultM;
 
 // Global text parameters (per-index) - populated in IndexSchema
 struct PerIndexTextParams {

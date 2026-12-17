@@ -64,27 +64,6 @@ target_link_libraries(vector_algorithm PUBLIC index_schema_cc_proto)
 target_link_libraries(vector_algorithm PUBLIC vmsdklib)
 target_link_libraries(vector_algorithm PUBLIC valkey_module)
 
-set(SRCS_VECTOR_HNSW
-    ${CMAKE_CURRENT_LIST_DIR}/vector_hnsw.cc
-    ${CMAKE_CURRENT_LIST_DIR}/vector_hnsw.h
-    ${CMAKE_CURRENT_LIST_DIR}/vector_hnsw_algorithm.cc
-    ${CMAKE_CURRENT_LIST_DIR}/vector_hnsw_algorithm.h)
-
-valkey_search_add_static_library(vector_hnsw "${SRCS_VECTOR_HNSW}")
-target_include_directories(vector_hnsw PUBLIC ${CMAKE_CURRENT_LIST_DIR})
-target_link_libraries(vector_hnsw PUBLIC index_base)
-target_link_libraries(vector_hnsw PUBLIC vector_base)
-target_link_libraries(vector_hnsw PUBLIC vector_type)
-target_link_libraries(vector_hnsw PUBLIC vector_algorithm)
-target_link_libraries(vector_hnsw PUBLIC attribute_data_type)
-target_link_libraries(vector_hnsw PUBLIC metrics)
-target_link_libraries(vector_hnsw PUBLIC rdb_serialization)
-target_link_libraries(vector_hnsw PUBLIC scoring)
-target_link_libraries(vector_hnsw PUBLIC string_interning)
-target_link_libraries(vector_hnsw PUBLIC hnswlib_vmsdk)
-target_link_libraries(vector_hnsw PUBLIC vmsdklib)
-target_link_libraries(vector_hnsw PUBLIC valkey_module)
-
 set(SRCS_NUMERIC ${CMAKE_CURRENT_LIST_DIR}/numeric.cc
                  ${CMAKE_CURRENT_LIST_DIR}/numeric.h)
 
@@ -120,36 +99,25 @@ target_link_libraries(tag PUBLIC vmsdklib)
 target_link_libraries(tag PUBLIC ${INDEX_SCHEMA_PROTO_LIB})
 target_link_libraries(tag PUBLIC rax_lib)
 
-set(SRCS_VECTOR_FLAT
-    ${CMAKE_CURRENT_LIST_DIR}/vector_flat.cc
-    ${CMAKE_CURRENT_LIST_DIR}/vector_flat.h
-    ${CMAKE_CURRENT_LIST_DIR}/vector_flat_algorithm.cc
-    ${CMAKE_CURRENT_LIST_DIR}/vector_flat_algorithm.h)
+# Each vector algorithm defines its library in its own fragment and appends it
+# to VECTOR_ALGORITHM_LIBRARIES. Add a fragment here to add an algorithm.
+set(VECTOR_ALGORITHM_LIBRARIES "")
+include(${CMAKE_CURRENT_LIST_DIR}/vector_hnsw.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/vector_flat.cmake)
 
-valkey_search_add_static_library(vector_flat "${SRCS_VECTOR_FLAT}")
-target_include_directories(vector_flat PUBLIC ${CMAKE_CURRENT_LIST_DIR})
-target_link_libraries(vector_flat PUBLIC index_base)
-target_link_libraries(vector_flat PUBLIC vector_base)
-target_link_libraries(vector_flat PUBLIC vector_type)
-target_link_libraries(vector_flat PUBLIC vector_algorithm)
-target_link_libraries(vector_flat PUBLIC attribute_data_type)
-target_link_libraries(vector_flat PUBLIC metrics)
-target_link_libraries(vector_flat PUBLIC rdb_serialization)
-target_link_libraries(vector_flat PUBLIC string_interning)
-target_link_libraries(vector_flat PUBLIC hnswlib_vmsdk)
-target_link_libraries(vector_flat PUBLIC vmsdklib)
-target_link_libraries(vector_flat PUBLIC valkey_module)
+set(SRCS_VECTOR_ALGORITHM_REGISTRY
+    ${CMAKE_CURRENT_LIST_DIR}/vector_algorithm_registry.cc
+    ${CMAKE_CURRENT_LIST_DIR}/vector_algorithm_registry.h)
 
-set(SRCS_VECTOR_ALGORITHMS ${CMAKE_CURRENT_LIST_DIR}/vector_algorithms.cc
-                           ${CMAKE_CURRENT_LIST_DIR}/vector_algorithms.h)
-
-valkey_search_add_static_library(vector_algorithms "${SRCS_VECTOR_ALGORITHMS}")
-target_include_directories(vector_algorithms PUBLIC ${CMAKE_CURRENT_LIST_DIR})
-target_link_libraries(vector_algorithms PUBLIC vector_algorithm)
-target_link_libraries(vector_algorithms PUBLIC vector_flat)
-target_link_libraries(vector_algorithms PUBLIC vector_hnsw)
-target_link_libraries(vector_algorithms PUBLIC index_schema_cc_proto)
-target_link_libraries(vector_algorithms PUBLIC vmsdklib)
+valkey_search_add_static_library(vector_algorithm_registry
+                                 "${SRCS_VECTOR_ALGORITHM_REGISTRY}")
+target_include_directories(vector_algorithm_registry
+                           PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(vector_algorithm_registry PUBLIC vector_algorithm)
+target_link_libraries(vector_algorithm_registry
+                      PUBLIC ${VECTOR_ALGORITHM_LIBRARIES})
+target_link_libraries(vector_algorithm_registry PUBLIC index_schema_cc_proto)
+target_link_libraries(vector_algorithm_registry PUBLIC vmsdklib)
 
 set(SRCS_TEXT ${CMAKE_CURRENT_LIST_DIR}/text/text_index.h
               ${CMAKE_CURRENT_LIST_DIR}/text/text_index.cc

@@ -37,9 +37,9 @@ vmsdk::config::Number &GetMaxDimensions();
 namespace indexes {
 
 // A vector algorithm, such as HNSW or FLAT. Each algorithm has one instance,
-// listed in VectorAlgorithms() (vector_algorithms.h). FT.CREATE, index
-// creation and RDB load reach an algorithm only through this interface; the
-// index itself is a VectorBase.
+// listed in VectorAlgorithmRegistry (vector_algorithm_registry.h). FT.CREATE,
+// index creation and RDB load reach an algorithm only through this interface;
+// the index itself is a VectorBase.
 class VectorAlgorithm {
  public:
   virtual ~VectorAlgorithm() = default;

@@ -1528,14 +1528,14 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
   }
 
   tableint addPoint(const void *data_point, labeltype label, int level) {
-    if (cur_element_count_ >= max_elements_) {
-      throw std::runtime_error(
-          "The number of elements exceeds the specified limit");
-    }
-
     tableint cur_c = 0;
     {
       std::unique_lock<std::mutex> lock_table(label_lookup_lock);
+      if (cur_element_count_ >= max_elements_) {
+        throw std::runtime_error(
+            "The number of elements exceeds the specified limit");
+      }
+
       cur_c = cur_element_count_;
       cur_element_count_++;
       label_lookup_[label] = cur_c;

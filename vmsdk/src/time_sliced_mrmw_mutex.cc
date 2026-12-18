@@ -72,7 +72,7 @@ void TimeSlicedMRMWMutex::Lock(Mode target_mode, bool& may_prolong,
   const Mode inverse_mode = GetInverseMode(target_mode);
   if (current_mode_ == target_mode) {
     if (ABSL_PREDICT_FALSE(
-            !ignore_time_quota && ignore_time_quota_count_ == 0 &&
+            !ignore_time_quota && !CanJoinActiveMode(target_mode) &&
             HasTimeQuotaExceeded() && GetWaiters(inverse_mode) > 0 &&
             (may_prolong || may_prolong_count_ == 0))) {
       SwitchWithWait(target_mode);
@@ -85,6 +85,11 @@ void TimeSlicedMRMWMutex::Lock(Mode target_mode, bool& may_prolong,
   }
   if (ABSL_PREDICT_FALSE(ignore_time_quota)) {
     ++ignore_time_quota_count_;
+    // Same-mode lockers parked on the exceeded quota before this lock was
+    // taken may now join it; see SwitchWithWait.
+    if (GetWaiters(target_mode) > 0) {
+      GetCondVar(target_mode).SignalAll();
+    }
   }
   last_lock_acquired_.Reset();
   ++active_lock_count_;
@@ -193,6 +198,12 @@ void TimeSlicedMRMWMutex::SwitchWithWait(Mode target_mode) {
         break;
       }
       continue;
+    }
+    // A quota-ignoring holder blocks the switch require_switch waits for, so
+    // join it instead. No switch happened, hence none is finalized below.
+    if (CanJoinActiveMode(target_mode)) {
+      --waiters;
+      return;
     }
     // require_switch is true indicates that SwitchWithWait was entered
     // because the active mode's quota was exceeded. In such case,

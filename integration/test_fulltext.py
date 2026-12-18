@@ -9,7 +9,7 @@ from valkeytestframework.util import waiters
 import threading
 import time
 import os
-from utils import IndexingTestHelper, compatibility_usage
+from utils import IndexingTestHelper, compatibility_usage, find_local_key
 
 """
 This file contains tests for full text search.
@@ -2930,3 +2930,28 @@ class TestFullTextCluster(ValkeySearchClusterTestCaseDebugMode):
                     f"Shard {i}: Both metrics must increment together by 1, got text={text_delta}, nonvector={nonvector_delta}"
                 shards_incremented += 1
         assert shards_incremented == 1, f"Expected exactly 1 shard to increment, got {shards_incremented}"
+
+    def test_text_fields_keep_their_meaning_after_shard_reload(self):
+        """A text predicate reaches a shard as a field mask, so every node must
+        number the text fields the same way. RDB load builds them in alias
+        order; this schema declares them in the opposite order. A field-scoped
+        query and an unscoped suffix query (only `title` has a suffix trie)
+        both send a mask that covers some of the text fields."""
+        primaries = self.get_all_primary_clients()
+        cluster = self.new_cluster_client()
+        primaries[0].execute_command(
+            "FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:",
+            "SCHEMA", "title", "TEXT", "WITHSUFFIXTRIE", "body", "TEXT")
+        key = find_local_key(primaries[1], "doc:")
+        cluster.hset(key, mapping={"title": "hello", "body": "world"})
+        IndexingTestHelper.wait_for_indexing_complete_on_all_nodes(primaries, "idx")
+
+        def search():
+            return [primaries[0].execute_command("FT.SEARCH", "idx", query, "NOCONTENT")
+                    for query in ("@title:hello", "@body:hello", "*llo")]
+
+        expected = [[1, key.encode()], [0], [1, key.encode()]]
+        assert search() == expected
+        primaries[1].execute_command("DEBUG", "RELOAD")
+        IndexingTestHelper.wait_for_indexing_complete_on_all_nodes(primaries, "idx")
+        assert search() == expected

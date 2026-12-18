@@ -14,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -262,6 +263,13 @@ absl::StatusOr<std::shared_ptr<indexes::IndexBase>> IndexFactory(
   }
 }
 
+// The order RDB saves attributes in. Create builds indexes in it too, so a text
+// index, which takes the next text field number when built, gets the same
+// number on every node.
+static bool InAliasOrder(absl::string_view a, absl::string_view b) {
+  return a < b;
+}
+
 absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
     ValkeyModuleCtx *ctx, const data_model::IndexSchema &index_schema_proto,
     vmsdk::ThreadPool *mutations_thread_pool, bool skip_attributes,
@@ -298,13 +306,24 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
       vmsdk::DestructByMainThread<IndexSchema>{});
   VMSDK_RETURN_IF_ERROR(res->Init(ctx));
   if (!skip_attributes) {
-    for (const auto &attribute : index_schema_proto.attributes()) {
+    const auto &attributes = index_schema_proto.attributes();
+    // Only text indexes depend on this order: their field numbers travel in
+    // field masks between nodes.
+    std::vector<int> by_alias(attributes.size());
+    std::iota(by_alias.begin(), by_alias.end(), 0);
+    std::stable_sort(by_alias.begin(), by_alias.end(), [&](int a, int b) {
+      return InAliasOrder(attributes[a].alias(), attributes[b].alias());
+    });
+    std::vector<std::shared_ptr<indexes::IndexBase>> indexes(attributes.size());
+    for (int i : by_alias) {
       VMSDK_ASSIGN_OR_RETURN(
-          std::shared_ptr<indexes::IndexBase> index,
-          IndexFactory(ctx, res.get(), attribute, std::nullopt));
+          indexes[i],
+          IndexFactory(ctx, res.get(), attributes[i], std::nullopt));
+    }
+    for (int i = 0; i < attributes.size(); ++i) {
       VMSDK_RETURN_IF_ERROR(res->AddIndex(
-          attribute.alias(), attribute.identifier(), index,
-          {.sortable = attribute.sortable(), .unf = attribute.unf()}));
+          attributes[i].alias(), attributes[i].identifier(), indexes[i],
+          {.sortable = attributes[i].sortable(), .unf = attributes[i].unf()}));
     }
   }
   // Compiling the FILTER resolves every @reference against the attributes, so
@@ -1453,7 +1472,7 @@ IndexSchema::GetSortedAttributes() const {
       std::reference_wrapper<const std::pair<const std::string, Attribute>>>
       sorted(attributes_.begin(), attributes_.end());
   std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
-    return a.get().first < b.get().first;
+    return InAliasOrder(a.get().first, b.get().first);
   });
   return sorted;
 }

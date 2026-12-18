@@ -30,6 +30,7 @@
 #include "third_party/hnswlib/space_l2_fp16.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/type_conversions.h"
+#include "vmsdk/src/utils.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search::indexes {
@@ -126,10 +127,9 @@ void VectorType<T>::EmitDataTypeInfo(ValkeyModuleCtx *ctx) const {
   // data_type as $7\r\nFLOAT32 rather than +FLOAT32. That is an observable
   // protocol change for every client, which is not worth one small allocation
   // on an administrative command.
-  ValkeyModule_ReplyWithSimpleString(
+  vmsdk::ReplyWithSimpleString(
       ctx, std::string(LookupKeyByValue(*kVectorDataTypeByStr,
-                                        VectorDataTypeEnumFor<T>()))
-               .c_str());
+                                        VectorDataTypeEnumFor<T>())));
 }
 
 template <typename T>

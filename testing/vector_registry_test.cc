@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -18,6 +19,7 @@
 #include "testing/common.h"
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/managed_pointers.h"
+#include "vmsdk/src/type_conversions.h"
 
 namespace valkey_search {
 
@@ -1992,6 +1994,317 @@ TEST_F(VectorRegistryTest, OnKeyDeletedCleansUpTrackedAndPendingEntries) {
   EXPECT_TRUE(registry.GetTrackedAttributes(0, pending_key->Str()).empty());
 
   VMSDK_EXPECT_OK(options::GetVectorUnshareBatchSize().SetValue(1024));
+}
+
+TEST_F(VectorRegistryTest,
+       ProcessPendingUnsharesDoesNotStarveReadyKeysBehindBusyKeys) {
+  auto &registry = VectorRegistry::Instance();
+  const auto saved_batch = options::GetVectorUnshareBatchSize().GetValue();
+  absl::Cleanup restore_batch = [saved_batch]() {
+    VMSDK_EXPECT_OK(options::GetVectorUnshareBatchSize().SetValue(saved_batch));
+  };
+  VMSDK_EXPECT_OK(options::GetVectorUnshareBatchSize().SetValue(2));
+
+  constexpr int kBusyCount = 8;
+  constexpr int kInitialReadyCount = 4;
+  constexpr int kLaterReadyCount = 2;
+
+  auto attr = StringInternStore::Intern("vec");
+  MockIndex index(2, attr->Str(), 0);
+
+  std::vector<InternedStringPtr> busy_keys;
+  std::vector<InternedStringPtr> initial_ready_keys;
+  std::vector<InternedStringPtr> later_ready_keys;
+  std::vector<indexes::VectorRecordWithSize> held;
+
+  auto register_key = [&](const std::string &name, int payload_id, bool hold) {
+    auto key = StringInternStore::Intern(name);
+    auto vec = MakeFloatVectorString({1.0f, static_cast<float>(payload_id)});
+    auto rec = registry.DedupOrConstruct(
+        key, vec.get(), data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH,
+        0, &index);
+    if (hold) {
+      held.push_back(std::move(rec));
+    }
+    return key;
+  };
+
+  for (int i = 0; i < kBusyCount; ++i) {
+    busy_keys.push_back(register_key(absl::StrCat("k_busy_", i), i, true));
+  }
+  for (int i = 0; i < kInitialReadyCount; ++i) {
+    initial_ready_keys.push_back(
+        register_key(absl::StrCat("k_ready_init_", i), 100 + i, false));
+  }
+  ASSERT_EQ(registry.GetStats().entry_cnt, kBusyCount + kInitialReadyCount);
+
+  EXPECT_CALL(*kMockValkeyModule, HashHasStringRef(testing::_, testing::_))
+      .WillRepeatedly(Return(1));
+  EXPECT_CALL(*kMockValkeyModule, HashSet(testing::_, VALKEYMODULE_HASH_NONE,
+                                          testing::_, testing::_, nullptr))
+      .Times(kInitialReadyCount + kLaterReadyCount + kBusyCount)
+      .WillRepeatedly(Return(1));
+
+  // Phase 1: Queue all 8 busy keys + 4 ready keys together. With batch_size=2,
+  // RemoveIndexKeys runs batch 1 and 5 more ProcessPendingUnshares(2) calls
+  // visit every item in pending_unshares_ regardless of SwissTable hash order.
+  std::vector<InternedStringPtr> all_keys = busy_keys;
+  all_keys.insert(all_keys.end(), initial_ready_keys.begin(),
+                  initial_ready_keys.end());
+  registry.RemoveIndexKeys(0, attr, all_keys);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_EQ(registry.ProcessPendingUnshares(2), 2);
+  }
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), kBusyCount);
+  EXPECT_EQ(registry.GetStats().entry_cnt, kBusyCount);
+  for (const auto &k : initial_ready_keys) {
+    EXPECT_TRUE(registry.GetTrackedAttributes(0, k->Str()).empty());
+  }
+  for (const auto &k : busy_keys) {
+    EXPECT_TRUE(registry.GetTrackedAttributes(0, k->Str()).contains(attr));
+  }
+
+  // Phase 2: All 8 busy keys sit in deferred_unshares_. Adding 2 new ready
+  // keys unshares both immediately in a single batch with zero stalls.
+  for (int i = 0; i < kLaterReadyCount; ++i) {
+    later_ready_keys.push_back(
+        register_key(absl::StrCat("k_ready_later_", i), 200 + i, false));
+  }
+  const auto stalled_before = registry.GetStats().unshare_stalled_batches;
+  registry.RemoveIndexKeys(0, attr, later_ready_keys);
+  EXPECT_EQ(registry.GetStats().unshare_stalled_batches, stalled_before);
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), kBusyCount);
+  EXPECT_EQ(registry.GetStats().entry_cnt, kBusyCount);
+  for (const auto &k : later_ready_keys) {
+    EXPECT_TRUE(registry.GetTrackedAttributes(0, k->Str()).empty());
+  }
+
+  // Phase 3: Release busy references and drain all 8 remaining deferred keys.
+  held.clear();
+  for (int i = 0; i < kBusyCount / 2; ++i) {
+    EXPECT_EQ(registry.ProcessPendingUnshares(2), 2);
+  }
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), 0);
+  EXPECT_EQ(registry.GetStats().entry_cnt, 0);
+  for (const auto &k : busy_keys) {
+    EXPECT_TRUE(registry.GetTrackedAttributes(0, k->Str()).empty());
+  }
+}
+
+TEST_F(VectorRegistryTest, CancelAndLifecycleClearDeferredUnshares) {
+  auto &registry = VectorRegistry::Instance();
+  const auto saved_batch = options::GetVectorUnshareBatchSize().GetValue();
+  absl::Cleanup restore_batch = [saved_batch]() {
+    VMSDK_EXPECT_OK(options::GetVectorUnshareBatchSize().SetValue(saved_batch));
+  };
+  VMSDK_EXPECT_OK(options::GetVectorUnshareBatchSize().SetValue(1));
+
+  auto attr = StringInternStore::Intern("vec");
+  MockIndex index(2, attr->Str(), 0);
+
+  auto k1 = StringInternStore::Intern("k_def_del");
+  auto v1 = MakeFloatVectorString({1.0f, 1.0f});
+  auto held1 = registry.DedupOrConstruct(
+      k1, v1.get(), data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0,
+      &index);
+  std::vector<InternedStringPtr> keys1 = {k1};
+  registry.RemoveIndexKeys(0, attr, keys1);
+  ASSERT_EQ(registry.GetPendingUnsharesCount(), 1);
+
+  // Re-queuing a deferred key keeps the two queues disjoint (count stays 1).
+  registry.RemoveIndexKeys(0, attr, keys1);
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), 1);
+
+  // Deleting the key cancels it from deferred_unshares_ too.
+  registry.OnKeyDeleted(0, k1->Str());
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), 0);
+  EXPECT_EQ(registry.GetStats().entry_cnt, 0);
+  held1.vector_record.reset();
+
+  // Verify OnSwapDB and OnFlushDB handle deferred_unshares_ cleanly.
+  auto k2 = StringInternStore::Intern("k_def_swap");
+  auto v2 = MakeFloatVectorString({2.0f, 2.0f});
+  auto held2 = registry.DedupOrConstruct(
+      k2, v2.get(), data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0,
+      &index);
+  std::vector<InternedStringPtr> keys2 = {k2};
+  registry.RemoveIndexKeys(0, attr, keys2);
+  ASSERT_EQ(registry.GetPendingUnsharesCount(), 1);
+
+  ValkeyModuleSwapDbInfo swap_info{
+      .version = 1, .dbnum_first = 0, .dbnum_second = 1};
+  registry.OnSwapDB(&swap_info);
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), 1);
+
+  ValkeyModuleFlushInfo flush_db0{.version = 1, .sync = 0, .dbnum = 0};
+  registry.OnFlushDB(&flush_db0);
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), 1);
+
+  ValkeyModuleFlushInfo flush_db1{.version = 1, .sync = 0, .dbnum = 1};
+  registry.OnFlushDB(&flush_db1);
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), 0);
+  EXPECT_EQ(registry.GetStats().entry_cnt, 0);
+  held2.vector_record.reset();
+}
+
+TEST_F(VectorRegistryTest,
+       ProcessPendingUnsharesSkipsOpenKeyWhenSharingDisabledOrBusyRefCount) {
+  auto &registry = VectorRegistry::Instance();
+  const auto saved_batch = options::GetVectorUnshareBatchSize().GetValue();
+  absl::Cleanup restore_batch = [saved_batch]() {
+    VMSDK_EXPECT_OK(options::GetVectorUnshareBatchSize().SetValue(saved_batch));
+  };
+  VMSDK_EXPECT_OK(options::GetVectorUnshareBatchSize().SetValue(10));
+
+  auto attr = StringInternStore::Intern("vec");
+  MockIndex index(2, attr->Str(), 0);
+
+  // Case 1: With vector sharing disabled and no active subscriptions,
+  // RemoveIndexKeys / ProcessPendingUnshares drain without opening keys or
+  // interning strings.
+  SetHashRegistrationSupported(registry, false);
+  auto k1 = StringInternStore::Intern("k_skip_disabled_1");
+  auto k2 = StringInternStore::Intern("k_skip_disabled_2");
+  auto v1 = MakeFloatVectorString({1.0f, 1.0f});
+  auto v2 = MakeFloatVectorString({2.0f, 2.0f});
+  registry.DedupOrConstruct(
+      k1, v1.get(), data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0,
+      &index);
+  registry.DedupOrConstruct(
+      k2, v2.get(), data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0,
+      &index);
+  const size_t interned_before = StringInternStore::Instance().UniqueStrings();
+
+  {
+    EXPECT_CALL(*kMockValkeyModule, OpenKey(testing::_, testing::_, testing::_))
+        .Times(0);
+    std::vector<InternedStringPtr> disabled_keys = {k1, k2};
+    registry.RemoveIndexKeys(0, attr, disabled_keys);
+    EXPECT_EQ(registry.GetPendingUnsharesCount(), 0);
+    EXPECT_EQ(registry.GetStats().entry_cnt, 0);
+    EXPECT_EQ(StringInternStore::Instance().UniqueStrings(), interned_before);
+    testing::Mock::VerifyAndClearExpectations(kMockValkeyModule);
+  }
+
+  // Case 2: With vector sharing enabled, RefCount() > 1 records defer before
+  // opening keys when no active subscriptions match.
+  SetHashRegistrationSupported(registry, true);
+  auto k3 = StringInternStore::Intern("k_skip_busy_1");
+  auto k4 = StringInternStore::Intern("k_skip_busy_2");
+  auto v3 = MakeFloatVectorString({3.0f, 3.0f});
+  auto v4 = MakeFloatVectorString({4.0f, 4.0f});
+  std::vector<indexes::VectorRecordWithSize> held;
+  held.push_back(registry.DedupOrConstruct(
+      k3, v3.get(), data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0,
+      &index));
+  held.push_back(registry.DedupOrConstruct(
+      k4, v4.get(), data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0,
+      &index));
+
+  {
+    EXPECT_CALL(*kMockValkeyModule, OpenKey(testing::_, testing::_, testing::_))
+        .Times(0);
+    std::vector<InternedStringPtr> busy_keys = {k3, k4};
+    registry.RemoveIndexKeys(0, attr, busy_keys);
+    EXPECT_EQ(registry.GetPendingUnsharesCount(), 2);
+    EXPECT_EQ(registry.GetStats().entry_cnt, 2);
+    EXPECT_EQ(registry.ProcessPendingUnshares(10), 2);
+    EXPECT_EQ(registry.GetPendingUnsharesCount(), 2);
+    testing::Mock::VerifyAndClearExpectations(kMockValkeyModule);
+  }
+
+  // Clean up held entries cleanly.
+  held.clear();
+  EXPECT_CALL(*kMockValkeyModule, HashHasStringRef(testing::_, testing::_))
+      .WillRepeatedly(Return(1));
+  EXPECT_CALL(*kMockValkeyModule, HashSet(testing::_, VALKEYMODULE_HASH_NONE,
+                                          testing::_, testing::_, nullptr))
+      .Times(2)
+      .WillRepeatedly(Return(1));
+  EXPECT_EQ(registry.ProcessPendingUnshares(10), 2);
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), 0);
+  EXPECT_EQ(registry.GetStats().entry_cnt, 0);
+}
+
+TEST_F(VectorRegistryTest,
+       ProcessPendingUnsharesAcrossMultipleDbsAndAttributes) {
+  auto &registry = VectorRegistry::Instance();
+  const auto saved_batch = options::GetVectorUnshareBatchSize().GetValue();
+  absl::Cleanup restore_batch = [saved_batch]() {
+    VMSDK_EXPECT_OK(options::GetVectorUnshareBatchSize().SetValue(saved_batch));
+  };
+  VMSDK_EXPECT_OK(options::GetVectorUnshareBatchSize().SetValue(1));
+
+  ON_CALL(*kMockValkeyModule, SelectDb(testing::_, testing::_))
+      .WillByDefault(Return(VALKEYMODULE_OK));
+  ON_CALL(*kMockValkeyModule, GetSelectedDb(testing::_))
+      .WillByDefault(Return(0));
+
+  auto attr_a = StringInternStore::Intern("vec_a");
+  auto attr_b = StringInternStore::Intern("vec_b");
+  MockIndex index_a(2, attr_a->Str(), 0);
+  MockIndex index_b(2, attr_b->Str(), 0);
+
+  std::vector<InternedStringPtr> db0_a, db0_b, db1_a, db1_b;
+  std::vector<indexes::VectorRecordWithSize> held;
+  auto register_held = [&](int db_num, const std::string &name, MockIndex &idx,
+                           int vec_id, std::vector<InternedStringPtr> &out) {
+    auto key = StringInternStore::Intern(name);
+    auto vec = MakeFloatVectorString({1.0f, static_cast<float>(vec_id)});
+    held.push_back(registry.DedupOrConstruct(
+        key, vec.get(), data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH,
+        db_num, &idx));
+    out.push_back(std::move(key));
+  };
+
+  for (int i = 0; i < 2; ++i) {
+    register_held(0, absl::StrCat("db0_ka_", i), index_a, 10 + i, db0_a);
+    register_held(0, absl::StrCat("db0_kb_", i), index_b, 20 + i, db0_b);
+    register_held(1, absl::StrCat("db1_ka_", i), index_a, 30 + i, db1_a);
+    register_held(1, absl::StrCat("db1_kb_", i), index_b, 40 + i, db1_b);
+  }
+  ASSERT_EQ(registry.GetStats().entry_cnt, 8);
+
+  // Queue all 8 while held, then drain pending_unshares_ into
+  // deferred_unshares_ so DB 0 and DB 1 keys sit contiguously before release.
+  registry.RemoveIndexKeys(0, attr_a, db0_a);
+  registry.RemoveIndexKeys(0, attr_b, db0_b);
+  registry.RemoveIndexKeys(1, attr_a, db1_a);
+  registry.RemoveIndexKeys(1, attr_b, db1_b);
+  ASSERT_EQ(registry.GetPendingUnsharesCount(), 8);
+  EXPECT_EQ(registry.ProcessPendingUnshares(4), 4);
+  ASSERT_EQ(registry.GetPendingUnsharesCount(), 8);
+
+  held.clear();
+  VMSDK_EXPECT_OK(options::GetVectorUnshareBatchSize().SetValue(16));
+
+  int vec_a_unshared = 0;
+  int vec_b_unshared = 0;
+  // Hoisted DB guard selects DB 1 once for the whole DB 1 run.
+  EXPECT_CALL(*kMockValkeyModule, SelectDb(testing::_, 1)).Times(1);
+  EXPECT_CALL(*kMockValkeyModule, SelectDb(testing::_, 0))
+      .Times(testing::AtMost(1));
+  EXPECT_CALL(*kMockValkeyModule, HashHasStringRef(testing::_, testing::_))
+      .WillRepeatedly(Return(1));
+  EXPECT_CALL(*kMockValkeyModule, HashSet(testing::_, VALKEYMODULE_HASH_NONE,
+                                          testing::_, testing::_, nullptr))
+      .Times(8)
+      .WillRepeatedly([&](ValkeyModuleKey *, int, ValkeyModuleString *field,
+                          ValkeyModuleString *, void *) {
+        auto field_sv = vmsdk::ToStringView(field);
+        if (field_sv == "vec_a") {
+          ++vec_a_unshared;
+        } else if (field_sv == "vec_b") {
+          ++vec_b_unshared;
+        }
+        return 1;
+      });
+
+  EXPECT_EQ(registry.ProcessPendingUnshares(16), 8);
+  EXPECT_EQ(vec_a_unshared, 4);
+  EXPECT_EQ(vec_b_unshared, 4);
+  EXPECT_EQ(registry.GetPendingUnsharesCount(), 0);
+  EXPECT_EQ(registry.GetStats().entry_cnt, 0);
 }
 
 }  // namespace valkey_search

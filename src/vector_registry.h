@@ -211,8 +211,19 @@ class VectorRegistry {
   // Maps db_num -> pending unshare keys queued for rate-limited processing.
   absl::flat_hash_map<int, vmsdk::HugeFlatHashSet<RegistryKey>>
       pending_unshares_;
+  // Maps db_num -> unshare keys deferred because they were busy/referenced
+  // during the current pass; promoted to pending_unshares_ once
+  // pending_unshares_ drains so busy keys cannot starve ready keys.
+  absl::flat_hash_map<int, vmsdk::HugeFlatHashSet<RegistryKey>>
+      deferred_unshares_;
 
-  void CancelPendingUnshare(int db_num, const RegistryKey &key);
+  bool HasPendingUnshares() const {
+    return !pending_unshares_.empty() || !deferred_unshares_.empty();
+  }
+  // Removes (db_num, key) from both pending_unshares_ and deferred_unshares_.
+  // Does not alter Valkey key sharing state; called when another path has
+  // already resolved the key (deleted, moved/unshared, or re-indexed).
+  void ErasePendingUnshare(int db_num, const RegistryKey &key);
   void AddToTrackedKeysIndex(int db_num, const RegistryKey &key);
   void RemoveFromTrackedKeysIndex(
       int db_num, const InternedStringPtr &key,
@@ -244,6 +255,10 @@ class VectorRegistry {
       const InternedStringPtr &attribute_identifier);
   void EraseTrackedRecord(int db_num, const RegistryKey &key);
   void EraseTrackedRecordsForKey(int db_num, absl::string_view key);
+  template <typename KeyRange, typename KeyExtractor>
+  void RemoveIndexKeysImpl(int db_num,
+                           const InternedStringPtr &attribute_identifier,
+                           KeyRange &&keys, KeyExtractor &&extract_key);
   // Replaces a shared string memory reference in the Valkey Hash data model
   // with an independent owned copy. Returns true when the field no longer
   // references the record: it was unshared here or already held its own copy.
@@ -252,6 +267,11 @@ class VectorRegistry {
   // the caller must then keep the record.
   bool UnshareWithValkey(ValkeyModuleKey *key_obj,
                          absl::string_view attribute_identifier,
+                         const indexes::VectorRecord &vector_record,
+                         size_t vector_size);
+  // Same as above, reusing a pre-built attribute string. Callers must already
+  // verify `hash_vector_sharing_` and `key_obj != nullptr`.
+  bool UnshareWithValkey(ValkeyModuleKey *key_obj, ValkeyModuleString *attr_str,
                          const indexes::VectorRecord &vector_record,
                          size_t vector_size);
   bool ShouldRetainMissingVector(

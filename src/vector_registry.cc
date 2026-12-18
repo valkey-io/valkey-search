@@ -7,8 +7,10 @@
 
 #include "src/vector_registry.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "absl/cleanup/cleanup.h"
@@ -74,7 +76,7 @@ indexes::VectorRecordWithSize VectorRegistry::DedupOrConstruct(
       .key = key,
       .attribute_identifier = vector_base->GetInternedAttributeIdentifier(),
   };
-  CancelPendingUnshare(db_num, search_key);
+  ErasePendingUnshare(db_num, search_key);
 
   if (!vector) {
     if (!ShouldRetainMissingVector(db_num, search_key, attribute_data_type)) {
@@ -195,22 +197,26 @@ VectorRegistry::GetTrackedAttributes(int db_num, absl::string_view key) const {
   return result;
 }
 
-void VectorRegistry::CancelPendingUnshare(int db_num, const RegistryKey &key) {
-  if (pending_unshares_.empty()) {
-    return;
-  }
-  auto db_it = pending_unshares_.find(db_num);
-  if (db_it == pending_unshares_.end()) {
-    return;
-  }
-  db_it->second.erase(key);
-  if (db_it->second.empty()) {
-    pending_unshares_.erase(db_it);
-  }
+void VectorRegistry::ErasePendingUnshare(int db_num, const RegistryKey &key) {
+  auto erase_from = [db_num, &key](auto &queue) {
+    if (queue.empty()) {
+      return;
+    }
+    auto db_it = queue.find(db_num);
+    if (db_it == queue.end()) {
+      return;
+    }
+    db_it->second.erase(key);
+    if (db_it->second.empty()) {
+      queue.erase(db_it);
+    }
+  };
+  erase_from(pending_unshares_);
+  erase_from(deferred_unshares_);
 }
 
 void VectorRegistry::EraseTrackedRecord(int db_num, const RegistryKey &key) {
-  CancelPendingUnshare(db_num, key);
+  ErasePendingUnshare(db_num, key);
   ExtractTrackedRecord(db_num, key.key, key.attribute_identifier);
 }
 
@@ -233,6 +239,47 @@ HashFieldRefState GetHashFieldRefState(ValkeyModuleKey *key_obj,
   return ValkeyModule_HashHasStringRef(key_obj, attr_str) == 1
              ? HashFieldRefState::kShared
              : HashFieldRefState::kUnshared;
+}
+
+template <typename KeyObjGetter>
+bool HasMatchingVectorIndexImpl(int db_num, absl::string_view key,
+                                const InternedStringPtr *tracked_key,
+                                const InternedStringPtr &attribute_identifier,
+                                KeyObjGetter &&get_key_obj,
+                                size_t vector_size) {
+  vmsdk::VerifyMainThread();
+  const auto subscriptions =
+      KeyspaceEventManager::Instance().GetMatchingSubscriptions(
+          key, VALKEYMODULE_NOTIFY_ALL, db_num);
+  if (subscriptions.empty()) {
+    return false;
+  }
+  for (const auto *sub : subscriptions) {
+    bool has_candidate_index = false;
+    for (const auto *index : sub->GetVectorIndexes()) {
+      if (index->GetInternedAttributeIdentifier() != attribute_identifier ||
+          index->GetVectorDataSize() != vector_size) {
+        continue;
+      }
+      if (tracked_key && !index->IsTracked(*tracked_key)) {
+        continue;
+      }
+      has_candidate_index = true;
+      break;
+    }
+    if (!has_candidate_index) {
+      continue;
+    }
+    // An empty key may be logically expired: its type is unknown, not wrong.
+    ValkeyModuleKey *key_obj = get_key_obj();
+    if (key_obj &&
+        ValkeyModule_KeyType(key_obj) != VALKEYMODULE_KEYTYPE_EMPTY &&
+        !sub->GetAttributeDataType().IsProperType(key_obj)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -342,11 +389,13 @@ void VectorRegistry::OnFlushDB(const ValkeyModuleFlushInfo *flush_info) {
     tracked_keys_by_db_.clear();
     tracked_vectors_.clear();
     pending_unshares_.clear();
+    deferred_unshares_.clear();
     return;
   }
   tracked_keys_by_db_.erase(flush_info->dbnum);
   tracked_vectors_.erase(flush_info->dbnum);
   pending_unshares_.erase(flush_info->dbnum);
+  deferred_unshares_.erase(flush_info->dbnum);
 }
 
 void VectorRegistry::OnSwapDB(const ValkeyModuleSwapDbInfo *swap_info) {
@@ -377,6 +426,7 @@ void VectorRegistry::OnSwapDB(const ValkeyModuleSwapDbInfo *swap_info) {
   swap_dbs(tracked_vectors_);
   swap_dbs(tracked_keys_by_db_);
   swap_dbs(pending_unshares_);
+  swap_dbs(deferred_unshares_);
 }
 
 bool VectorRegistry::UnshareWithValkey(
@@ -387,7 +437,14 @@ bool VectorRegistry::UnshareWithValkey(
     return false;
   }
   auto attr_str = vmsdk::MakeUniqueValkeyString(attribute_identifier);
-  switch (GetHashFieldRefState(key_obj, attr_str.get())) {
+  return UnshareWithValkey(key_obj, attr_str.get(), vector_record, vector_size);
+}
+
+bool VectorRegistry::UnshareWithValkey(
+    ValkeyModuleKey *key_obj, ValkeyModuleString *attr_str,
+    const indexes::VectorRecord &vector_record, size_t vector_size) {
+  vmsdk::VerifyMainThread();
+  switch (GetHashFieldRefState(key_obj, attr_str)) {
     case HashFieldRefState::kMissing:
       return false;
     case HashFieldRefState::kUnshared:
@@ -400,7 +457,7 @@ bool VectorRegistry::UnshareWithValkey(
       vmsdk::MakeUniqueValkeyString(absl::string_view(raw_vec, vector_size));
   // HashSet returns the number of existing fields it updated, so replacing
   // the shared field returns 1; 0 means the copy did not happen.
-  return ValkeyModule_HashSet(key_obj, VALKEYMODULE_HASH_NONE, attr_str.get(),
+  return ValkeyModule_HashSet(key_obj, VALKEYMODULE_HASH_NONE, attr_str,
                               val_str.get(), nullptr) > 0;
 }
 
@@ -457,16 +514,16 @@ void VectorRegistry::MoveKey(
         .key = src_key,
         .attribute_identifier = attr,
     };
-    CancelPendingUnshare(src_db_num, src_search_key);
+    ErasePendingUnshare(src_db_num, src_search_key);
     auto record = ExtractTrackedRecord(src_db_num, src_key, attr);
     if (!record) {
       continue;
     }
-    if (!pending_unshares_.empty()) {
+    if (HasPendingUnshares()) {
       if (!interned_dst_key) {
         interned_dst_key = StringInternStore::Intern(dst_key_view);
       }
-      CancelPendingUnshare(
+      ErasePendingUnshare(
           dst_db_num,
           RegistryKey{.key = interned_dst_key, .attribute_identifier = attr});
     }
@@ -521,101 +578,69 @@ bool VectorRegistry::HasMatchingVectorIndex(
     int db_num, absl::string_view key,
     const InternedStringPtr &attribute_identifier, ValkeyModuleKey *key_obj,
     size_t vector_size, bool require_tracked) const {
+  InternedStringPtr interned_key =
+      require_tracked ? StringInternStore::Intern(key) : InternedStringPtr{};
+  return HasMatchingVectorIndexImpl(
+      db_num, key, require_tracked ? &interned_key : nullptr,
+      attribute_identifier, [key_obj]() { return key_obj; }, vector_size);
+}
+
+template <typename KeyRange, typename KeyExtractor>
+void VectorRegistry::RemoveIndexKeysImpl(
+    int db_num, const InternedStringPtr &attribute_identifier, KeyRange &&keys,
+    KeyExtractor &&extract_key) {
   vmsdk::VerifyMainThread();
-  const auto subscriptions =
-      KeyspaceEventManager::Instance().GetMatchingSubscriptions(
-          key, VALKEYMODULE_NOTIFY_ALL, db_num);
-  InternedStringPtr interned_key;
-  if (require_tracked) {
-    interned_key = StringInternStore::Intern(key);
+  if (keys.empty()) {
+    return;
   }
-  for (const auto *sub : subscriptions) {
-    // An empty key may be logically expired: its type is unknown, not wrong.
-    if (key_obj &&
-        ValkeyModule_KeyType(key_obj) != VALKEYMODULE_KEYTYPE_EMPTY &&
-        !sub->GetAttributeDataType().IsProperType(key_obj)) {
-      continue;
-    }
-    for (const auto *index : sub->GetVectorIndexes()) {
-      if (index->GetInternedAttributeIdentifier() == attribute_identifier) {
-        if (index->GetVectorDataSize() != vector_size) {
-          continue;
-        }
-        if (require_tracked && !index->IsTracked(interned_key)) {
-          continue;
-        }
-        return true;
+  auto db_it = tracked_vectors_.find(db_num);
+  if (db_it == tracked_vectors_.end()) {
+    return;
+  }
+  const auto &db_tracked = db_it->second;
+  auto &db_pending = pending_unshares_[db_num];
+  auto def_it = deferred_unshares_.find(db_num);
+
+  for (auto &entry : keys) {
+    RegistryKey rk{
+        .key = extract_key(entry),
+        .attribute_identifier = attribute_identifier,
+    };
+    if (db_tracked.contains(rk)) {
+      if (def_it != deferred_unshares_.end()) {
+        def_it->second.erase(rk);
       }
+      db_pending.insert(std::move(rk));
     }
   }
-  return false;
+  if (def_it != deferred_unshares_.end() && def_it->second.empty()) {
+    deferred_unshares_.erase(def_it);
+  }
+
+  if (db_pending.empty()) {
+    pending_unshares_.erase(db_num);
+    return;
+  }
+  ProcessPendingUnshares(options::GetVectorUnshareBatchSize().GetValue());
 }
 
 void VectorRegistry::RemoveIndexKeys(
     int db_num, const InternedStringPtr &attribute_identifier,
     absl::Span<const InternedStringPtr> keys) {
-  vmsdk::VerifyMainThread();
-  if (keys.empty()) {
-    return;
-  }
-  auto db_it = tracked_vectors_.find(db_num);
-  if (db_it == tracked_vectors_.end()) {
-    return;
-  }
-  const auto &db_tracked = db_it->second;
-  auto &db_pending = pending_unshares_[db_num];
-
-  for (const auto &key : keys) {
-    RegistryKey rk{
-        .key = key,
-        .attribute_identifier = attribute_identifier,
-    };
-    if (db_tracked.contains(rk)) {
-      db_pending.insert(std::move(rk));
-    }
-  }
-
-  if (db_pending.empty()) {
-    pending_unshares_.erase(db_num);
-    return;
-  }
-  ProcessPendingUnshares(options::GetVectorUnshareBatchSize().GetValue());
+  auto extract = [](const InternedStringPtr &key) { return key; };
+  RemoveIndexKeysImpl(db_num, attribute_identifier, keys, extract);
 }
 
 void VectorRegistry::RemoveIndexKeys(
     int db_num, const InternedStringPtr &attribute_identifier,
     vmsdk::HugeFlatHashMap<uint64_t, InternedStringPtr> keys) {
-  vmsdk::VerifyMainThread();
-  if (keys.empty()) {
-    return;
-  }
-  auto db_it = tracked_vectors_.find(db_num);
-  if (db_it == tracked_vectors_.end()) {
-    return;
-  }
-  const auto &db_tracked = db_it->second;
-  auto &db_pending = pending_unshares_[db_num];
-
-  for (auto &[_, key] : keys) {
-    RegistryKey rk{
-        .key = std::move(key),
-        .attribute_identifier = attribute_identifier,
-    };
-    if (db_tracked.contains(rk)) {
-      db_pending.insert(std::move(rk));
-    }
-  }
-
-  if (db_pending.empty()) {
-    pending_unshares_.erase(db_num);
-    return;
-  }
-  ProcessPendingUnshares(options::GetVectorUnshareBatchSize().GetValue());
+  auto extract = [](auto &kv) { return std::move(kv.second); };
+  RemoveIndexKeysImpl(db_num, attribute_identifier, keys, extract);
 }
 
 size_t VectorRegistry::ProcessPendingUnshares(uint32_t batch_size) {
   vmsdk::VerifyMainThread();
-  if (in_process_pending_unshares_ || pending_unshares_.empty() ||
+  if (in_process_pending_unshares_ || !HasPendingUnshares() ||
       batch_size == 0) {
     return 0;
   }
@@ -623,35 +648,56 @@ size_t VectorRegistry::ProcessPendingUnshares(uint32_t batch_size) {
   auto reset_guard =
       absl::MakeCleanup([this]() { in_process_pending_unshares_ = false; });
 
-  using PendingNode = vmsdk::HugeFlatHashSet<RegistryKey>::node_type;
-  struct ExtractedPendingItem {
+  struct PendingItem {
     int db_num;
-    PendingNode node;
+    RegistryKey key;
   };
-  std::vector<ExtractedPendingItem> batch;
-  batch.reserve(batch_size);
-  for (auto db_it = pending_unshares_.begin();
-       db_it != pending_unshares_.end() && batch.size() < batch_size;) {
-    int db_num = db_it->first;
-    auto &pending_keys = db_it->second;
-    while (!pending_keys.empty() && batch.size() < batch_size) {
-      batch.push_back(ExtractedPendingItem{
-          .db_num = db_num,
-          .node = pending_keys.extract(pending_keys.begin()),
-      });
+  std::vector<PendingItem> batch;
+  batch.reserve(std::min<size_t>(batch_size, GetPendingUnsharesCount()));
+  auto extract_from_pending = [&]() {
+    for (auto db_it = pending_unshares_.begin();
+         db_it != pending_unshares_.end() && batch.size() < batch_size;) {
+      int db_num = db_it->first;
+      auto &pending_keys = db_it->second;
+      size_t batch_start = batch.size();
+      for (auto it = pending_keys.begin();
+           it != pending_keys.end() && batch.size() < batch_size;) {
+        batch.push_back(PendingItem{
+            .db_num = db_num,
+            .key = *it,
+        });
+        pending_keys.erase(it++);
+      }
+      size_t erased = batch.size() - batch_start;
+      if (pending_keys.empty()) {
+        pending_unshares_.erase(db_it++);
+      } else {
+        if (erased > 0 && pending_keys.NeedsMigration()) {
+          pending_keys.MigrateSome(
+              std::min<size_t>(erased, vmsdk::HugeMapCronMigrateBatch()));
+        }
+        ++db_it;
+      }
     }
-    if (pending_keys.empty()) {
-      pending_unshares_.erase(db_it++);
-    } else {
-      ++db_it;
-    }
+  };
+  extract_from_pending();
+  if (batch.size() < batch_size && pending_unshares_.empty() &&
+      !deferred_unshares_.empty()) {
+    // Promote globally once pending_unshares_ drains so fresh ready keys in
+    // any DB run before retrying already-deferred busy keys.
+    pending_unshares_.swap(deferred_unshares_);
+    extract_from_pending();
   }
 
   size_t processed = 0;
-  std::vector<ExtractedPendingItem> deferred_nodes;
+  std::vector<PendingItem> deferred_items;
+  std::optional<vmsdk::ValkeySelectDbGuard> db_guard;
+  int active_db = -1;
+  InternedStringPtr cached_attr;
+  vmsdk::UniqueValkeyString cached_attr_str;
   for (auto &item : batch) {
     int db_num = item.db_num;
-    const auto &rk = item.node.value();
+    const auto &rk = item.key;
     ++processed;
 
     auto tracked_db_it = tracked_vectors_.find(db_num);
@@ -662,63 +708,83 @@ size_t VectorRegistry::ProcessPendingUnshares(uint32_t batch_size) {
     if (tracked_it == tracked_db_it->second.end()) {
       continue;
     }
-    vmsdk::ValkeySelectDbGuard db_guard(ctx_.get(), db_num);
-    auto key_str = vmsdk::MakeUniqueValkeyString(rk.key->Str());
-    auto key_obj = vmsdk::MakeUniqueValkeyOpenKey(
-        ctx_.get(), key_str.get(),
-        VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_WRITE);
-    if (HasMatchingVectorIndex(db_num, rk.key->Str(), rk.attribute_identifier,
-                               key_obj.get(), tracked_it->second.size,
-                               /*require_tracked=*/true)) {
+    vmsdk::UniqueValkeyString key_str;
+    vmsdk::UniqueValkeyOpenKey key_obj;
+    bool key_opened = false;
+    auto ensure_key_open = [&]() -> ValkeyModuleKey * {
+      if (!key_opened) {
+        if (!db_guard || active_db != db_num) {
+          db_guard.reset();
+          db_guard.emplace(ctx_.get(), db_num);
+          active_db = db_num;
+        }
+        key_str = vmsdk::MakeUniqueValkeyString(rk.key->Str());
+        key_obj = vmsdk::MakeUniqueValkeyOpenKey(
+            ctx_.get(), key_str.get(),
+            VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_WRITE);
+        key_opened = true;
+      }
+      return key_obj.get();
+    };
+    if (HasMatchingVectorIndexImpl(db_num, rk.key->Str(), &rk.key,
+                                   rk.attribute_identifier, ensure_key_open,
+                                   tracked_it->second.size)) {
       continue;
     }
     if (tracked_it->second.vector_record.RefCount() > 1) {
-      deferred_nodes.push_back(std::move(item));
+      deferred_items.push_back(std::move(item));
       continue;
     }
-    // Copied so that the bytes stay alive through the unshare below, and so
-    // that nothing into tracked_vectors_ is held when the record is erased.
-    auto record = tracked_it->second;
     if (hash_vector_sharing_) {
+      // Copy before calling into Valkey so the vector bytes stay alive through
+      // UnshareWithValkey and no tracked_vectors_ iterator is held across
+      // ValkeyModule_HashSet (which can trigger synchronous keyspace hooks).
+      auto record = tracked_it->second;
+      ValkeyModuleKey *open_key = ensure_key_open();
       // A key that cannot be opened for write but can be read exists and is
       // busy: retry it in a later batch. One that cannot be read either may be
       // logically expired, like an empty key below.
-      if (!key_obj) {
+      if (!open_key) {
         if (vmsdk::MakeUniqueValkeyOpenKey(
                 ctx_.get(), key_str.get(),
                 VALKEYMODULE_OPEN_KEY_NOEFFECTS | VALKEYMODULE_READ)) {
-          deferred_nodes.push_back(std::move(item));
+          deferred_items.push_back(std::move(item));
         }
         continue;
       }
       // A key that is not visible may be logically expired and still
       // reference the record; it is erased when the key is deleted.
-      int key_type = ValkeyModule_KeyType(key_obj.get());
+      int key_type = ValkeyModule_KeyType(open_key);
       if (key_type == VALKEYMODULE_KEYTYPE_EMPTY) {
         continue;
       }
       // Likewise a field that is not visible, or a failed copy.
-      if (key_type == VALKEYMODULE_KEYTYPE_HASH &&
-          !UnshareWithValkey(key_obj.get(), rk.attribute_identifier->Str(),
-                             record.vector_record, record.size)) {
-        continue;
+      if (key_type == VALKEYMODULE_KEYTYPE_HASH) {
+        if (cached_attr != rk.attribute_identifier) {
+          cached_attr = rk.attribute_identifier;
+          cached_attr_str = vmsdk::MakeUniqueValkeyString(cached_attr->Str());
+        }
+        if (!UnshareWithValkey(open_key, cached_attr_str.get(),
+                               record.vector_record, record.size)) {
+          continue;
+        }
       }
     }
     ExtractTrackedRecord(db_num, rk.key, rk.attribute_identifier);
   }
 
-  // A batch in which every item was deferred made no progress: the busy items
-  // are retried every cron tick and may keep filling batches.
-  if (!batch.empty() && deferred_nodes.size() == batch.size()) {
+  // Park deferred items in deferred_unshares_ so ready items remaining in
+  // pending_unshares_ are processed first instead of starving behind fixed
+  // SwissTable slots.
+  if (!batch.empty() && deferred_items.size() == batch.size()) {
     ++stats_.unshare_stalled_batches;
     VMSDK_LOG_EVERY_N_SEC(WARNING, ctx_.get(), 60)
         << "Vector unshare made no progress: all " << batch.size()
         << " items in the batch are still referenced or busy, "
         << GetPendingUnsharesCount() << " other unshares wait";
   }
-  for (auto &deferred : deferred_nodes) {
-    pending_unshares_[deferred.db_num].insert_and_migrate(
-        std::move(deferred.node));
+  for (auto &deferred : deferred_items) {
+    deferred_unshares_[deferred.db_num].insert(std::move(deferred.key));
   }
 
   return processed;
@@ -730,6 +796,9 @@ size_t VectorRegistry::GetPendingUnsharesCount() const {
   for (const auto &[_, pending_keys] : pending_unshares_) {
     count += pending_keys.size();
   }
+  for (const auto &[_, deferred_keys] : deferred_unshares_) {
+    count += deferred_keys.size();
+  }
   return count;
 }
 
@@ -740,23 +809,19 @@ void VectorRegistry::OnServerCronCallback(ValkeyModuleCtx *ctx,
   // Drain every db's tables, so they finish even without traffic.
   if (vmsdk::HugeMapAdvisoryMigrationEnabled()) {
     size_t n = vmsdk::HugeMapCronMigrateBatch();
-    for (auto &[_, tracked] : tracked_vectors_) {
-      if (tracked.NeedsMigration()) {
-        tracked.MigrateSome(n);
+    auto migrate_all = [n](auto &by_db) {
+      for (auto &[_, table] : by_db) {
+        if (table.NeedsMigration()) {
+          table.MigrateSome(n);
+        }
       }
-    }
-    for (auto &[_, keys] : tracked_keys_by_db_) {
-      if (keys.NeedsMigration()) {
-        keys.MigrateSome(n);
-      }
-    }
-    for (auto &[_, pending] : pending_unshares_) {
-      if (pending.NeedsMigration()) {
-        pending.MigrateSome(n);
-      }
-    }
+    };
+    migrate_all(tracked_vectors_);
+    migrate_all(tracked_keys_by_db_);
+    migrate_all(pending_unshares_);
+    migrate_all(deferred_unshares_);
   }
-  if (pending_unshares_.empty()) {
+  if (!HasPendingUnshares()) {
     return;
   }
   ProcessPendingUnshares(options::GetVectorUnshareBatchSize().GetValue());

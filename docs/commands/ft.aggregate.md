@@ -42,7 +42,7 @@ FT.AGGREGATE <index-name> <query>
 
   `AS <alias>` renames the loaded field: it is emitted under `<alias>` in the result and is referenced as `@<alias>` by later stages. Without an `AS` clause the field is emitted under the name given in the `LOAD` clause (for a JSON attribute this requires `search.emulate-release` 1.3.0 or later; below that it is emitted under its JSON path). An alias may reuse the name of a declared attribute, in which case it hides that attribute for the remainder of the pipeline. If an `AS` alias collides with another output name in the same `LOAD` clause, the command fails; loading the same field twice without `AS` is allowed.
 
-  Honoring `AS` in the `LOAD` clause is a compatibility fix gated on `search.emulate-release` being `1.3.0` or greater; under an emulated release below that, `AS` is treated as an ordinary field name. Accepting a JSON path as `<field>` is not gated, since before it was supported such a load simply failed. See [COMPATIBILITY.md](../../COMPATIBILITY.md) for details.
+  Honoring `AS` in the `LOAD` clause is a compatibility fix gated on `search.emulate-release` being `1.3.0` or greater; under an emulated release below that, `AS` is treated as an ordinary field name. Accepting a JSON path as `<field>` is not gated, since before it was supported such a load simply failed. See [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md) for details.
 - `PARAMS <count> <name> <value> [<name> <value> ...]` (optional): `<count>` is the number of arguments that follow, i.e., twice the number of `name`/`value` pairs. `PARAMS` can be used in both the query string as well as within an expression context. See [Search - query language](../topics/search-query.md) for usage details.
 - `SCORER <scorer>` (optional): Selects the relevance scoring function used to rank text results. The only supported scorer is `BM25STD`, which is also the default.
 - `SLOP <slop>` (optional): Specifies a slop value for proximity matching of terms.
@@ -60,7 +60,7 @@ FT.AGGREGATE <index-name> <query>
 
 ### APPLY Stage
 
-The `APPLY` stage processes each record of the working set in sequence. For each record the expression is computed with output being set into the record with the provided field name. It is allowed to overwrite an existing field. The apply stage normally keeps every record. With `search.emulate-release` 1.3.0 or later, a record whose expression evaluates to _missing_ is dropped. `exists`, `concat` and `&&` don't produce missing, so `APPLY exists(@f) AS present` keeps the record. See [missing values](../topics/search-expressions.md#primary-values). An expression that fails with an error fails the command. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+The `APPLY` stage processes each record of the working set in sequence. For each record the expression is computed with output being set into the record with the provided field name. It is allowed to overwrite an existing field. The apply stage normally keeps every record. With `search.emulate-release` 1.3.0 or later, a record whose expression evaluates to _missing_ is dropped. `exists`, `concat` and `&&` don't produce missing, so `APPLY exists(@f) AS present` keeps the record. See [missing values](../topics/search-expressions.md#primary-values). An expression that fails with an error fails the command. See [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md).
 
 ### FILTER Stage
 
@@ -74,7 +74,7 @@ The `LIMIT` stage discards records from the working set based on the provided of
 
 The `SORTBY` stage reorders the records in accordance with a sort key. A sort key can be constructed using a number of expressions optionally combined with a direction. `<count>` counts the arguments that follow, including each `ASC` or `DESC`, so `SORTBY 2 @price DESC` sorts by one key.
 
-`SORTBY` keeps at most `MAX` records; without `MAX` it keeps 10. With `search.emulate-release` 1.3.0 or later, `MAX 0` is the same as omitting it, and a `LIMIT <offset> <count>` stage directly before or after the `SORTBY` raises this bound to at least `<offset>`+`<count>`, so `SORTBY 2 @price ASC LIMIT 100 10` returns records 101-110. Below 1.3.0 only `MAX` sets the bound, so a following `LIMIT` sees at most `MAX` (by default 10) records. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+`SORTBY` keeps at most `MAX` records; without `MAX` it keeps 10. With `search.emulate-release` 1.3.0 or later, `MAX 0` is the same as omitting it, and a `LIMIT <offset> <count>` stage directly before or after the `SORTBY` raises this bound to at least `<offset>`+`<count>`, so `SORTBY 2 @price ASC LIMIT 100 10` returns records 101-110. Below 1.3.0 only `MAX` sets the bound, so a following `LIMIT` sees at most `MAX` (by default 10) records. See [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md).
 
 ### GROUPBY Stage
 
@@ -93,7 +93,7 @@ With a `<count>` of 0 (`GROUPBY 0`) no fields are specified and all records go i
 
 The following reducer functions are available. SUM, AVG, STDDEV and QUANTILE convert their input to a number. A group with no numeric value gives `0` for SUM and AVG, or `nan` with `search.emulate-release` 1.3.0 or later. MIN and MAX do so only with `search.emulate-release` 1.3.0 or later: values that are not numbers are skipped, and a group with no numeric value gives `inf` for MIN and `-inf` for MAX. Below 1.3.0, MIN and MAX compare values as they are, so a `TAG` or text field gives a string, and a group with no value has no MIN or MAX entry in its output record. The other reducers operate on the values as they are.
 
-Without `AS <name>`, the reducer's output is named from the reducer and its argument. For a reducer whose argument is a single field, such as `REDUCE SUM 1 @Price`, the name is `__generated_aliassumprice` with `search.emulate-release` 1.3.0 or later: `__generated_alias` followed by the reducer name and the field name without `@`, all lowercased. Below 1.3.0 it is `SUM(@Price)`. `FIRST_VALUE` always uses the `FIRST_VALUE(<args>)` form. Use `AS` to give the output a stable name for later stages. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+Without `AS <name>`, the reducer's output is named from the reducer and its argument. For a reducer whose argument is a single field, such as `REDUCE SUM 1 @Price`, the name is `__generated_aliassumprice` with `search.emulate-release` 1.3.0 or later: `__generated_alias` followed by the reducer name and the field name without `@`, all lowercased. Below 1.3.0 it is `SUM(@Price)`. `FIRST_VALUE` always uses the `FIRST_VALUE(<args>)` form. Use `AS` to give the output a stable name for later stages. See [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md).
 
 | Syntax                        | Function                                                                                                                           |
 | :---------------------------- | :--------------------------------------------------------------------------------------------------------------------------------- |

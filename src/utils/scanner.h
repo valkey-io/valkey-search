@@ -11,8 +11,8 @@
 
 #include <cctype>
 #include <charconv>
-#include <cstdlib>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -317,8 +317,8 @@ class Scanner {
     while (first + n < last) {
       const char c = first[n];
       const char prev = n > 0 ? first[n - 1] : '\0';
-      if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' ||
-          c == '(' || c == ')' || c == '_' ||
+      if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '(' ||
+          c == ')' || c == '_' ||
           ((c == '+' || c == '-') &&
            (prev == 'e' || prev == 'E' || prev == 'p' || prev == 'P'))) {
         ++n;

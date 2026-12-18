@@ -255,8 +255,7 @@ class VectorRangePredicate : public Predicate {
   // float range (which Redis accepts, and older nodes forward unchecked), and
   // negative values (which only a hand-crafted request carries). A tiny
   // positive double may narrow to float zero, matching Redis acceptance.
-  // Comparing the bits catches NaN under -ffast-math and keeps the narrowing
-  // cast in range.
+  // Comparing the bits catches NaN and keeps the narrowing cast in range.
   float GetSearchEpsilon() const {
     constexpr double kMaxEpsilon = std::numeric_limits<float>::max();
     const double epsilon = epsilon_.value_or(0.01);

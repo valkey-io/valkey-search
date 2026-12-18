@@ -32,10 +32,7 @@ float BitsToFloat(uint32_t bits) {
 }
 }  // namespace
 
-// Hand-rolled inf/NaN checks via the raw IEEE-754 bits: the build uses
-// -ffast-math (implies -ffinite-math-only), under which the compiler assumes no
-// inf/NaN and folds std::isinf/std::isnan (and idioms like `f != f`) to a
-// constant. Inspecting the bit pattern is immune to that assumption.
+// inf/NaN checks via the raw IEEE-754 bits.
 bool IsInf(float f) {
   const uint32_t bits = FloatBits(f);
   return (bits & kExponentMask) == kExponentMask && (bits & kMantissaMask) == 0;

@@ -793,6 +793,42 @@ static vmsdk::info_field::Integer coordinator_bytes_in(
           return ValkeySearch::Instance().UsingCoordinator();
         }));
 
+// Fan-outs that took the bounded content path.
+static vmsdk::info_field::Integer bounded_content_queries(
+    "coordinator", "bounded_content_queries",
+    vmsdk::info_field::IntegerBuilder()
+        .Dev()
+        .Computed([]() -> long long {
+          return Metrics::GetStats().bounded_content_queries;
+        })
+        .VisibleIf([]() -> bool {
+          return ValkeySearch::Instance().UsingCoordinator();
+        }));
+
+// Bounded content fan-outs re-run with full content.
+static vmsdk::info_field::Integer bounded_content_restarts(
+    "coordinator", "bounded_content_restarts",
+    vmsdk::info_field::IntegerBuilder()
+        .Dev()
+        .Computed([]() -> long long {
+          return Metrics::GetStats().bounded_content_restarts;
+        })
+        .VisibleIf([]() -> bool {
+          return ValkeySearch::Instance().UsingCoordinator();
+        }));
+
+// Bounded content fan-outs that needed a restart but were out of time.
+static vmsdk::info_field::Integer bounded_content_restart_timeouts(
+    "coordinator", "bounded_content_restart_timeouts",
+    vmsdk::info_field::IntegerBuilder()
+        .Dev()
+        .Computed([]() -> long long {
+          return Metrics::GetStats().bounded_content_restart_timeouts;
+        })
+        .VisibleIf([]() -> bool {
+          return ValkeySearch::Instance().UsingCoordinator();
+        }));
+
 static vmsdk::info_field::Integer coordinator_last_time_since_healthy_metadata(
     "coordinator", "coordinator_last_time_since_healthy_metadata",
     vmsdk::info_field::IntegerBuilder()

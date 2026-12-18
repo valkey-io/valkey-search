@@ -51,6 +51,8 @@
 namespace valkey_search::coordinator {
 
 CONTROLLED_SIZE_T(ForceRemoteFailCount, 0);
+// Test only: serve searches as a shard that predates content_limit would.
+CONTROLLED_BOOLEAN(ForceIgnoreContentLimit, false);
 CONTROLLED_SIZE_T(ForceIndexNotFoundError, 0);
 CONTROLLED_BOOLEAN(ForceServerQueueDepthExceeded, false);
 
@@ -98,14 +100,20 @@ void RecordSearchMetrics(bool failure,
   }
 }
 
+// `bounded_content` is set for a request carrying content_limit, where a
+// neighbor without content was deliberately left key and score only; it is
+// marked so the coordinator can tell it from a result with empty content.
 void SerializeNeighbors(SearchIndexPartitionResponse *response,
-                        const std::vector<indexes::Neighbor> &neighbors) {
+                        const std::vector<indexes::Neighbor> &neighbors,
+                        bool bounded_content) {
   for (const auto &neighbor : neighbors) {
     auto *neighbor_proto = response->add_neighbors();
     neighbor_proto->set_key(std::move(*neighbor.external_id));
     neighbor_proto->set_score(neighbor.score);
     neighbor_proto->set_distance(neighbor.distance);
-    if (neighbor.attribute_contents) {
+    if (!neighbor.attribute_contents) {
+      neighbor_proto->set_content_omitted(bounded_content);
+    } else {
       const auto &attribute_contents = neighbor.attribute_contents.value();
       for (const auto &[identifier, record] : attribute_contents) {
         auto contents = neighbor_proto->add_attribute_contents();
@@ -172,7 +180,8 @@ class RemoteResponderSearch : public query::SearchParameters {
       RecordSearchMetrics(true, std::move(latency_sample));
       return;
     }
-    SerializeNeighbors(response, search_result.neighbors);
+    SerializeNeighbors(response, search_result.neighbors,
+                       content_limit.has_value());
     response->set_total_count(search_result.total_count);
     response->set_sortby_keyed_by_lookup_key(sortby_by_lookup_key);
     (*on_done)(grpc::Status::OK);
@@ -308,6 +317,9 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
     auto search_operation = std::make_unique<RemoteResponderSearch>();
     VMSDK_RETURN_IF_ERROR(GRPCSearchRequestToParameters(
         request, context, search_operation.get()));
+    if (ForceIgnoreContentLimit.GetValue()) {
+      search_operation->content_limit.reset();
+    }
     search_operation->multi_arm = multi_arm;
 
     // perform index consistency check (index fingerprint/version), required

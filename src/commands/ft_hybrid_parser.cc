@@ -208,11 +208,8 @@ absl::StatusOr<uint32_t> ParseBlockTokenCount(vmsdk::ArgsIterator &itr,
 // True for everything except NaN and +/-infinity, whose IEEE-754 form is the
 // only one with every exponent bit set.
 //
-// `std::isfinite` cannot be used: this project builds with `-ffast-math`,
-// which implies `-ffinite-math-only` and lets the compiler fold the call to
-// `true`. It did -- `ALPHA inf` was accepted and produced infinite scores
-// with the call in place. src/expr/value.cc and src/indexes/scoring/scorer.h
-// avoid the same trap the same way.
+// Checks the bits rather than calling `std::isfinite`, as src/expr/value.cc
+// and src/indexes/scoring/scorer.h do.
 bool IsFiniteDouble(double value) {
   static constexpr uint64_t kExponentMask = 0x7FF0000000000000ULL;
   uint64_t bits = 0;

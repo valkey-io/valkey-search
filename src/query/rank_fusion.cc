@@ -34,8 +34,7 @@ struct FusedEntry {
   const indexes::Neighbor* representative = nullptr;  // for attribute_contents
   double score = 0.0;
   // Per-arm raw scores (Neighbor::score). nullopt means "doc absent from this
-  // arm". (Using optional rather than a NaN sentinel because the build uses
-  // -ffast-math, under which NaN comparisons are undefined.)
+  // arm".
   std::vector<std::optional<double>> per_arm_score;
 };
 
@@ -133,8 +132,7 @@ std::vector<indexes::Neighbor> AssembleResult(
   // NaN scores fall through to the key, so the order stays deterministic
   // rather than merely legal.
   //
-  // IsNaN reads the IEEE bit pattern: this code is built with -ffast-math,
-  // under which std::isnan is unreliable (see scorer.h).
+  // IsNaN reads the IEEE bit pattern (see scorer.h).
   std::sort(out.begin(), out.end(),
             [](const indexes::Neighbor& a, const indexes::Neighbor& b) {
               const bool a_nan = indexes::scoring::IsNaN(a.score);

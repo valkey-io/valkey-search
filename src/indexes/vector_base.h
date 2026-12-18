@@ -296,7 +296,7 @@ struct Neighbor {
   // (e.g. a doc matched via the non-VR branch of an OR and lies outside the
   // radius). The distance field then holds a sentinel; readers gate the
   // yielded-distance field, sorting, and aggregate LOAD on this flag rather
-  // than inspecting the float, which is unreliable under -ffast-math.
+  // than inspecting the float sentinel.
   bool has_vr_distance;
   std::optional<RecordsMap> attribute_contents;
   Neighbor()
@@ -711,9 +711,9 @@ class VectorBase : public IndexBase {
 
   // Clamps a cosine distance to [0, 2]; no tolerance window, since one wide
   // enough to absorb FP noise also swallows real near-duplicates/antipodes.
-  // Non-finite values are classified from their bits (-ffast-math breaks
-  // isnan/isfinite) and reported as +inf, outside every radius; an IP -inf
-  // is kept as-is, within every radius, matching Redis.
+  // Non-finite values are classified from their bits and reported as +inf,
+  // outside every radius; an IP -inf is kept as-is, within every radius,
+  // matching Redis.
   float ClampCosineDistance(float dist) const {
     constexpr uint32_t kExponentMask = 0x7f800000u;
     constexpr uint32_t kNegativeInfinity = 0xff800000u;

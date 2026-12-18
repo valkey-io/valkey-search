@@ -3,8 +3,8 @@ Inserting a vector with NaN or Inf components into an HNSW index must not hang
 the writer thread.
 
 The HNSW greedy descent keeps moving while `d < curdist`. Every distance from a
-NaN vector is NaN, and under -ffast-math (finite-math-only) GCC on aarch64
-compiled that compare so a NaN counted as "closer". The descent then walked the
+NaN vector is NaN, and under -ffast-math (finite-math-only, since removed from
+the build) GCC on aarch64 compiled that compare so a NaN counted as "closer". The descent then walked the
 upper-level neighbours forever, holding the writer. This test inserts such
 vectors and requires the mutation queue to drain.
 """

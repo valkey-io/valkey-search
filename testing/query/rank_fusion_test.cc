@@ -471,11 +471,7 @@ TEST_F(FunctionTest, NanScoreRanksLastAndLeavesTheRestOrdered) {
                   N("doc:4", 2.0f));
   std::vector<ArmInput> arms;
   arms.push_back({.neighbors = &arm0, .window = 0});
-  // doc:2 scores NaN. FuncDiv produces it two ways for 0/0: the current path
-  // divides at runtime, and the emulate-release path returns std::nan("")
-  // outright (src/expr/value.cc:559-567). This mirrors the latter, because a
-  // literal `a / a` here is folded to 1.0 under -ffast-math before it can
-  // become a NaN at all.
+  // doc:2 scores NaN: the score function returns std::nan("") for a zero arm.
   auto fused =
       Function(std::move(arms),
                [](const std::vector<std::optional<double>>& s) -> double {
@@ -498,11 +494,7 @@ TEST_F(FunctionTest, NanScoreRanksLastAndLeavesTheRestOrdered) {
 //
 // CAVEAT: this pins that behaviour, it does not guard the fix. It passes
 // against the previous comparator too, even at this size, which was chosen to
-// push std::sort off its short-run insertion path. That comparator opened with
-// `a.score != b.score`, which for two NaNs should be true and leave them
-// arbitrarily ordered -- but -ffast-math implies -ffinite-math-only, under
-// which the compiler may fold `x != x` to false, so it fell through to the
-// same key tie-break and produced the same order. The regression guard is
+// push std::sort off its short-run insertion path. The regression guard is
 // NanScoreRanksLastAndLeavesTheRestOrdered above, which does fail without the
 // fix.
 TEST_F(FunctionTest, SeveralNanScoresStayOrderedByKey) {

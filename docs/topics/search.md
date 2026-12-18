@@ -9,7 +9,7 @@ latency and high QPS, capable of handling billions of vectors with over 99% reca
 support for hybrid / pure non vector workloads including Numeric, Tag, and Full-text searches.
 
 Valkey-Search allows users to create indexes and perform searches, incorporating complex filters.
-Users can index data using either **[Valkey Hash](hashes.md)** or **[Valkey-JSON](valkey-json.md)** data types.
+Users can index data using either **[Valkey Hash](https://valkey.io/topics/hashes/)** or **[Valkey-JSON](https://valkey.io/topics/valkey-json/)** data types.
 The vector queries support Approximate Nearest Neighbor (ANN) search with HNSW and exact matching using K-Nearest Neighbors (KNN).
 
 ## Use-Cases Where **Valkey-Search** Shines

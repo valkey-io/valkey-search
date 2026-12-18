@@ -380,6 +380,7 @@ ConstructWithCursorParser() {
       });
 }
 
+// FindParam in ft_aggregate.cc skips these clauses by arity; keep it in step.
 vmsdk::KeyValueParser<AggregateParameters> CreateAggregateParser() {
   vmsdk::KeyValueParser<AggregateParameters> parser;
   parser.AddParamParser(kDialectParam,

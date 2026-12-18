@@ -61,7 +61,9 @@ jobs:
         id: build-comp-db
         run: |
           echo "Building CompDB"
-          docker run --rm --privileged -v "$(pwd):/workspace" --user "ubuntu:ubuntu" -e COMPDB_NO_HOST_REMAP=1 presubmit-image bash -c "sudo su ubuntu && export USERNAME='ubuntu' && sudo chown -R ubuntu:ubuntu /workspace && export HOME='/home/ubuntu'  && export USERNAME='ubuntu' && ci/refresh_comp_db.sh "
+          # Configure the opt-in benchmark targets too, so a changed benchmark
+          # source has a compile command for the clang-tidy step below.
+          docker run --rm --privileged -v "$(pwd):/workspace" --user "ubuntu:ubuntu" -e COMPDB_NO_HOST_REMAP=1 -e CMAKE_EXTRA_ARGS=-DBUILD_BENCHMARKS=ON presubmit-image bash -c "sudo su ubuntu && export USERNAME='ubuntu' && sudo chown -R ubuntu:ubuntu /workspace && export HOME='/home/ubuntu'  && export USERNAME='ubuntu' && ci/refresh_comp_db.sh "
 
       - name: Find and process modified files
         run: |

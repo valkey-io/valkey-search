@@ -2,7 +2,8 @@
 
 BUILD_CONFIG=release
 RUN_CMAKE="no"
-ROOT_DIR=$(readlink -f $(dirname $0))
+ROOT_DIR=$(readlink -f "$(dirname "$0")")
+VERBOSE="no"
 VERBOSE_ARGS=""
 CMAKE_TARGET=""
 CMAKE_EXTRA_ARGS="${CMAKE_EXTRA_ARGS:-}"
@@ -12,6 +13,7 @@ RUN_BUILD="yes"
 DUMP_TEST_ERRORS_STDOUT="no"
 INTEGRATION_TEST="no"
 SAN_BUILD="no"
+COVERAGE_BUILD="no"
 USE_SYSTEM_MODULES="auto"
 ARGV=$@
 EXIT_CODE=0
@@ -40,6 +42,7 @@ Usage: build.sh [options...]
     --no-system-modules               Disable system dependencies and force building from submodules.
     --asan                            Build with address sanitizer enabled.
     --tsan                            Build with thread sanitizer enabled.
+    --coverage                        Build with code coverage instrumentation enabled.
     --retries=N                       Attempt to run integration tests N times. Default is 1.
     --jobs=N                          Limit the build workers to N. Default: use all available cores.
 
@@ -84,7 +87,11 @@ while [ $# -gt 0 ]; do
     --clean)
         shift || true
         CMAKE_TARGET="clean"
-        echo "Will run 'make clean'"
+        if [[ "${CMAKE_GENERATOR}" == "Ninja" ]]; then
+            echo "Will run 'ninja clean'"
+        else
+            echo "Will run 'make clean'"
+        fi
         ;;
     --debug)
         shift || true
@@ -189,13 +196,34 @@ while [ $# -gt 0 ]; do
         shift || true
         echo "Using extra cmake arguments: ${CMAKE_EXTRA_ARGS}"
         ;;
+    --coverage)
+        CMAKE_EXTRA_ARGS="${CMAKE_EXTRA_ARGS} -DENABLE_COVERAGE=ON"
+        COVERAGE_BUILD="yes"
+        shift || true
+        echo "Using extra cmake arguments: ${CMAKE_EXTRA_ARGS}"
+        ;;
     --jobs=*)
-        JOBS=${1#*=}
+        JOBS="${1#*=}"
+        if [[ -z "${JOBS}" ]]; then
+            echo "Error: --jobs requires a value" >&2
+            print_usage
+            exit 1
+        fi
+        shift || true
+        ;;
+    --jobs)
+        if [[ -z "${2:-}" || "$2" =~ ^- ]]; then
+            echo "Error: --jobs requires a value" >&2
+            print_usage
+            exit 1
+        fi
+        shift
+        JOBS="$1"
         shift || true
         ;;
     --verbose | -v)
         shift || true
-        VERBOSE_ARGS="-v"
+        VERBOSE="yes"
         echo "Verbose build: true"
         ;;
     --test-verbose)
@@ -214,6 +242,10 @@ while [ $# -gt 0 ]; do
         ;;
     esac
 done
+
+if [[ "${COVERAGE_BUILD}" == "yes" ]]; then
+    export CC=gcc CXX=g++
+fi
 
 if [[ "${USE_SYSTEM_MODULES}" != "no" ]]; then
     san_suffix=""
@@ -241,12 +273,13 @@ elif [[ "${SAN_BUILD}" == "thread" ]]; then
     export TSAN_BUILD=1
 fi
 export ROOT_DIR
+export BUILD_DIR_SUFFIX
 . "${ROOT_DIR}/scripts/common.rc"
 
 if [[ "${CMAKE_GENERATOR}" == "Ninja" ]]; then
   BUILD_TOOL="ninja"
 else
-  BUILD_TOOL="make -j$(num_proc)"
+  BUILD_TOOL="make"
 fi
 
 function determine_ninja() {
@@ -443,24 +476,20 @@ function build_icu_if_needed() {
 function configure() {
     printf "${BOLD_PINK}Running cmake...${RESET}\n"
     printf "Generating ${GREEN}${CMAKE_GENERATOR}${RESET} build files\n"
-    mkdir -p ${BUILD_DIR}
-    cd $_
+    mkdir -p "${BUILD_DIR}"
+    cd "${BUILD_DIR}"
     local BUILD_TYPE=$(capitalize_string ${BUILD_CONFIG})
     rm -f CMakeCache.txt
     printf "Running: cmake .. -DCMAKE_BUILD_TYPE=${BUILD_TYPE} -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_UNIT_TESTS=ON -Wno-dev -G"${CMAKE_GENERATOR}" ${CMAKE_EXTRA_ARGS}\n"
     cmake .. -DCMAKE_BUILD_TYPE=${BUILD_TYPE} -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_UNIT_TESTS=ON -Wno-dev -G"${CMAKE_GENERATOR}" ${CMAKE_EXTRA_ARGS}
-    cd ${ROOT_DIR}
+    cd "${ROOT_DIR}"
 }
 
 function build() {
     printf "${BOLD_PINK}Building${RESET}\n"
     if [ -d "${BUILD_DIR}" ]; then
         cd "${BUILD_DIR}"
-        if [ -z "${JOBS}" ]; then
-            ${BUILD_TOOL} ${VERBOSE_ARGS} ${CMAKE_TARGET}
-        else
-            ${BUILD_TOOL} -j ${JOBS} ${VERBOSE_ARGS} ${CMAKE_TARGET}
-        fi
+        ${BUILD_TOOL} -j "${JOBS:-$(num_proc)}" ${VERBOSE_ARGS} ${CMAKE_TARGET}
         cd "${ROOT_DIR}"
 
         printf "\n${GREEN}Build Successful!${RESET}\n\n"
@@ -493,7 +522,12 @@ function check_and_clean_on_branch_change() {
         rm -f "${BUILD_DIR}"/src/*.pb.* 2>/dev/null || true
     fi
     mkdir -p "${BUILD_DIR}"
-    echo "${current_branch}" > "${branch_stamp}"
+    local tmp_stamp
+    tmp_stamp=$(mktemp "${branch_stamp}.XXXXXX")
+    if ! printf '%s\n' "${current_branch}" > "${tmp_stamp}" || ! mv -f "${tmp_stamp}" "${branch_stamp}"; then
+        rm -f "${tmp_stamp}"
+        return 1
+    fi
 }
 
 # If any of the CMake files is newer than our "build.ninja" file, force "cmake" before building
@@ -535,9 +569,15 @@ cleanup() {
 if [[ "${CMAKE_GENERATOR}" == "Ninja" ]]; then
   # Using Ninja (the default)
   BUILD_TOOL=$(determine_ninja)
+  if [[ "${VERBOSE}" == "yes" ]]; then
+    VERBOSE_ARGS="-v"
+  fi
 else
   # Using Makefile
-  BUILD_TOOL="make -j$(num_proc)"
+  BUILD_TOOL="make"
+  if [[ "${VERBOSE}" == "yes" ]]; then
+    VERBOSE_ARGS="VERBOSE=1"
+  fi
 fi
 
 # Ensure cleanup runs on exit
@@ -557,8 +597,14 @@ if [[ "${SAN_BUILD}" != "no" ]]; then
         BUILD_DIR=${BUILD_DIR}-tsan
     fi
 fi
+if [[ "${COVERAGE_BUILD}" == "yes" ]]; then
+    printf "${BOLD_PINK}coverage build is enabled${RESET}\n"
+    BUILD_DIR=${BUILD_DIR}-coverage
+fi
 
-check_and_clean_on_branch_change
+if [[ "${RUN_BUILD}" == "yes" ]]; then
+    check_and_clean_on_branch_change
+fi
 
 printf "Checking if configure is required..."
 

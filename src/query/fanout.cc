@@ -9,6 +9,7 @@
 
 #include <netinet/in.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +23,8 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -36,6 +39,8 @@
 #include "src/index_schema.h"
 #include "src/indexes/scoring/scorer.h"
 #include "src/indexes/vector_base.h"
+#include "src/metrics.h"
+#include "src/query/fanout_content_bounding.h"
 #include "src/query/multi_search.h"
 #include "src/query/search.h"
 #include "src/utils/string_interning.h"
@@ -71,6 +76,20 @@ struct NeighborComparator {
     return a.external_id->Str() > b.external_id->Str();
   }
 };
+
+namespace {
+
+// Removes the neighbors without content from position `first` on.
+void DropKeyOnlyFrom(std::vector<indexes::Neighbor> &neighbors, size_t first) {
+  first = std::min(first, neighbors.size());
+  neighbors.erase(std::remove_if(neighbors.begin() + first, neighbors.end(),
+                                 [](const indexes::Neighbor &neighbor) {
+                                   return !neighbor.attribute_contents;
+                                 }),
+                  neighbors.end());
+}
+
+}  // namespace
 
 // SearchPartitionResultsTracker is a thread-safe class that tracks the results
 // of a query fanout. It aggregates the results from multiple nodes and returns
@@ -109,6 +128,20 @@ struct SearchPartitionResultsTracker {
   std::shared_ptr<query::MultiSearchTracker> meta_tracker_;
   size_t arm_index_{0};
 
+  // Records the replies' content sizes and where the winners came from, if
+  // this query is sampled for bounded content planning
+  // (fanout_content_bounding.h).
+  std::shared_ptr<const FanoutSampler> sampler;
+  // For a sampled query: the target index of each remote address and of the
+  // local shard, and the target each merged result came from.
+  absl::flat_hash_map<std::string, size_t> target_of_address;
+  size_t local_target{SIZE_MAX};
+  absl::flat_hash_map<std::string, size_t> origin ABSL_GUARDED_BY(mutex);
+  // Round 1 of a bounded content fan-out: the shards were bounded to content
+  // for their first results, and the merge settles whether to restart
+  // (SettleBoundedRoundOne).
+  bool bounded_round_one{false};
+
   SearchPartitionResultsTracker(int outstanding_requests, int k,
                                 std::unique_ptr<SearchParameters> parameters)
       : outstanding_requests(outstanding_requests),
@@ -143,6 +176,14 @@ struct SearchPartitionResultsTracker {
     absl::MutexLock lock(&mutex);
     accumulated_total_count.fetch_add(response.total_count(),
                                       std::memory_order_relaxed);
+    size_t target = SIZE_MAX;
+    if (sampler) {
+      sampler->RecordReply(response);
+      if (auto it = target_of_address.find(address);
+          it != target_of_address.end()) {
+        target = it->second;
+      }
+    }
     std::optional<std::string> refile_to;
     if (!response.sortby_keyed_by_lookup_key()) {
       refile_to = OldShardSortByRefileKey(*parameters);
@@ -150,20 +191,28 @@ struct SearchPartitionResultsTracker {
     while (response.neighbors_size() > 0) {
       auto neighbor_entry = std::unique_ptr<coordinator::NeighborEntry>(
           response.mutable_neighbors()->ReleaseLast());
-      RecordsMap attribute_contents;
-      for (const auto &attribute_content :
-           neighbor_entry->attribute_contents()) {
-        auto identifier =
-            vmsdk::MakeUniqueValkeyString(attribute_content.identifier());
-        auto identifier_view = vmsdk::ToStringView(identifier.get());
-        attribute_contents.emplace(
-            identifier_view, RecordsMapValue(std::move(identifier),
-                                             vmsdk::MakeUniqueValkeyString(
-                                                 attribute_content.content())));
+      // A result past the request's content_limit comes as key and score
+      // only (bounded content fan-out): it has no attribute_contents at all.
+      std::optional<RecordsMap> attribute_contents;
+      if (!neighbor_entry->content_omitted()) {
+        auto &contents = attribute_contents.emplace();
+        for (const auto &attribute_content :
+             neighbor_entry->attribute_contents()) {
+          auto identifier =
+              vmsdk::MakeUniqueValkeyString(attribute_content.identifier());
+          auto identifier_view = vmsdk::ToStringView(identifier.get());
+          contents.emplace(identifier_view,
+                           RecordsMapValue(std::move(identifier),
+                                           vmsdk::MakeUniqueValkeyString(
+                                               attribute_content.content())));
+        }
+        if (refile_to.has_value()) {
+          RefileAliasSortByValue(contents, *refile_to,
+                                 parameters->sortby_parameter->field);
+        }
       }
-      if (refile_to.has_value()) {
-        RefileAliasSortByValue(attribute_contents, *refile_to,
-                               parameters->sortby_parameter->field);
+      if (target != SIZE_MAX) {
+        origin.emplace(neighbor_entry->key(), target);
       }
       indexes::Neighbor neighbor{
           StringInternStore::Intern(neighbor_entry->key()),
@@ -185,9 +234,13 @@ struct SearchPartitionResultsTracker {
     }
   }
 
+  // The local shard's results.
   void AddResults(std::vector<indexes::Neighbor> &neighbors) {
     absl::MutexLock lock(&mutex);
     for (auto &neighbor : neighbors) {
+      if (sampler && local_target != SIZE_MAX) {
+        origin.emplace(neighbor.external_id->Str(), local_target);
+      }
       AddResult(neighbor);
     }
   }
@@ -209,6 +262,65 @@ struct SearchPartitionResultsTracker {
       results.emplace(std::move(neighbor));
       results.pop();
     }
+  }
+
+  // Counts the merged results the command needs by the target that returned
+  // them, for the sampled query's winner load.
+  void RecordWinners() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+    const auto *command = parameters->bounded_content();
+    if (command == nullptr) {
+      return;
+    }
+    const auto &result = parameters->search_result;
+    const size_t needed =
+        std::min(command->ContentNeededEnd(result), result.neighbors.size());
+    absl::InlinedVector<size_t, 16> winners(sampler->target_count(), 0);
+    for (size_t i = 0; i < needed; ++i) {
+      auto it = origin.find(result.neighbors[i].external_id->Str());
+      if (it != origin.end() && it->second < winners.size()) {
+        ++winners[it->second];
+      }
+    }
+    sampler->RecordWinners(winners, options::GetFanoutContentRefetchRatio());
+  }
+
+  // Settles a bounded round 1 from its merged, ranked result. Returns true
+  // when a result the command needs came without content and there is time
+  // to restart the query with full content. Otherwise the query completes
+  // from round 1, its key-only results dropped (they matched, so they stay
+  // counted): past what the reply needs when it is covered; from the first
+  // missing one on when out of time.
+  bool SettleBoundedRoundOne() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+    auto &result = parameters->search_result;
+    auto &neighbors = result.neighbors;
+    const size_t needed =
+        std::min(parameters->bounded_content()->ContentNeededEnd(result),
+                 neighbors.size());
+    if (std::all_of(neighbors.begin(), neighbors.begin() + needed,
+                    [](const indexes::Neighbor &neighbor) {
+                      return neighbor.attribute_contents.has_value();
+                    })) {
+      DropKeyOnlyFrom(neighbors, needed);
+      return false;
+    }
+    auto &stats = Metrics::GetStats();
+    // Checked now: polling would not reach the deadline at a checkpoint
+    // reached once per query.
+    if (parameters->cancellation_token.IsCancelledNow()) {
+      ++stats.bounded_content_restart_timeouts;
+      // A partial reply of the results ranked ahead of the first one missing
+      // content: lower-ranked results must not take the missing one's place.
+      neighbors.erase(std::find_if(neighbors.begin(), neighbors.end(),
+                                   [](const indexes::Neighbor &neighbor) {
+                                     return !neighbor.attribute_contents;
+                                   }),
+                      neighbors.end());
+      return false;
+    }
+    ++stats.bounded_content_restarts;
+    // Its neighbors may refer into round 1's local search.
+    result = SearchResult();
+    return true;
   }
 
   ~SearchPartitionResultsTracker() {
@@ -243,10 +355,29 @@ struct SearchPartitionResultsTracker {
       // neighbors based on the content if sorting is required.
       // SearchResult construction automatically applies trimming based on LIMIT
       // offset count IF the command allows it (ie - it does not require
-      // complete results).
-      parameters->search_result = SearchResult(
-          accumulated_total_count, std::move(neighbors), *parameters, true);
+      // complete results). A bounded round 1 keeps the offset: the results
+      // it skips must carry content too, and a sampled query counts them.
+      parameters->search_result =
+          SearchResult(accumulated_total_count, std::move(neighbors),
+                       *parameters, !bounded_round_one && !sampler);
       status = absl::OkStatus();
+      if (sampler) {
+        RecordWinners();
+      }
+      if (bounded_round_one && SettleBoundedRoundOne()) {
+        // Restarted: the query completes from the restart, not from here.
+        auto self = std::move(parameters);
+        lock_holder.reset();
+        vmsdk::RunByMain([self = std::move(self)]() mutable {
+          const auto *command = self->bounded_content();
+          command->RestartWithFullContent(std::move(self));
+        });
+        return;
+      }
+      if (bounded_round_one || sampler) {
+        // Kept whole to be inspected: now the shape the reply path expects.
+        parameters->search_result.ApplyOffset(*parameters);
+      }
     }
     parameters->search_result.status = status;
     // Silent mode: hand this arm's merged result to the meta-tracker rather
@@ -373,14 +504,23 @@ absl::Status PerformSearchFanoutAsync(
     std::vector<vmsdk::cluster_map::NodeInfo> &search_targets,
     coordinator::ClientPool *coordinator_client_pool,
     std::unique_ptr<SearchParameters> parameters,
-    vmsdk::ThreadPool *thread_pool) {
+    vmsdk::ThreadPool *thread_pool, ContentBounding bounding) {
   // Queue depth admission check is in commands.cc (before BlockedClient
   // creation) so that returning an error doesn't crash the blocked client.
+  auto content = bounding == ContentBounding::kAllowed
+                     ? DecideFanoutContent(*parameters, search_targets)
+                     : FanoutContentDecision{};
   auto request = coordinator::ParametersToGRPCSearchRequest(*parameters);
   uint64_t index_size = parameters->index_schema->GetDbKeyInfoSize();
   uint32_t min_index_size =
       options::GetFanoutUniformityMinIndexSize().GetValue();
-  if (parameters->IsNonVectorQuery()) {
+  if (content.plan) {
+    // Bounded round 1: K candidates from every shard, content for the first
+    // E_i of them (set per target below).
+    ++Metrics::GetStats().bounded_content_queries;
+    request->mutable_limit()->set_first_index(0);
+    request->mutable_limit()->set_number(content.plan->candidate_limit);
+  } else if (parameters->IsNonVectorQuery()) {
     // For non-vector queries, we optimize network traffic by reducing the
     // per-shard fetch limit. Instead of fetching K from every shard, we
     // calculate a limit based on the distribution profile to cover (offset +
@@ -426,12 +566,36 @@ absl::Status PerformSearchFanoutAsync(
   }
   auto tracker = std::make_shared<SearchPartitionResultsTracker>(
       search_targets.size(), parameters->k, std::move(parameters));
+  tracker->sampler = std::move(content.sampler);
+  if (tracker->sampler) {
+    for (size_t i = 0; i < search_targets.size(); ++i) {
+      const auto &node = search_targets[i];
+      if (node.is_local) {
+        tracker->local_target = i;
+      } else {
+        tracker->target_of_address[coordinator::FormatAddressWithPort(
+            node.socket_address.primary_endpoint,
+            coordinator::GetCoordinatorPort(node.socket_address.port))] = i;
+      }
+    }
+  }
+  tracker->bounded_round_one = content.plan.has_value();
+  // The content limit for target `i`, when round 1 is bounded.
+  auto content_limit_of = [&](size_t i) -> std::optional<uint64_t> {
+    if (!content.plan) {
+      return std::nullopt;
+    }
+    return content.plan->content_limits[i];
+  };
+  std::optional<uint64_t> local_content_limit;
   bool has_local_target = false;
-  for (auto &node : search_targets) {
+  for (size_t i = 0; i < search_targets.size(); ++i) {
+    const auto &node = search_targets[i];
     if (node.is_local) {
       // Defer the local target enqueue, since it will own the parameters from
       // then on.
       has_local_target = true;
+      local_content_limit = content_limit_of(i);
       continue;
     }
     auto request_copy =
@@ -444,6 +608,9 @@ absl::Status PerformSearchFanoutAsync(
     } else if (node.shard != nullptr) {
       // avoid accessing node.shard if it is not valid in unit tests
       request_copy->set_slot_fingerprint(node.shard->slots_fingerprint);
+    }
+    if (auto limit = content_limit_of(i)) {
+      request_copy->set_content_limit(*limit);
     }
 
     // At 30 requests, it takes ~600 micros to enqueue all the requests.
@@ -467,6 +634,7 @@ absl::Status PerformSearchFanoutAsync(
     auto local_parameters = std::make_unique<LocalResponderSearch>();
     VMSDK_RETURN_IF_ERROR(coordinator::GRPCSearchRequestToParameters(
         *request, nullptr, local_parameters.get()));
+    local_parameters->content_limit = local_content_limit;
     local_parameters->tracker = tracker;
     VMSDK_RETURN_IF_ERROR(query::SearchAsync(std::move(local_parameters),
                                              thread_pool, SearchMode::kLocal))

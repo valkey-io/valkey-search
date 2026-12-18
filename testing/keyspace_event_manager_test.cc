@@ -36,7 +36,7 @@ using testing::ReturnRef;
 struct KeyspaceEventSubscriptionTestCase {
   std::string subscription_id;
   std::vector<std::string> key_prefixes_to_subscribe;
-  int types_to_subscribe;
+  int types_to_subscribe{0};
   absl::optional<int> expected_type_subscriptions;
 };
 

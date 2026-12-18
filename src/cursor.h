@@ -126,7 +126,7 @@ class CursorTable {
   // The cursors of one database, by index name. Held by pointer so that
   // SwapDb only has to exchange two pointers and the database numbers.
   struct DbCursors {
-    int db_num;
+    int db_num{0};
     absl::flat_hash_map<std::string, absl::flat_hash_set<uint64_t>> by_index;
   };
   struct Entry {

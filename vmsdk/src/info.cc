@@ -68,7 +68,7 @@ Base::Base(absl::string_view section, absl::string_view name, Flags flags,
 }
 
 Base::~Base() {
-  vmsdk::VerifyMainThread();
+  CHECK(doing_startup || IsMainThread());
 
   SectionMap& section_map = GetSectionMap();
   if (!section_map.contains(section_)) {

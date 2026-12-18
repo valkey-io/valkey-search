@@ -60,14 +60,16 @@ set(VMSDKLIB_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/status/status_builder.h
     ${CMAKE_CURRENT_LIST_DIR}/status/status_macros.h)
 
-valkey_search_add_static_library(vmsdklib "${VMSDKLIB_SRCS}")
+vmsdk_add_static_library(vmsdklib "${VMSDKLIB_SRCS}")
 target_include_directories(vmsdklib PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_include_directories(vmsdklib PUBLIC ${CMAKE_CURRENT_LIST_DIR}/status)
-target_link_libraries(vmsdklib INTERFACE hdrhistogram_c)
+if(_vmsdk_in_valkey_search)
+  target_link_libraries(vmsdklib INTERFACE hdrhistogram_c)
 
-if(APPLE)
-  target_link_libraries(vmsdklib PUBLIC absl::core_headers absl::base
-                                        absl::any_invocable)
-else()
-  target_link_libraries(vmsdklib PUBLIC ${GRPC_LIB})
+  if(APPLE)
+    target_link_libraries(vmsdklib PUBLIC absl::core_headers absl::base
+                                          absl::any_invocable)
+  else()
+    target_link_libraries(vmsdklib PUBLIC ${GRPC_LIB})
+  endif()
 endif()

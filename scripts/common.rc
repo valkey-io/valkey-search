@@ -75,21 +75,247 @@ function findup() {
 PYTHON_PATH="${PYTHON_PATH:=}"
 _WORKSPACE_HOME=$(findup QUICK_START.md)
 export MODULE_ROOT=${_WORKSPACE_HOME}
-_THIRD_PARTY_COMPONENTS_BUILD_DIR=${_WORKSPACE_HOME}/.build-release
+_THIRD_PARTY_COMPONENTS_BUILD_DIR=${_WORKSPACE_HOME}/.build-release${BUILD_DIR_SUFFIX:-}
+
+# Split a sanitizer options string into tokens matching sanitizer_flag_parser.cpp:
+# separators are ':', ',', space, tab, CR, LF, and quotes only open a quoted
+# value when they appear immediately after '='.
+function _tokenize_sanitizer_var() {
+  local var="$1"
+  local val="$2"
+  _SAN_TOKENS=()
+  [ -n "${val}" ] || return 0
+  local i=0 len=${#val} ch quote tok
+  while [ "${i}" -lt "${len}" ]; do
+    while [ "${i}" -lt "${len}" ]; do
+      ch="${val:i:1}"
+      if [[ "${ch}" == [$' ,:\t\n\r'] ]]; then
+        i=$((i + 1))
+      else
+        break
+      fi
+    done
+    [ "${i}" -lt "${len}" ] || break
+    tok=""
+    while [ "${i}" -lt "${len}" ]; do
+      ch="${val:i:1}"
+      if [ "${ch}" = "=" ] || [[ "${ch}" == [$' ,:\t\n\r'] ]]; then
+        break
+      fi
+      tok+="${ch}"
+      i=$((i + 1))
+    done
+    if [ "${i}" -lt "${len}" ] && [ "${val:i:1}" = "=" ]; then
+      tok+="="
+      i=$((i + 1))
+      if [ "${i}" -lt "${len}" ] && { [ "${val:i:1}" = '"' ] || [ "${val:i:1}" = "'" ]; }; then
+        quote="${val:i:1}"
+        tok+="${quote}"
+        i=$((i + 1))
+        while [ "${i}" -lt "${len}" ] && [ "${val:i:1}" != "${quote}" ]; do
+          tok+="${val:i:1}"
+          i=$((i + 1))
+        done
+        if [ "${i}" -ge "${len}" ]; then
+          printf "ERROR: %s contains an unterminated quote.\n" "${var}" >&2
+          return 1
+        fi
+        tok+="${quote}"
+        i=$((i + 1))
+      else
+        while [ "${i}" -lt "${len}" ]; do
+          ch="${val:i:1}"
+          if [[ "${ch}" == [$' ,:\t\n\r'] ]]; then
+            break
+          fi
+          tok+="${ch}"
+          i=$((i + 1))
+        done
+      fi
+    fi
+    _SAN_TOKENS+=("${tok}")
+  done
+}
+
+# Add colon-separated key=value defaults to the named sanitizer options
+# variable, keeping any key the caller already set (ignoring key=value text
+# inside quoted option values).
+function merge_sanitizer_defaults() {
+  local var_name="$1"
+  local defaults="$2"
+  local merged="${!var_name:-}"
+  _tokenize_sanitizer_var "${var_name}" "${merged}" || return 1
+  local -a existing_tokens=(${_SAN_TOKENS[@]+"${_SAN_TOKENS[@]}"})
+  local IFS=':'
+  local -a pairs=()
+  local pair key tok found
+  read -r -a pairs <<< "${defaults}"
+  for pair in "${pairs[@]}"; do
+    key="${pair%%=*}"
+    found=0
+    for tok in ${existing_tokens[@]+"${existing_tokens[@]}"}; do
+      if [ "${tok%%=*}" = "${key}" ] && [[ "${tok}" == *=* ]]; then
+        found=1
+        break
+      fi
+    done
+    if [ "${found}" -eq 0 ]; then
+      merged="${merged:+${merged}:}${pair}"
+    fi
+  done
+  export "${var_name}=${merged}"
+}
+
+# Escape a string for literal use in an extended regular expression, such as a
+# pkill -f pattern.
+function ere_escape() {
+  printf '%s' "$1" | sed -e 's/[][\\.*^$+?(){}|]/\\&/g'
+}
+
+# Validate a sanitizer options variable after tokenizing it with
+# _tokenize_sanitizer_var. Rejects include/include_if_exists option files and
+# quoted or relative log_path values that runners cannot locate reliably.
+function _parse_and_validate_sanitizer_var() {
+  local var="$1"
+  local val="${!var:-}"
+  _SAN_TOKENS=()
+  _SAN_EFFECTIVE_LOG_PATH=""
+  [ -n "${val}" ] || return 0
+  _tokenize_sanitizer_var "${var}" "${val}" || return 1
+  local token path
+  for token in ${_SAN_TOKENS[@]+"${_SAN_TOKENS[@]}"}; do
+    case "${token}" in
+      include=* | include_if_exists=*)
+        printf "ERROR: %s include/include_if_exists option files are not supported by integration sanitizer log scanning.\n" "${var}" >&2
+        return 1
+        ;;
+      log_path=\"* | log_path=\'*)
+        printf "ERROR: %s log_path must be an unquoted absolute path without whitespace to be checked.\n" "${var}" >&2
+        return 1
+        ;;
+      log_path=*)
+        path="${token#log_path=}"
+        case "${path}" in
+          stdout | stderr)
+            _SAN_EFFECTIVE_LOG_PATH=""
+            ;;
+          /*)
+            _SAN_EFFECTIVE_LOG_PATH="${path}"
+            ;;
+          *)
+            printf "ERROR: %s log_path must be an absolute path to be checked: '%s'\n" "${var}" "${path}" >&2
+            return 1
+            ;;
+        esac
+        ;;
+    esac
+  done
+}
+
+function validate_sanitizer_options() {
+  local var
+  for var in ASAN_OPTIONS LSAN_OPTIONS TSAN_OPTIONS; do
+    _parse_and_validate_sanitizer_var "${var}" || return 1
+  done
+}
+
+# Validate caller sanitizer options and append a per-run suffix to any absolute
+# log_path so concurrent test runs sharing a log_path cannot cross-contaminate
+# each other's sanitizer checks.
+function scope_sanitizer_log_paths() {
+  local run_tag="$1"
+  local var token path scoped changed rebuilt
+  for var in ASAN_OPTIONS LSAN_OPTIONS TSAN_OPTIONS; do
+    _parse_and_validate_sanitizer_var "${var}" || return 1
+    changed=0
+    rebuilt=""
+    for token in ${_SAN_TOKENS[@]+"${_SAN_TOKENS[@]}"}; do
+      case "${token}" in
+        log_path=/*)
+          path="${token#log_path=}"
+          if [[ "${path}" == */ ]]; then
+            scoped="${path}${run_tag}"
+          else
+            scoped="${path}.${run_tag}"
+          fi
+          token="log_path=${scoped}"
+          changed=1
+          ;;
+      esac
+      rebuilt="${rebuilt:+${rebuilt}:}${token}"
+    done
+    if [ "${changed}" -eq 1 ]; then
+      export "${var}=${rebuilt}"
+    fi
+  done
+}
+
+# Print, NUL-separated, each report a sanitizer wrote through a caller-set
+# log_path option (as "<log_path>.<pid>") after the marker file was created.
+# Fails on include/include_if_exists option files or relative/quoted log_path.
+function find_redirected_sanitizer_reports() {
+  local marker="$1"
+  local var path sample dir base_prefix file file_base list
+  for var in ASAN_OPTIONS LSAN_OPTIONS TSAN_OPTIONS; do
+    _parse_and_validate_sanitizer_var "${var}" || return 1
+    path="${_SAN_EFFECTIVE_LOG_PATH}"
+    [ -n "${path}" ] || continue
+    sample="${path}.pid"
+    dir=$(dirname -- "${sample}")
+    base_prefix=$(basename -- "${sample}")
+    base_prefix="${base_prefix%.pid}"
+    [ -d "${dir}" ] || continue
+    list=$(mktemp) || return 1
+    if ! find -H "${dir}" -maxdepth 1 -type f -newer "${marker}" -print0 > "${list}"; then
+      rm -f -- "${list}"
+      printf "ERROR: Could not list sanitizer reports under '%s'.\n" "${dir}" >&2
+      return 1
+    fi
+    while IFS= read -r -d '' file; do
+      file_base=$(basename -- "${file}")
+      if [[ "${file_base}" == "${base_prefix}."* ]]; then
+        if ! printf '%s\0' "${file}"; then
+          rm -f -- "${list}"
+          return 1
+        fi
+      fi
+    done < "${list}"
+    rm -f -- "${list}"
+  done
+}
+
+# Fail when any log contains a GCC gcov (.gcda) write/merge error so incomplete
+# coverage runs do not pass silently.
+function check_for_coverage_errors() {
+  local -a files=("$@")
+  if [ ${#files[@]} -eq 0 ]; then
+    return 0
+  fi
+  local matches="" rc=0
+  matches=$(grep -En '(^|[^[:alnum:]_])profiling( error)?:.*\.gcda:' "${files[@]}") || rc=$?
+  if [ "${rc}" -gt 1 ]; then
+    printf 'ERROR: Failed to scan coverage logs for .gcda errors (grep exit %d).\n' "${rc}" >&2
+    return 1
+  fi
+  if [ -n "${matches}" ]; then
+    printf 'ERROR: GCC reported a coverage profile write error (.gcda) during test execution:\n%s\n' "${matches}" >&2
+    return 1
+  fi
+}
 
 if [[ "${SAN_BUILD}" != "no" ]]; then
   if [[ "$(uname -s)" == "Darwin" ]]; then
     # detect_leaks is not support on macOS
-    export ASAN_OPTIONS="detect_odr_violation=0:halt_on_error=1"
+    merge_sanitizer_defaults ASAN_OPTIONS "detect_odr_violation=0:halt_on_error=1"
   else
-    export ASAN_OPTIONS="detect_odr_violation=0:detect_leaks=1:halt_on_error=1"
+    merge_sanitizer_defaults ASAN_OPTIONS "detect_odr_violation=0:detect_leaks=1:halt_on_error=1"
   fi
   if [[ "${SAN_BUILD}" == "address" ]]; then
-    export LSAN_OPTIONS="suppressions=${MODULE_ROOT}/ci/asan.supp"
+    merge_sanitizer_defaults LSAN_OPTIONS "suppressions=${MODULE_ROOT}/ci/asan.supp"
     print_environment_var "LSAN_OPTIONS" "${LSAN_OPTIONS}"
   else
     # TSAN deadlock detector overflows with valkey's lock count during module load.
-    export TSAN_OPTIONS="detect_deadlocks=0:suppressions=${MODULE_ROOT}/ci/tsan.supp"
+    merge_sanitizer_defaults TSAN_OPTIONS "detect_deadlocks=0:suppressions=${MODULE_ROOT}/ci/tsan.supp"
     print_environment_var "TSAN_OPTIONS" "${TSAN_OPTIONS}"
   fi
   print_environment_var "ASAN_OPTIONS" "${ASAN_OPTIONS}"
@@ -173,10 +399,10 @@ function install_test_framework() {
 
   # Remove valkey-test-framework tests
   rm -fr ${_WORKSPACE_HOME}/integration/valkeytestframework.git/tests
-  ln -sf ${_WORKSPACE_HOME}/integration/valkeytestframework.git/src ${_WORKSPACE_HOME}/integration/valkeytestframework
+  ln -sfn ${_WORKSPACE_HOME}/integration/valkeytestframework.git/src ${_WORKSPACE_HOME}/integration/valkeytestframework
   LOG_INFO "Using valkeytestframework => ${_WORKSPACE_HOME}/integration/valkeytestframework"
   print_environment_var "PYTHONPATH" "${PYTHONPATH}"
-  export PYTHONPATH=${_WORKSPACE_HOME}/integration/valkeytestframework
+  export PYTHONPATH=${_WORKSPACE_HOME}/integration:${_WORKSPACE_HOME}/integration/valkeytestframework:${PYTHONPATH:-}
 }
 
 function setup_valkey_server() {
@@ -283,19 +509,25 @@ function setup_json_module() {
 
 # Loop over Valkey log files and search for sanitization errors
 function check_for_san_errors() {
-  local valkey_logs=($1)
+  local valkey_logs=()
+  local arg
+  for arg in "$@"; do
+    if [ -n "${arg}" ]; then
+      valkey_logs+=("${arg}")
+    fi
+  done
   local num_logs=${#valkey_logs[@]}
   if [[ ${num_logs} -eq 0 ]]; then
     return
   fi
   local exit_with_error=0
-  local files_to_dump=""
+  local files_to_dump=()
   if [[ ${num_logs} -gt 10 ]]; then
     printf "Checking %d log files for ASan/TSan errors..." "${num_logs}"
     for logfile in "${valkey_logs[@]}"; do
-      if grep -qwE 'AddressSanitizer|ThreadSanitizer|LeakSanitizer' "${logfile}" 2>/dev/null; then
+      if grep -qwE 'AddressSanitizer|ThreadSanitizer|LeakSanitizer' -- "${logfile}" 2>/dev/null; then
         exit_with_error=1
-        files_to_dump="${files_to_dump} ${logfile}"
+        files_to_dump+=("${logfile}")
       fi
     done
     if [[ ${exit_with_error} -eq 0 ]]; then
@@ -305,22 +537,23 @@ function check_for_san_errors() {
     fi
   else
     for logfile in "${valkey_logs[@]}"; do
-      printf "Checking log file ${logfile} for ASan/TSan errors"
-      local errors_count=$(cat ${logfile} | grep -wE 'AddressSanitizer|ThreadSanitizer|LeakSanitizer' | wc -l)
+      printf "Checking log file %s for ASan/TSan errors" "${logfile}"
+      local errors_count
+      errors_count=$(grep -wE 'AddressSanitizer|ThreadSanitizer|LeakSanitizer' -- "${logfile}" 2>/dev/null | wc -l)
       if [[ ${errors_count} -eq 0 ]]; then
         printf "... ${GREEN}ok${RESET}\n"
       else
         printf "... ${RED}found errors!${RESET}\n"
         exit_with_error=1
-        files_to_dump="${files_to_dump} ${logfile}"
+        files_to_dump+=("${logfile}")
       fi
     done
   fi
 
   if [[ ${exit_with_error} -ne 0 ]]; then
     printf "\n\nDumping log files with errors\n\n"
-    for file in ${files_to_dump}; do
-      cat $file
+    for file in "${files_to_dump[@]}"; do
+      cat -- "${file}"
       printf "\n\n -------------------------------- \n\n"
     done
     exit 1

@@ -12,6 +12,7 @@ build-*
 *.workspace
 build/
 .build-*
+.ccache-root
 debs/*.deb
 integration/valkeytestframework
 integration/valkeytestframework*

@@ -385,6 +385,12 @@ static vmsdk::info_field::Integer ft_internal_update_process_failures_cnt(
       return Metrics::GetStats().ft_internal_update_process_failures_cnt;
     }));
 
+static vmsdk::info_field::Integer metadata_validation_failures_cnt(
+    "coordinator", "metadata_validation_failures_cnt",
+    vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
+      return Metrics::GetStats().metadata_validation_failures_cnt;
+    }));
+
 static vmsdk::info_field::Integer process_internal_update_callback_failures_cnt(
     "coordinator", "process_internal_update_callback_failures_cnt",
     vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
@@ -1025,6 +1031,9 @@ void ValkeySearch::Info(ValkeyModuleInfoCtx *ctx, bool for_crash_report) const {
 // happening. For more details see:
 // https://pubs.opengroup.org/onlinepubs/009695399/functions/pthread_atfork.html
 void ValkeySearch::AtForkPrepare() {
+  // Apply queued multi/exec mutations while the writer pool can still run them,
+  // so the child does not copy an index that is missing them (#1651).
+  SchemaManager::AtFork();
   // Sanity: fork can occur (by example: calling to "popen") before the thread
   // pool is initialized
   if (writer_thread_pool_ == nullptr || reader_thread_pool_ == nullptr ||

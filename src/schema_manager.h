@@ -27,6 +27,7 @@
 #include "src/index_schema.pb.h"
 #include "vmsdk/src/command_parser.h"
 #include "vmsdk/src/managed_pointers.h"
+#include "vmsdk/src/module_config.h"
 #include "vmsdk/src/thread_pool.h"
 #include "vmsdk/src/utils.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
@@ -36,6 +37,11 @@ namespace valkey_search {
 namespace coordinator {
 class ObjName;
 }
+
+namespace options {
+/// Return the dev flag that skips validation of index schema metadata.
+vmsdk::config::Boolean &GetSkipIndexSchemaValidation();
+}  // namespace options
 
 constexpr absl::string_view kSchemaManagerMetadataTypeName{"vs_index_schema"};
 // Enum for attribute metrics
@@ -123,6 +129,10 @@ class SchemaManager {
   absl::Status SaveIndexes(ValkeyModuleCtx *ctx, SafeRDB *rdb, int when);
   static absl::StatusOr<uint64_t> ComputeFingerprint(
       const google::protobuf::Any &metadata);
+  // Validates an index schema received from outside the module, from the
+  // metadata manager or the RDB.
+  static absl::Status ValidateIndexSchema(
+      const data_model::IndexSchema &schema);
   static absl::Status ValidateMetadata(absl::string_view encoded_id,
                                        const google::protobuf::Any &metadata);
   absl::StatusOr<vmsdk::ValkeyVersion> GetMinVersion() const;

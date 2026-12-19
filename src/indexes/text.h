@@ -41,6 +41,9 @@ class Text : public IndexBase {
  public:
   explicit Text(const data_model::TextIndex &text_index_proto,
                 std::shared_ptr<text::TextIndexSchema> text_index_schema);
+  // Validates an attribute of this index type received from outside the
+  // module. See src/utils/proto_validation.h.
+  static absl::Status ValidateProto(const data_model::Attribute &attribute);
 
   std::shared_ptr<text::TextIndexSchema> GetTextIndexSchema() const {
     return text_index_schema_;

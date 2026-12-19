@@ -26,6 +26,27 @@ def expect_hits(client, query, expected, predicate="*"):
 class TestSparseLifecycle(ValkeySearchTestCaseBase):
     """Exercise online mutations and replication through public commands."""
 
+    def test_snapshot_after_dropping_sparse_schema(self):
+        """Preparing a rollback keeps unrelated indexes and the original HASH."""
+        c = self.server.get_new_client()
+        c.execute_command("FT.CREATE", "regions", "ON", "HASH", "PREFIX", 1,
+                          "doc:", "SCHEMA", "region", "TAG")
+        create_index(c)
+        blob = sparse([(1, 2)])
+        c.hset("doc:a", mapping={"s": blob, "region": "north"})
+        expect_hits(c, [(1, 1)], [(b"doc:a", -2)])
+        c.execute_command("FT.DROPINDEX", "idx")
+        c.execute_command("SAVE")
+        self.server.restart(remove_rdb=False)
+        c = self.server.get_new_client()
+        assert c.execute_command("FT._LIST") == [b"regions"]
+        assert c.hget("doc:a", "s") == blob
+        waiters.wait_for_equal(
+            lambda: c.execute_command("FT.SEARCH", "regions", "@region:{north}",
+                                      "NOCONTENT"),
+            [1, b"doc:a"], timeout=15,
+        )
+
     def test_set_replacement_removes_postings(self):
         """SET replacing a HASH invalidates both sparse and TAG postings."""
         c = self.server.get_new_client()

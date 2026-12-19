@@ -543,7 +543,8 @@ absl::Status ProcessNeighborsForReply(
                 parameters.timeout_ms);
         if (parameters.cancellation_token.IsCancelledNow() ||
             !parameters.index_schema->WaitForContendedKeys(
-                neighbors, absl::Now() + absl::Milliseconds(remaining))) {
+                neighbors, absl::Now() + absl::Milliseconds(remaining)) ||
+            parameters.cancellation_token.IsCancelledNow()) {
           return absl::DeadlineExceededError(kTimeoutMsg);
         }
         checked_contention = true;

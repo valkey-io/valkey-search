@@ -36,9 +36,11 @@
 #include "src/metrics.h"
 #include "src/query/predicate.h"
 #include "src/query/search.h"
+#include "src/utils/cancel.h"
 #include "src/utils/string_interning.h"
 #include "testing/common.h"
 #include "vmsdk/src/managed_pointers.h"
+#include "vmsdk/src/thread_pool.h"
 #include "vmsdk/src/time_sliced_mrmw_mutex.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
@@ -555,8 +557,9 @@ TEST_F(ResponseGeneratorTest, VectorQueryIsNeverRelevanceRescored) {
 // local sequence number and must survive the coordinator's reply pass.
 TEST_F(ResponseGeneratorTest, KnnReusesCurrentAndRemoteProjections) {
   ValkeyModuleCtx ctx;
+  vmsdk::ThreadPool writers("projection-writer", 1);
   UnitTestSearchParameters params;
-  params.index_schema = CreateIndexSchema("index").value();
+  params.index_schema = CreateIndexSchema("index", &ctx, &writers).value();
   params.attribute_alias = "vec";
   auto index = indexes::VectorFlat<float>::Create(
       CreateFlatVectorIndexProto(4, data_model::DISTANCE_METRIC_L2, 10, 10),
@@ -587,12 +590,18 @@ TEST_F(ResponseGeneratorTest, KnnReusesCurrentAndRemoteProjections) {
   // query must not enter the unlocked text walk or discard the projection.
   params.filter_parse_results.query_operations = QueryOperations::kContainsText;
   params.index_schema->SetDbMutationSequenceNumber(local, 2);
-  params.cancellation_token.Cancel();
-  auto status = ProcessNeighborsForReply(
-      &ctx, type, hits, params, std::make_optional<std::string>("vec"));
-  EXPECT_TRUE(absl::IsDeadlineExceeded(status)) << status;
-  ASSERT_EQ(hits.size(), 2);
-  EXPECT_TRUE(hits[0].attribute_contents.has_value());
+  for (int cancel_on : {1, 2}) {
+    // Cancel just before the wait or just after it succeeds.
+    int polls = 0;
+    params.cancellation_token =
+        cancel::MakeForTesting([&] { return ++polls == cancel_on; });
+    auto status = ProcessNeighborsForReply(
+        &ctx, type, hits, params, std::make_optional<std::string>("vec"));
+    EXPECT_TRUE(absl::IsDeadlineExceeded(status)) << status;
+    EXPECT_EQ(polls, cancel_on);
+    ASSERT_EQ(hits.size(), 2);
+    EXPECT_TRUE(hits[0].attribute_contents.has_value());
+  }
 }
 
 // The other half: with the vector index reachable, a mutated document's

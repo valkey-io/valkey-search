@@ -76,9 +76,24 @@ WINDOW limits contributions per arm, not necessarily the underlying scan work.
 
 This implementation targets Valkey 9.1 or later. Sparse fields support HASH
 input and KNN queries. The stored schema uses a new protobuf field type and
-declares a minimum module version of 1.3.0. This version check
-cannot distinguish builds with the same version number. Verify SPARSE support
-on every primary and replica before creating or restoring a sparse schema.
+currently declares the development branch's minimum module version of 1.3.0.
+The released 1.3.0 module cannot read SPARSE. Before release, the schema
+minimum must identify the first release that ships this field. Until then,
+pin the exact SPARSE-capable build on every primary, replica and replacement
+node before creating or restoring a sparse schema.
+
+An older build with the same version can pass the version check and then
+fail to load the RDB or reconcile metadata for other indexes. Do not let
+such a node rejoin a cluster containing sparse schemas. Keep a tested
+pre-activation backup and the capable binary available for recovery.
+
+To prepare a downgrade, keep the capable build running. Stop sparse schema
+creation, save the schema definitions and use `FT.DROPINDEX` for every index
+containing a SPARSE field. Dropping an index leaves the source HASHes intact.
+Verify the remaining schemas on every node, then create fresh persistence
+artifacts and test their restore with the target binary in isolation.
+Verify unrelated indexes and replication before admitting downgraded nodes.
+If the restore fails, keep the capable build and investigate before proceeding.
 
 Use RDB snapshots or AOF with `aof-use-rdb-preamble yes`. Schema metadata lives
 in module RDB auxiliary sections: rewriting a pure AOF with the preamble disabled

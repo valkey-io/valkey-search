@@ -87,11 +87,11 @@ bool StringEndsWithWildCardMatch(const char *pattern, int pattern_len,
             if (pattern[0] == string[0]) {
               match = true;
             }
-          } else if (pattern[0] == ']') {
-            break;
           } else if (pattern_len == 0) {
             pattern--;
             pattern_len++;
+            break;
+          } else if (pattern[0] == ']') {
             break;
           } else if (pattern_len >= 3 && pattern[1] == '-') {
             int start = pattern[0];

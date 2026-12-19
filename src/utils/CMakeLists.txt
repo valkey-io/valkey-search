@@ -38,12 +38,6 @@ set(SRCS_INTRUSIVE_LIST ${CMAKE_CURRENT_LIST_DIR}/intrusive_list.h)
 add_library(intrusive_list INTERFACE ${SRCS_INTRUSIVE_LIST})
 target_include_directories(intrusive_list INTERFACE ${CMAKE_CURRENT_LIST_DIR})
 
-set(SRCS_LRU ${CMAKE_CURRENT_LIST_DIR}/lru.h)
-
-add_library(lru INTERFACE ${SRCS_LRU})
-target_include_directories(lru INTERFACE ${CMAKE_CURRENT_LIST_DIR})
-target_link_libraries(lru INTERFACE intrusive_list)
-
 set(SRCS_INTRUSIVE_REF_COUNT ${CMAKE_CURRENT_LIST_DIR}/intrusive_ref_count.h)
 
 add_library(intrusive_ref_count INTERFACE ${SRCS_INTRUSIVE_REF_COUNT})

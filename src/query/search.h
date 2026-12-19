@@ -140,6 +140,31 @@ inline std::ostream &operator<<(std::ostream &os, const ReturnAttribute &r) {
 struct SearchParameters;
 struct SerializationRange;
 
+// The two orders results are ranked in: by relevance, highest score first, or
+// by distance, nearest first. Ties go by key ascending, so a sort by either is
+// total and deterministic. (The cluster merge's KNN cut is a heap that keeps
+// the first of equally distant results to arrive, so an exact tie at a
+// shard's content limit can cost a bounded query its restart -- never its
+// result.) Function objects, so sorts inline them.
+struct RanksBeforeByRelevance {
+  bool operator()(const indexes::Neighbor &a,
+                  const indexes::Neighbor &b) const {
+    if (a.score != b.score) {
+      return a.score > b.score;
+    }
+    return a.external_id->Str() < b.external_id->Str();
+  }
+};
+struct RanksBeforeByDistance {
+  bool operator()(const indexes::Neighbor &a,
+                  const indexes::Neighbor &b) const {
+    if (a.distance != b.distance) {
+      return a.distance < b.distance;
+    }
+    return a.external_id->Str() < b.external_id->Str();
+  }
+};
+
 //
 // The output of the query pipeline
 //
@@ -165,6 +190,10 @@ struct SearchResult {
   SerializationRange GetSerializationRange(
       const SearchParameters &parameters,
       std::optional<size_t> override_size = std::nullopt) const;
+  // Drops the neighbors before the LIMIT offset, as construction does when
+  // asked to trim it; for a result kept whole to be inspected first. No-op
+  // once applied.
+  void ApplyOffset(const SearchParameters &parameters);
 
   SearchResult();
 
@@ -239,6 +268,23 @@ class SearchParametersInFlightGuard {
 };
 }  // namespace detail
 
+// Implemented by a command whose cluster fan-out may bound per-shard content
+// (valkey-search#1324): each shard then sends content for only its first E_i
+// results, and the command is re-run once with full content when the merged
+// results it needs are not all covered (query/fanout_content_bounding.h).
+class BoundedContentCapable {
+ public:
+  virtual ~BoundedContentCapable() = default;
+  // How many of `result`'s merged, ranked neighbors, from the first, must
+  // carry content for the reply.
+  virtual size_t ContentNeededEnd(const SearchResult &result) const = 0;
+  // Re-runs `self`'s fan-out, on the main thread, with full content from
+  // every shard, the current cluster topology and the time left, and
+  // completes it as usual. Never bounds content again.
+  virtual void RestartWithFullContent(
+      std::unique_ptr<SearchParameters> self) const = 0;
+};
+
 struct SearchParameters {
   mutable cancel::Token cancellation_token;
   virtual ~SearchParameters() = default;
@@ -285,6 +331,10 @@ struct SearchParameters {
   bool force_content_processing{false};
   // False when the coordinator predates accepts_sortby_lookup_key.
   bool sortby_by_lookup_key{true};
+  // Bounded content fan-out, shard side: when set, results are still ranked
+  // and returned up to the limit, but content is resolved only for the first
+  // `content_limit` of them. See query/fanout_content_bounding.h.
+  std::optional<uint64_t> content_limit;
   FilterParseResults filter_parse_results;
   // True when the filter tree contains a (single) VectorRangePredicate. In the
   // single-VR model the matched distance is carried in Neighbor::distance;
@@ -298,7 +348,7 @@ struct SearchParameters {
   indexes::scoring::ScorerType scorer{static_cast<indexes::scoring::ScorerType>(
       options::GetDefaultScorer().GetValue())};
   coordinator::IndexFingerprintVersion index_fingerprint_version;
-  uint64_t slot_fingerprint;
+  uint64_t slot_fingerprint{0};
   SearchResult search_result;
   // CPU time metric charged by ResolveContent; null for local searches.
   vmsdk::ShardedAtomic<uint64_t> *content_resolution_cpu_time_usec{nullptr};
@@ -351,6 +401,13 @@ struct SearchParameters {
     return sortby_parameter.has_value() || inkeys.has_value();
   }
 
+  // Non-null for a command whose cluster fan-out may bound per-shard content.
+  // Opt-in: commands that post-process the full candidate set keep the
+  // default.
+  virtual const BoundedContentCapable *bounded_content() const {
+    return nullptr;
+  }
+
   // True when the search needs no post-search processing: a NOCONTENT reply
   // where nothing (e.g. SORTBY) requires loading and reordering the full result
   // set first. When true, the query can complete on the background thread and
@@ -380,6 +437,8 @@ struct SearchParameters {
   // caller. Paranoid implementations of these functions could start with
   // the code: CHECK(this == self.get());
   //
+  // Before handing `self` to another thread, release main-only state.
+  //
   virtual void QueryCompleteBackground(
       std::unique_ptr<SearchParameters> self) = 0;
   virtual void QueryCompleteMainThread(
@@ -398,7 +457,9 @@ struct SearchParameters {
 
   SearchParameters() = default;
   SearchParameters(uint64_t timeout_ms, cancel::Token token, uint32_t db_num)
-      : timeout_ms(timeout_ms), cancellation_token(token), db_num_(db_num) {}
+      : timeout_ms(timeout_ms),
+        cancellation_token(std::move(token)),
+        db_num_(db_num) {}
 
   SearchParameters(SearchParameters &&) = default;
 
@@ -454,7 +515,8 @@ size_t EvaluateFilterAsPrimary(
     const SearchParameters &parameters, const Predicate *predicate,
     std::queue<std::unique_ptr<indexes::EntriesFetcherBase>> &entries_fetchers,
     bool negate, float or_weight_multiplier = 1.0f, bool *truncated = nullptr,
-    size_t range_probe_limit = SIZE_MAX);
+    size_t range_probe_limit = SIZE_MAX)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex());
 
 // Defined in the header to support testing
 absl::StatusOr<std::vector<indexes::Neighbor>> PerformVectorSearch(

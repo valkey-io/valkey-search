@@ -501,7 +501,7 @@ absl::StatusOr<std::vector<Neighbor>> VectorHNSW<T>::Search(
                           GetVectorDataType());
     auto res = algo_->searchKnn(embedding, count, ef_runtime, filter.get(),
                                 &cancel_condition);
-    if (!enable_partial_results && cancellation_token->IsCancelled()) {
+    if (!enable_partial_results && cancellation_token.IsCancelled()) {
       return absl::CancelledError(query::kTimeoutMsg);
     }
     return CreateReply(res);
@@ -570,7 +570,7 @@ absl::StatusOr<RangeResult> VectorHNSW<T>::SearchRange(
   }
   // A cancelled walk returns the keys in range it reached, as Search() and the
   // scan do; the reply is a timeout error unless partial results are enabled.
-  const bool cancelled = cancellation_token->IsCancelled();
+  const bool cancelled = cancellation_token.IsCancelled();
 
   // A rejected NaN, or a non-finite COSINE traversal distance, can hide keys
   // reachable only through that graph node. Scan exactly unless cancellation

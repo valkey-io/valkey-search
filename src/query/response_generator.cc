@@ -17,6 +17,8 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "src/attribute_data_type.h"
 #include "src/indexes/scoring/scorer.h"
 #include "src/indexes/tag.h"
@@ -522,6 +524,7 @@ absl::Status ProcessNeighborsForReply(
   // the rest of the reply, so leaf resolution runs once instead of once per
   // recomputed document.
   std::unique_ptr<query::QueryContext> query_ctx;
+  bool checked_contention = false;
   for (auto it = neighbors.begin(); it != head_end; ++it) {
     auto &neighbor = *it;
     if (neighbor.attribute_contents.has_value()) {
@@ -529,6 +532,21 @@ absl::Status ProcessNeighborsForReply(
           parameters.index_schema->TryGetDbMutationSequenceNumber(
               neighbor.external_id) == neighbor.sequence_number) {
         continue;
+      }
+      // A writer can start after local content resolution but before the
+      // coordinator serializes the result. VerifyFilter reads the text tree
+      // unlocked. Wait once for the changed keys within the original timeout.
+      if (!checked_contention &&
+          parameters.GetContentProcessing() == kContentionCheckRequired) {
+        const auto remaining =
+            parameters.cancellation_token.RemainingMs().value_or(
+                parameters.timeout_ms);
+        if (parameters.cancellation_token.IsCancelledNow() ||
+            !parameters.index_schema->WaitForContendedKeys(
+                neighbors, absl::Now() + absl::Milliseconds(remaining))) {
+          return absl::DeadlineExceededError(kTimeoutMsg);
+        }
+        checked_contention = true;
       }
       // A stale local projection needs the same fetch, filter and distance
       // checks as a missing projection. Clear it so a failed fetch drops it.

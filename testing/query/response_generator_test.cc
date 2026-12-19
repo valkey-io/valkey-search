@@ -580,7 +580,19 @@ TEST_F(ResponseGeneratorTest, KnnReusesCurrentAndRemoteProjections) {
       .Times(0);
   VMSDK_EXPECT_OK(ProcessNeighborsForReply(
       &ctx, type, hits, params, std::make_optional<std::string>("vec")));
-  EXPECT_EQ(hits.size(), 2);
+  ASSERT_EQ(hits.size(), 2);
+
+  // A text mutation can arrive after the local responder finished and
+  // before the coordinator serializes the same projected hit. An expired
+  // query must not enter the unlocked text walk or discard the projection.
+  params.filter_parse_results.query_operations = QueryOperations::kContainsText;
+  params.index_schema->SetDbMutationSequenceNumber(local, 2);
+  params.cancellation_token.Cancel();
+  auto status = ProcessNeighborsForReply(
+      &ctx, type, hits, params, std::make_optional<std::string>("vec"));
+  EXPECT_TRUE(absl::IsDeadlineExceeded(status)) << status;
+  ASSERT_EQ(hits.size(), 2);
+  EXPECT_TRUE(hits[0].attribute_contents.has_value());
 }
 
 // The other half: with the vector index reachable, a mutated document's

@@ -8,6 +8,8 @@
 #ifndef VALKEYSEARCH_SRC_QUERY_RESPONSE_GENERATOR_H_
 #define VALKEYSEARCH_SRC_QUERY_RESPONSE_GENERATOR_H_
 
+#include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -65,16 +67,38 @@ FilterVerification VerifyFilter(
     const indexes::Neighbor &n,
     std::unique_ptr<query::QueryContext> &query_ctx);
 
+// Bounded content fan-out: moves the `head` results the coordinator is most
+// likely to keep to the front, in order: for a KNN query the nearest, for any
+// other the most relevant (ties by key). Only the head gets content, and a
+// filtered KNN returns its results ordered by relevance, not distance.
+void RankHeadFirst(std::vector<indexes::Neighbor> &neighbors,
+                   const query::SearchParameters &parameters, size_t head);
+
+// Bounded content fan-out: moves every result past the `head` whose document
+// changed since the search (or left the index) into the head, and returns the
+// new head size. The head is checked for in-flight writes, re-verified and
+// re-scored as the single-round reply is; a changed result left in the tail
+// would go back with the score it had before the write, and could be ranked
+// out of a window it now belongs in without the coordinator noticing.
+size_t MoveChangedIntoHead(std::vector<indexes::Neighbor> &neighbors,
+                           const query::SearchParameters &parameters,
+                           size_t head);
+
 // Adds all local content for neighbors to the list of neighbors.
 // Skipping neighbors if one of the following:
-// Neighbor already contained in the attribute content map.
+// Content was resolved remotely or the local projection is still current.
 // Neighbor without any attribute content.
 // Neighbor not comply to the pre-filter expression.
+//
+// Only the first `head_limit` neighbors are processed (bounded content
+// fan-out); the rest are left in place, in order and without content, and are
+// neither fetched nor removed.
 absl::Status ProcessNeighborsForReply(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     std::vector<indexes::Neighbor> &neighbors,
     const query::SearchParameters &parameters,
-    const std::optional<std::string> &vector_identifier);
+    const std::optional<std::string> &vector_identifier,
+    size_t head_limit = std::numeric_limits<size_t>::max());
 
 }  // namespace valkey_search::query
 

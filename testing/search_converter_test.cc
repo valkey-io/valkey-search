@@ -7,6 +7,8 @@
 
 #include "src/coordinator/search_converter.h"
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -82,6 +84,32 @@ TEST_F(ValkeySearchTest, InkeysEmptySetPresenceRoundTrip) {
     ASSERT_TRUE(parsed.ParseFromString(wire));
 
     EXPECT_FALSE(parsed.has_inkeys());
+  }
+}
+
+// content_limit (bounded content fan-out) crosses the wire only when set, so
+// an unbounded request is unchanged and a shard can tell the two apart.
+TEST_F(ValkeySearchTest, ContentLimitPresenceRoundTrip) {
+  for (const std::optional<uint64_t> &content_limit :
+       {std::optional<uint64_t>(), std::optional<uint64_t>(0),
+        std::optional<uint64_t>(7)}) {
+    SCOPED_TRACE(content_limit.has_value()
+                     ? "content_limit " + std::to_string(*content_limit)
+                     : std::string("content_limit unset"));
+    UnitTestSearchParameters params;
+    params.content_limit = content_limit;
+
+    auto request = coordinator::ParametersToGRPCSearchRequest(params);
+    ASSERT_NE(request, nullptr);
+    std::string wire;
+    ASSERT_TRUE(request->SerializeToString(&wire));
+    coordinator::SearchIndexPartitionRequest parsed;
+    ASSERT_TRUE(parsed.ParseFromString(wire));
+
+    ASSERT_EQ(parsed.has_content_limit(), content_limit.has_value());
+    if (content_limit.has_value()) {
+      EXPECT_EQ(parsed.content_limit(), *content_limit);
+    }
   }
 }
 

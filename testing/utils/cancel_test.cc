@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/info.h"
@@ -164,6 +165,32 @@ TEST_F(CancelTest, CopiesShareCancelAndCountOwnPolls) {
   auto other = cancel::Make(kOneHourMs, nullptr);
   cancel::Token(other).Cancel();
   EXPECT_TRUE(other.IsCancelled());
+}
+
+// A checkpoint reached once must see the deadline even when the poll counter
+// is far from its next check.
+TEST_F(CancelTest, IsCancelledNowSeesADeadlineThatPollingWouldNotYet) {
+  ON_CALL(*kMockValkeyModule, Milliseconds())
+      .WillByDefault(testing::Return(1000));
+  auto token = cancel::Make(/*timeout_ms=*/100, nullptr);
+  ON_CALL(*kMockValkeyModule, Milliseconds())
+      .WillByDefault(testing::Return(1100));
+  EXPECT_FALSE(token.IsCancelled());
+  EXPECT_TRUE(token.IsCancelledNow());
+  EXPECT_TRUE(token.IsCancelled());  // Stays cancelled.
+}
+
+TEST_F(CancelTest, RemainingMsCountsDownAndStopsAtZero) {
+  ON_CALL(*kMockValkeyModule, Milliseconds())
+      .WillByDefault(testing::Return(1000));
+  auto token = cancel::Make(/*timeout_ms=*/100, nullptr);
+  ON_CALL(*kMockValkeyModule, Milliseconds())
+      .WillByDefault(testing::Return(1040));
+  EXPECT_EQ(token.RemainingMs(), 60u);
+  ON_CALL(*kMockValkeyModule, Milliseconds())
+      .WillByDefault(testing::Return(1500));
+  EXPECT_EQ(token.RemainingMs(), 0u);
+  EXPECT_FALSE(cancel::Token().RemainingMs().has_value());
 }
 
 }  // namespace

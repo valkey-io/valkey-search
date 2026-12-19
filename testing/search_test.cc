@@ -251,6 +251,7 @@ TEST_P(EvaluateFilterAsPrimaryTest, ParseParams) {
   params.index_schema = index_schema;
   params.filter_parse_results = std::move(filter_parse_results.value());
   params.attribute_alias = "";  // Makes is_vec_query = false
+  vmsdk::ReaderMutexLock lock(&params.index_schema->GetTimeSlicedMutex());
   EXPECT_EQ(EvaluateFilterAsPrimary(
                 params, params.filter_parse_results.root_predicate.get(),
                 entries_fetchers, false),
@@ -1087,7 +1088,7 @@ struct IndexedContentTestCase {
   };
   struct TestNeighbor {
     std::string external_id;
-    float score;
+    float score{0.0f};
     std::optional<absl::flat_hash_map<std::string, std::string>>
         attribute_contents;
     indexes::Neighbor ToIndexesNeighbor() const {

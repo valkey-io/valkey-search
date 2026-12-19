@@ -616,8 +616,15 @@ FilterParser::ParseTagPredicate(const std::string& attribute_alias) {
   VMSDK_ASSIGN_OR_RETURN(auto tag_string, ParseTagString());
   VMSDK_ASSIGN_OR_RETURN(auto parsed_tags, ParseQueryTags(tag_string));
   query_operations_ |= QueryOperations::kContainsTag;
-  return std::make_unique<query::TagPredicate>(
+  auto predicate = std::make_unique<query::TagPredicate>(
       tag_index, attribute_alias, identifier, tag_string, parsed_tags);
+  for (const auto& tag : predicate->GetTags()) {
+    if (tag.ends_with('*')) {
+      query_operations_ |= QueryOperations::kContainsTagPrefix;
+      break;
+    }
+  }
+  return predicate;
 }
 
 absl::Status UnexpectedChar(absl::string_view expression, size_t pos) {

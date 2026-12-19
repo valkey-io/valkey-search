@@ -145,6 +145,8 @@ class TestManagedSparse(ValkeySearchTestCaseBase):
         waiters.wait_for_true(lambda: len(search(client, q)) == 3, timeout=10)
         assert search(client, q) == [(b"doc:a", -4), (b"doc:b", -4), (b"doc:c", 4)]
         assert search(client, q, 1, "@region:{one}") == [(b"doc:a", -4)]
+        assert search(client, q, 3, "@region:{unused|on*}") == [
+            (b"doc:a", -4), (b"doc:c", 4)]
         client.hset("doc:a", "s", sparse([(9, 10)]))
         waiters.wait_for_true(lambda: b"doc:a" not in dict(search(client, q)), timeout=10)
         client.delete("doc:b")

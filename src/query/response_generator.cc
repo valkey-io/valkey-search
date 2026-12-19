@@ -484,7 +484,7 @@ size_t MoveChangedIntoHead(std::vector<indexes::Neighbor> &neighbors,
 
 // Adds all local content for neighbors to the list of neighbors.
 //
-// Any neighbors already contained in the attribute content map will be skipped.
+// Reuse resolved content and unchanged local projections.
 // Any data not found locally will be skipped.
 absl::Status ProcessNeighborsForReply(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
@@ -524,11 +524,16 @@ absl::Status ProcessNeighborsForReply(
   std::unique_ptr<query::QueryContext> query_ctx;
   for (auto it = neighbors.begin(); it != head_end; ++it) {
     auto &neighbor = *it;
-    // Remote neighbors (from fanout) always have attribute_contents populated,
-    // so they skip this entire block. Only local neighbors without content
-    // reach the slot ownership check below.
     if (neighbor.attribute_contents.has_value()) {
-      continue;
+      if (!neighbor.content_from_index || !knn ||
+          parameters.index_schema->TryGetDbMutationSequenceNumber(
+              neighbor.external_id) == neighbor.sequence_number) {
+        continue;
+      }
+      // A stale local projection needs the same fetch, filter and distance
+      // checks as a missing projection. Clear it so a failed fetch drops it.
+      neighbor.attribute_contents.reset();
+      neighbor.content_from_index = false;
     }
     // Check slot ownership for local neighbors before fetching content.
     // Remote neighbors are never checked since they always have content.

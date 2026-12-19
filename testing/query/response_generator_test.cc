@@ -361,8 +361,9 @@ TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyHeadLimit) {
                                  absl::string_view("tail_2"), testing::_))
       .Times(0);
 
-  ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                           parameters.attribute_alias, /*head_limit=*/2);
+  VMSDK_EXPECT_OK(
+      ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                               parameters.attribute_alias, /*head_limit=*/2));
 
   ASSERT_EQ(neighbors.size(), 3);
   EXPECT_EQ(std::string(*neighbors[0].external_id), "head_ok");
@@ -548,6 +549,38 @@ TEST_F(ResponseGeneratorTest, VectorQueryIsNeverRelevanceRescored) {
   ASSERT_EQ(neighbors.size(), 1);
   // The KNN distance-as-score is preserved, not recomputed.
   EXPECT_FLOAT_EQ(neighbors[0].score, 0.5f);
+}
+
+// Only stale local projections need a key lookup. A remote result has no
+// local sequence number and must survive the coordinator's reply pass.
+TEST_F(ResponseGeneratorTest, KnnReusesCurrentAndRemoteProjections) {
+  ValkeyModuleCtx ctx;
+  UnitTestSearchParameters params;
+  params.index_schema = CreateIndexSchema("index").value();
+  params.attribute_alias = "vec";
+  auto index = indexes::VectorFlat<float>::Create(
+      CreateFlatVectorIndexProto(4, data_model::DISTANCE_METRIC_L2, 10, 10),
+      "vec", data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0);
+  ASSERT_TRUE(index.ok());
+  params.knn = query::KnnQuery::Create(*index);
+  ASSERT_NE(params.knn, nullptr);
+  std::vector<indexes::Neighbor> hits;
+  auto local = StringInternStore::Intern("local");
+  params.index_schema->SetIndexMutationSequenceNumber(local, 1);
+  params.index_schema->SetDbMutationSequenceNumber(local, 1);
+  hits.emplace_back(local, 1.0f);
+  hits.back().attribute_contents.emplace();
+  hits.back().content_from_index = true;
+  hits.back().sequence_number = 1;
+  hits.emplace_back(StringInternStore::Intern("remote"), 2.0f);
+  hits.back().attribute_contents.emplace();
+  MockAttributeDataType type;
+  EXPECT_CALL(type, FetchAllAttributes(testing::_, testing::_, testing::_,
+                                       testing::_, testing::_))
+      .Times(0);
+  VMSDK_EXPECT_OK(ProcessNeighborsForReply(
+      &ctx, type, hits, params, std::make_optional<std::string>("vec")));
+  EXPECT_EQ(hits.size(), 2);
 }
 
 // The other half: with the vector index reachable, a mutated document's

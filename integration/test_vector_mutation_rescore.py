@@ -116,6 +116,26 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
         IndexingTestHelper.wait_for_indexing_complete_on_node(
             client, self.INDEX)
 
+    def projected_prices(self, client):
+        """Only indexed fields are requested, so the index can prefill the row."""
+        return client.execute_command(
+            "FT.SEARCH", self.INDEX, "*=>[KNN 4 @vec $q]",
+            "RETURN", 1, "price", "DIALECT", 2, "PARAMS", 2, "q", self.Q)
+
+    def test_dense_rechecks_prefilled_projection(self):
+        """A changed local hit needs both a fresh price and a fresh distance."""
+        client = self.server.get_new_client()
+        self.setup_index(client)
+        assert self.projected_prices(client)[1] == b"d:1"
+        thread, err = self._park_mutation(
+            client, "HSET", "d:1", "price", "42", "vec", _vec(99.0, 0, 0, 0))
+        try:
+            rows = self.projected_prices(client)
+        finally:
+            self._release(client, thread, err)
+        assert rows[1::2] == [b"d:2", b"d:3", b"d:4", b"d:1"]
+        assert float(rows[-1][1]) == 42
+
     def test_distance_is_recomputed_and_the_reply_reordered(self):
         """d:1 is nearest, then its vector moves to the far end. The reply has
         to report where it is now, and rank it there."""
@@ -291,8 +311,11 @@ class TestVectorMutationRescore(ValkeySearchTestCaseDebugMode):
         thread, err = self._park_mutation(client, "HSET", "d:1", "vec", value)
         try:
             rows = self.knn(client)
+            projected = self.projected_prices(client)
         finally:
             self._release(client, thread, err)
+        assert projected[0] == 1
+        assert projected[1::2] == [b"d:2"]
         assert [(key, float(d)) for key, d in rows] == [(b"d:2", -2)]
         assert self.knn(client) == rows
 

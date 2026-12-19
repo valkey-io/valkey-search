@@ -242,9 +242,8 @@ class MultiSearchTracker
   size_t outstanding_ ABSL_GUARDED_BY(mu_);
   std::vector<std::unique_ptr<SearchParameters>> arm_owners_
       ABSL_GUARDED_BY(mu_);
-  std::atomic_bool any_arm_failed_{false};
   std::atomic_bool consistency_failed_{false};
-  absl::Status first_error_ ABSL_GUARDED_BY(mu_);
+  absl::Status arm_error_ ABSL_GUARDED_BY(mu_);
 };
 
 // Schedules each arm onto the reader thread pool. Each arm carries a

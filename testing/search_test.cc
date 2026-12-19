@@ -567,6 +567,23 @@ TEST(MultiArmErrorTest, FatalErrorsTakePrecedenceOverTransientFailures) {
   }
 }
 
+// Only exact TAG predicates can use the cheap sparse prefilter estimate.
+TEST_F(ValkeySearchTest, SparsePlannerRecognizesTagPrefixes) {
+  auto schema = CreateIndexSchema(kIndexSchemaName).value();
+  auto tag = std::make_shared<indexes::Tag>(CreateTagIndexProto(",", false));
+  VMSDK_EXPECT_OK(schema->AddIndex("region", "region", tag));
+  auto exact =
+      FilterParser(*schema, "@region:{shop|store}", TextParsingOptions{})
+          .Parse();
+  ASSERT_TRUE(exact.ok()) << exact.status();
+  EXPECT_FALSE(exact->query_operations & QueryOperations::kContainsTagPrefix);
+  auto prefix =
+      FilterParser(*schema, "@region:{store|shop*}", TextParsingOptions{})
+          .Parse();
+  ASSERT_TRUE(prefix.ok()) << prefix.status();
+  EXPECT_TRUE(prefix->query_operations & QueryOperations::kContainsTagPrefix);
+}
+
 // An empty key restriction cannot bypass a sparse request's expired deadline.
 TEST_F(ValkeySearchTest, CancelledSparseDecodePrecedesEmptyInkeys) {
   auto schema = CreateIndexSchema(kIndexSchemaName).value();

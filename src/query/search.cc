@@ -1065,6 +1065,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> MaybeAddIndexedContent(
       continue;
     }
     neighbor.attribute_contents = RecordsMap();
+    neighbor.content_from_index = true;
     bool any_value_missing = false;
     for (auto &attribute_info : attributes) {
       vmsdk::UniqueValkeyString attribute_value = nullptr;
@@ -1158,6 +1159,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> MaybeAddIndexedContent(
     }
     if (any_value_missing) {
       neighbor.attribute_contents = std::nullopt;
+      neighbor.content_from_index = false;
     }
   }
   return results;
@@ -2019,10 +2021,10 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SparseKnnQuery::Search(
   bool use_prefilter = false;
   auto *predicate = parameters.filter_parse_results.root_predicate.get();
   const auto operations = parameters.filter_parse_results.query_operations;
-  // Negated TAG fetchers enumerate the tag dictionary while being created;
-  // vector-range fetchers may run a search. Avoid paying that cost merely to
-  // estimate a plan that could be rejected. The posting path handles both.
+  // TAG prefixes and negations may walk the dictionary just to estimate
+  // the filter. Check them against matching postings instead.
   const bool cheap_estimate =
+      !(operations & QueryOperations::kContainsTagPrefix) &&
       !(operations & QueryOperations::kContainsNegate) &&
       !(operations & QueryOperations::kContainsVectorRange);
   if (predicate && cheap_estimate) {

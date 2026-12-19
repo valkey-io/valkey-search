@@ -26,9 +26,11 @@ postings are rebuilt from the HASH values during RDB loading, like TAG/NUMERIC.
 Each SPARSE field accepts up to 64 KiB (8,192 encoded pairs), including
 zero-weight pairs. An oversized HSET still stores the HASH value, but removes
 the old postings for that field. A subsequent valid update indexes it again.
-If a retained document changes before the reply, the shard rechecks its score
+When a reply requires content processing, the shard rechecks changed KNN hits
 against the current field using the same limit. Missing, invalid and oversized
 fields drop the hit. Score overflow remains an error even with partial results.
+An FT.SEARCH with NOCONTENT and no SORTBY skips this check and can return a
+key based on its indexed value at search time.
 
 Filtered searches choose between scoring matching forward vectors and
 accumulating the union of query posting lists. The planner compares the

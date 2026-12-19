@@ -73,13 +73,12 @@ void MultiSearchTracker::OnArmComplete(
   {
     absl::MutexLock lock(&mu_);
     CHECK(arm_index < parameters_->per_arm_results.size());
-    if (!result.status.ok() && !any_arm_failed_.exchange(true)) {
-      first_error_ = result.status;
-      // Cancel in-flight arms (best-effort; subsequent arms may already be
-      // in their content-fetch stage and won't observe this immediately).
-      if (!parameters_->enable_partial_results) {
+    if (PreferArmError(arm_error_.code(), result.status.code(),
+                       parameters_->enable_consistency)) {
+      if (arm_error_.ok() && !parameters_->enable_partial_results) {
         parameters_->cancellation_token.Cancel();
       }
+      arm_error_ = result.status;
     }
     parameters_->per_arm_results[arm_index] = std::move(result);
     arm_owners_.emplace_back(std::move(arm_self));
@@ -94,7 +93,7 @@ void MultiSearchTracker::OnArmComplete(
 
 void MultiSearchTracker::Finalize() {
   std::unique_ptr<MultiSearchParameters> params;
-  absl::Status first_error;
+  absl::Status arm_error;
   {
     absl::MutexLock lock(&mu_);
     params = std::move(parameters_);
@@ -105,9 +104,9 @@ void MultiSearchTracker::Finalize() {
       params->retained_arm_owners.push_back(std::move(owner));
     }
     arm_owners_.clear();
-    // Read first_error_ under mu_ (it is ABSL_GUARDED_BY(mu_)); use the local
+    // Read arm_error_ under mu_ (it is ABSL_GUARDED_BY(mu_)); use the local
     // copy below, after the lock is released.
-    first_error = first_error_;
+    arm_error = arm_error_;
   }
   if (consistency_failed_.load()) {
     // Not a shard we can pretend didn't exist: the reply would be assembled
@@ -116,7 +115,7 @@ void MultiSearchTracker::Finalize() {
     // search_result.status before the partial-results gate.
     params->search_result.status =
         absl::FailedPreconditionError(kFailedPreconditionMsg);
-  } else if (any_arm_failed_.load()) {
+  } else if (!arm_error.ok()) {
     // Deliberately NOT gated on enable_partial_results. Partial-results
     // tolerance is applied one level down, per shard, by
     // SearchPartitionResultsTracker: it only lets a non-OK status through when
@@ -126,7 +125,7 @@ void MultiSearchTracker::Finalize() {
     // answered, and fusing it as empty would report a total failure as "no
     // matches". FT.SEARCH errors in exactly this situation -- see the
     // !has_successful_node branch in fanout.cc.
-    params->search_result.status = first_error;
+    params->search_result.status = arm_error;
   }
   // Hand off to the user-supplied completion. Production code (Phase 4) runs
   // fusion + the aggregate pipeline + unblocks the client. Tests inspect

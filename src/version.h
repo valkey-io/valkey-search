@@ -20,7 +20,7 @@ inline constexpr char kModuleName[] = "search";
 //
 // Set the module version to the current release
 //
-constexpr auto kModuleVersion = vmsdk::ValkeyVersion(1, 3, 0);
+constexpr auto kModuleVersion = vmsdk::ValkeyVersion(1, 4, 0);
 
 /* The release stage is used in order to provide release status information.
  * In unstable branch the status is always "dev".
@@ -114,6 +114,9 @@ constexpr vmsdk::ValkeyVersion kRelease12(1, 2, 0);
 // misinterpret 2-byte vector data as FLOAT32.
 //
 constexpr vmsdk::ValkeyVersion kRelease13(1, 3, 0);
+
+// SPARSE adds a new index type that 1.3 readers cannot construct.
+constexpr vmsdk::ValkeyVersion kRelease14(1, 4, 0);
 
 }  // namespace valkey_search
 

@@ -75,17 +75,17 @@ WINDOW limits contributions per arm, not necessarily the underlying scan work.
 ## Compatibility
 
 This implementation targets Valkey 9.1 or later. Sparse fields support HASH
-input and KNN queries. The stored schema uses a new protobuf field type and
-currently declares the development branch's minimum module version of 1.3.0.
-The released 1.3.0 module cannot read SPARSE. Before release, the schema
-minimum must identify the first release that ships this field. Until then,
-pin the exact SPARSE-capable build on every primary, replica and replacement
-node before creating or restoring a sparse schema.
+input and KNN queries. This development build uses Search 1.4.0 as the
+minimum reader version for schemas containing SPARSE. Schemas without
+SPARSE retain their existing minimum. Search 1.3.x rejects a newer snapshot
+or metadata update as a whole, so unrelated indexes in it are also unavailable
+to the older reader.
 
-An older build with the same version can pass the version check and then
-fail to load the RDB or reconcile metadata for other indexes. Do not let
-such a node rejoin a cluster containing sparse schemas. Keep a tested
-pre-activation backup and the capable binary available for recovery.
+Upgrade every primary, replica and replacement node before creating or
+restoring a sparse schema. Keep a tested pre-activation backup. Earlier
+development snapshots stamped 1.3.0 can pass the version check on a reader
+without SPARSE support. Restore those on a capable build and save a new
+snapshot before distributing them.
 
 To prepare a downgrade, keep the capable build running. Stop sparse schema
 creation, save the schema definitions and use `FT.DROPINDEX` for every index

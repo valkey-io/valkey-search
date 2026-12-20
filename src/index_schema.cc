@@ -2651,11 +2651,15 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
         "Unable to unpack metadata for index schema fingerprint "
         "calculation");
   }
+  // A FILTER is only understood from 1.3.0. An older module does not know the
+  // proto field, so it would load the index, silently ignore the filter, and
+  // index every key the filter exists to exclude -- a wrong index rather than
+  // a failed load. Recording 1.3.0 makes that RDB refuse to load instead.
   bool has_text_index = false;
-  bool requires_13 = unpacked->has_filter();
+  auto minimum = unpacked->has_filter() ? kRelease13 : kRelease10;
   for (const auto &attr : unpacked->attributes()) {
     if (attr.index().has_sparse_index()) {
-      requires_13 = true;
+      minimum = kRelease14;
     }
     if (attr.index().has_text_index()) {
       has_text_index = true;
@@ -2664,14 +2668,10 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
       const auto dt = attr.index().vector_index().vector_data_type();
       if (dt == data_model::VECTOR_DATA_TYPE_FLOAT16 ||
           dt == data_model::VECTOR_DATA_TYPE_BFLOAT16) {
-        requires_13 = true;
+        minimum = std::max(minimum, kRelease13);
       }
     }
   }
-  // A FILTER is only understood from 1.3.0. An older module does not know the
-  // proto field, so it would load the index, silently ignore the filter, and
-  // index every key the filter exists to exclude -- a wrong index rather than
-  // a failed load. Recording 1.3.0 makes that RDB refuse to load instead.
   if (has_text_index) {
     auto lang =
         indexes::text::LanguageRegistry::Instance().Get(unpacked->language());
@@ -2680,20 +2680,15 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
           data_model::Language_Name(unpacked->language()),
           " is not supported in module version ", kModuleVersion.ToString()));
     }
-    auto min_lang_version = lang->MinRequiredVersion();
-    return std::max(min_lang_version, requires_13 ? kRelease13 : kRelease12);
-  }
-  if (requires_13) {
-    return kRelease13;
+    return std::max({minimum, kRelease12, lang->MinRequiredVersion()});
   }
   if ((unpacked->has_db_num() && unpacked->db_num() != 0) ||
       vmsdk::ParseDbTag(unpacked->name()).has_value()) {
     // Both use the "{<db>}<name>" id. A DB 0 name that starts with a DB tag
     // gets "{0}" (coordinator::ObjName::Encode).
-    return kRelease11;
-  } else {
-    return kRelease10;
+    minimum = std::max(minimum, kRelease11);
   }
+  return minimum;
 }
 
 absl::StatusOr<std::unique_ptr<expr::Expression::AttributeReference>>

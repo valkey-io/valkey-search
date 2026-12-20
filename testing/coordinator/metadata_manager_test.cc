@@ -28,6 +28,7 @@
 #include "src/coordinator/client_pool.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/util.h"
+#include "src/index_schema.h"
 #include "src/version.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
@@ -429,7 +430,7 @@ INSTANTIATE_TEST_SUITE_P(
                 version_header {
                   top_level_version: 2
                   top_level_fingerprint: 1130665396559467152
-                  top_level_min_version: 1
+                  top_level_min_version: 0
                 }
                 type_namespace_map {
                   key: "my_type"
@@ -607,7 +608,7 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
           });
           return type_to_register.status_to_return;
         },
-        [](auto) { return kModuleVersion; },
+        [](auto) { return 0; },
         [](absl::string_view, const google::protobuf::Any&) {
           return absl::OkStatus();
         },
@@ -1780,6 +1781,48 @@ class MetadataManagerTest : public vmsdk::ValkeyTest {
   }
 };
 
+TEST_F(MetadataManagerTest, MinimumTracksSurvivingSchemasAcrossMergeAndDrop) {
+  auto& manager = *test_metadata_manager_;
+  manager.RegisterType(
+      "schema", [](const auto&) { return uint64_t{1}; },
+      [](const auto&, const auto*, uint64_t, uint32_t) {
+        return absl::OkStatus();
+      },
+      IndexSchema::GetMinVersion,
+      [](absl::string_view, const auto&) { return absl::OkStatus(); });
+
+  // During RDB load the live schemas may not exist yet. Derive the minimum
+  // from the merged entries even when the incoming header predates SPARSE.
+  auto merge = [&](const data_model::IndexSchema& schema) {
+    GlobalMetadata incoming;
+    auto& schemas = (*incoming.mutable_type_namespace_map())["schema"];
+    auto& entry = (*schemas.mutable_entries())[schema.name()];
+    entry.mutable_content()->PackFrom(schema);
+    return manager.ReconcileMetadata(incoming, "test",
+                                     /*trigger_callbacks=*/false);
+  };
+  auto minimum = [&] {
+    return manager.GetGlobalMetadata()
+        ->version_header()
+        .top_level_min_version();
+  };
+
+  data_model::IndexSchema sparse;
+  sparse.set_name("sparse");
+  sparse.add_attributes()->mutable_index()->mutable_sparse_index();
+  VMSDK_EXPECT_OK(merge(sparse));
+  EXPECT_EQ(minimum(), kRelease14.ToInt());
+
+  data_model::IndexSchema tag;
+  tag.set_name("tag");
+  tag.add_attributes()->mutable_index()->mutable_tag_index();
+  VMSDK_EXPECT_OK(merge(tag));
+  EXPECT_EQ(minimum(), kRelease14.ToInt());
+
+  VMSDK_EXPECT_OK(manager.DeleteEntry("schema", ObjName(0, "sparse")));
+  EXPECT_EQ(minimum(), kRelease10.ToInt());
+}
+
 TEST_F(MetadataManagerTest, CompatibleMinimumVersionIgnoresHighCounter) {
   GlobalMetadata proposed_metadata;
   auto* header = proposed_metadata.mutable_version_header();
@@ -2469,6 +2512,8 @@ TEST_F(MetadataManagerTest, CreateEntryOnReplicaTriggersCallbackDuringLoading) {
   EXPECT_TRUE(calls[0].has_content);
   EXPECT_EQ(calls[0].fingerprint, 111);
   EXPECT_EQ(calls[0].version, 1);
+  EXPECT_EQ(
+      manager.GetGlobalMetadata()->version_header().top_level_min_version(), 1);
 
   // 2. DROP tombstone during AOF LOADING must invoke callback with nullptr.
   GlobalMetadataEntry drop_entry;
@@ -2481,6 +2526,8 @@ TEST_F(MetadataManagerTest, CreateEntryOnReplicaTriggersCallbackDuringLoading) {
   ASSERT_EQ(calls.size(), 2);
   EXPECT_FALSE(calls[1].has_content);
   EXPECT_EQ(calls[1].version, 2);
+  EXPECT_EQ(
+      manager.GetGlobalMetadata()->version_header().top_level_min_version(), 0);
 
   // 3. RE-CREATE during AOF LOADING must invoke callback with new schema.
   GlobalMetadataEntry recreate_entry;
@@ -2497,6 +2544,8 @@ TEST_F(MetadataManagerTest, CreateEntryOnReplicaTriggersCallbackDuringLoading) {
   EXPECT_TRUE(calls[2].has_content);
   EXPECT_EQ(calls[2].fingerprint, 333);
   EXPECT_EQ(calls[2].version, 3);
+  EXPECT_EQ(
+      manager.GetGlobalMetadata()->version_header().top_level_min_version(), 1);
 
   // 4. Callback error during LOADING must propagate without mutating metadata.
   next_status = absl::InternalError("callback failed");

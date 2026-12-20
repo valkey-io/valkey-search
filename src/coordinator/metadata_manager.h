@@ -76,8 +76,6 @@ class MetadataManager {
       const google::protobuf::Map<std::string, GlobalMetadataEntryMap>
           &type_namespace_map);
 
-  absl::StatusOr<vmsdk::ValkeyVersion> ComputeMinVersion() const;
-
   absl::Status TriggerCallbacks(absl::string_view type_name,
                                 const ObjName &obj_name,
                                 const GlobalMetadataEntry &entry);
@@ -177,6 +175,8 @@ class MetadataManager {
     MinVersionCallback min_version_callback;
     ValidateCallback validate_callback;
   };
+  absl::StatusOr<vmsdk::ValkeyVersion> ComputeMinVersion(
+      const GlobalMetadata &metadata) const;
   absl::StatusOr<uint64_t> ComputeFingerprint(
       absl::string_view type_name, const google::protobuf::Any &contents,
       absl::flat_hash_map<std::string, RegisteredType> &registered_types);

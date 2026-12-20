@@ -140,7 +140,7 @@ SchemaManager::SchemaManager(
           return this->OnMetadataCallback(obj_name, metadata, fingerprint,
                                           version);
         },
-        [this](auto) { return this->GetMinVersion(); }, ValidateMetadata);
+        IndexSchema::GetMinVersion, ValidateMetadata);
   }
 }
 

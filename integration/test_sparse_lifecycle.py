@@ -4,7 +4,8 @@ import random
 
 import pytest
 from test_managed_sparse import search, sparse
-from valkey_search_test_case import ValkeySearchTestCaseBase
+from valkey_search_test_case import (ValkeySearchClusterTestCaseDebugMode,
+                                     ValkeySearchTestCaseBase)
 from valkeytestframework.conftest import resource_port_tracker
 from valkeytestframework.util import waiters
 
@@ -205,3 +206,28 @@ class TestSparseAof(ValkeySearchTestCaseBase):
         expect_hits(c, [(1, 1)], [(b"doc:a", -5), (b"doc:c", 2)])
         c.hset("doc:a", "s", sparse([(9, 1)]))
         expect_hits(c, [(1, 1)], [(b"doc:c", 2)])
+
+
+class TestSparseMetadata(ValkeySearchClusterTestCaseDebugMode):
+    """Check the minimum reader version on peers and their replicas."""
+
+    REPLICAS_COUNT = 1
+
+    def test_drop_lowers_minimum_on_every_node(self):
+        """Keep TAG usable after dropping the last SPARSE schema."""
+        clients = self.get_all_primary_clients()
+        clients += [group.replicas[0].client for group in self.replication_groups]
+
+        def expect_minimum(version):
+            header = f"top_level_min_version: {version}".encode()
+            for client in clients:
+                waiters.wait_for_true(
+                    lambda: header in client.execute_command("FT._DEBUG", "SHOW_METADATA"),
+                    timeout=15)
+
+        primary = clients[0]
+        primary.execute_command("FT.CREATE", "regions", "SCHEMA", "region", "TAG")
+        create_index(primary)
+        expect_minimum((1 << 16) | (4 << 8))
+        primary.execute_command("FT.DROPINDEX", "idx")
+        expect_minimum(1 << 16)

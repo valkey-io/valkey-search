@@ -22,8 +22,8 @@ namespace valkey_search::indexes {
 class Sparse : public IndexBase {
  public:
   struct Entry {
-    uint32_t dimension;
-    float weight;
+    uint32_t dimension = 0;
+    float weight = 0.0f;
     uint32_t posting_offset = 0;
   };
   Sparse() : IndexBase(IndexerType::kSparse) {}

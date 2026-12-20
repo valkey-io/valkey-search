@@ -814,25 +814,12 @@ void EvaluatePrefilteredKeys(
     entries_fetchers.pop();
     auto iterator = fetcher->Begin();
     while (!iterator->Done()) {
-      if (parameters.cancellation_token.IsCancelled()) {
-        return;
-      }
       const auto &key = **iterator;
-      // 1. Skip if already processed (only if dedup is needed)
-      if (needs_dedup && result_keys.contains(key->Str().data())) {
-        iterator->Next();
-        continue;
-      }
-      // 2. Skip keys not in the INKEYS set (when specified).
-      if (parameters.inkeys.has_value() &&
-          !parameters.inkeys->contains(key->Str())) {
-        iterator->Next();
-        continue;
-      }
-      bool matched = true;
-      if (requires_prefilter_evaluation) {
+      bool matched =
+          (!needs_dedup || !result_keys.contains(key->Str().data())) &&
+          (!parameters.inkeys || parameters.inkeys->contains(key->Str()));
+      if (matched && requires_prefilter_evaluation) {
         BACKGROUND_PAUSEPOINT("search_prefilter_eval");
-        // 3. Evaluate predicate
         matched = key_evaluator.Evaluate(
             *parameters.filter_parse_results.root_predicate, key);
       }
@@ -846,7 +833,12 @@ void EvaluatePrefilteredKeys(
           return;
         }
       }
+      // Preserve the first partial result and poll even for duplicates and
+      // keys excluded by INKEYS.
       iterator->Next();
+      if (parameters.cancellation_token.IsCancelled()) {
+        return;
+      }
     }
   }
 }

@@ -153,15 +153,24 @@ DEV_INTEGER_COUNTER(rdb_stats, rdb_load_mutation_entries);
 DEV_INTEGER_COUNTER(rdb_stats, rdb_save_backfilling_indexes);
 DEV_INTEGER_COUNTER(rdb_stats, rdb_load_backfilling_indexes);
 
-IndexSchema::BackfillJob::BackfillJob(ValkeyModuleCtx *ctx,
-                                      absl::string_view name, int db_num)
-    : cursor(vmsdk::MakeUniqueValkeyScanCursor()) {
-  scan_ctx = vmsdk::MakeUniqueValkeyDetachedThreadSafeContext(ctx);
-  ValkeyModule_SelectDb(scan_ctx.get(), db_num);
-  db_size = ValkeyModule_DbSize(scan_ctx.get());
+void IndexSchema::BackfillJob::Start(ValkeyModuleCtx *ctx,
+                                     absl::string_view name, int db_num) {
+  cursor_ = vmsdk::MakeUniqueValkeyScanCursor();
+  stopwatch_.Reset();
+  scan_ctx_ = vmsdk::MakeUniqueValkeyDetachedThreadSafeContext(ctx);
+  scanned_key_count_ = 0;
+  paused_by_oom_ = false;
+  SelectDb(db_num);
+  db_size_ = ValkeyModule_DbSize(scan_ctx_.get());
   VMSDK_LOG_EVERY_N_SEC(NOTICE, ctx, 1)
       << "Starting backfill for index schema in DB " << db_num << ": "
-      << vmsdk::config::RedactIfNeeded(name) << " (size: " << db_size << ")";
+      << vmsdk::config::RedactIfNeeded(name) << " (size: " << db_size_ << ")";
+}
+
+void IndexSchema::BackfillJob::SelectDb(int db_num) {
+  if (!IsScanDone()) {
+    ValkeyModule_SelectDb(scan_ctx_.get(), db_num);
+  }
 }
 
 namespace {
@@ -327,7 +336,7 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
                                  index_schema_proto.name())
                           << " created with skip_initial_scan. "
                              "Marking backfill as done.";
-    res->backfill_job_.Get()->MarkScanAsDone();
+    res->backfill_job_.Get().MarkScanAsDone();
   }
   return res;
 }
@@ -399,7 +408,7 @@ IndexSchema::IndexSchema(ValkeyModuleCtx *ctx,
 
 absl::Status IndexSchema::Init(ValkeyModuleCtx *ctx) {
   VMSDK_RETURN_IF_ERROR(keyspace_event_manager_->InsertSubscription(ctx, this));
-  backfill_job_ = std::make_optional<BackfillJob>(ctx, name_, db_num_);
+  backfill_job_.Get().Start(ctx, name_, db_num_);
   return absl::OkStatus();
 }
 
@@ -1170,20 +1179,6 @@ void IndexSchema::ProcessSingleMutationAsync(ValkeyModuleCtx *ctx,
   }
 }
 
-void IndexSchema::BackfillScanCallback(ValkeyModuleCtx *ctx,
-                                       ValkeyModuleString *keyname,
-                                       ValkeyModuleKey *key, void *privdata) {
-  IndexSchema *index_schema = reinterpret_cast<IndexSchema *>(privdata);
-  index_schema->backfill_job_.Get()->scanned_key_count++;
-  auto key_prefixes = index_schema->GetKeyPrefixes();
-  auto key_cstr = vmsdk::ToStringView(keyname);
-  if (std::ranges::any_of(key_prefixes, [&key_cstr](const auto &key_prefix) {
-        return key_cstr.starts_with(key_prefix);
-      })) {
-    index_schema->ProcessKeyspaceNotification(ctx, keyname, true);
-  }
-}
-
 CONTROLLED_BOOLEAN(StopBackfill, false);
 CONTROLLED_BOOLEAN(ForceRDBLoadFailure, false);
 
@@ -1314,10 +1309,12 @@ void IndexSchema::MigrateWriterMaps(size_t n) {
   }
 }
 
-uint32_t IndexSchema::PerformBackfill(ValkeyModuleCtx *ctx,
-                                      uint32_t batch_size) {
-  auto &backfill_job = backfill_job_.Get();
-  if (!backfill_job.has_value() || backfill_job->IsScanDone()) {
+template <typename OnKey>
+uint32_t IndexSchema::BackfillJob::ScanBatch(ValkeyModuleCtx *ctx,
+                                             uint32_t batch_size,
+                                             absl::string_view name,
+                                             const OnKey &on_key) {
+  if (IsScanDone()) {
     return 0;
   }
 
@@ -1326,54 +1323,76 @@ uint32_t IndexSchema::PerformBackfill(ValkeyModuleCtx *ctx,
     return 0;
   }
 
-  backfill_job->paused_by_oom = false;
+  paused_by_oom_ = false;
 
   // We need to ensure the DB size is monotonically increasing, since it could
   // change during the backfill, in which case we may show incorrect progress.
-  backfill_job->db_size =
-      std::max(backfill_job->db_size,
-               (uint64_t)ValkeyModule_DbSize(backfill_job->scan_ctx.get()));
+  db_size_ = std::max(
+      db_size_, static_cast<uint64_t>(ValkeyModule_DbSize(scan_ctx_.get())));
 
-  uint64_t start_scan_count = backfill_job->scanned_key_count;
-  uint64_t &current_scan_count = backfill_job->scanned_key_count;
-  while (current_scan_count - start_scan_count < batch_size) {
+  // ValkeyModule_Scan calls the callback synchronously.
+  struct ScanData {
+    uint64_t &scanned;
+    const OnKey &on_key;
+  } data{scanned_key_count_, on_key};
+  constexpr ValkeyModuleScanCB visit = [](ValkeyModuleCtx *scan_ctx,
+                                          ValkeyModuleString *keyname,
+                                          ValkeyModuleKey *, void *privdata) {
+    auto &scan = *static_cast<ScanData *>(privdata);
+    ++scan.scanned;
+    scan.on_key(scan_ctx, keyname);
+  };
+
+  // A scan visits a whole bucket, so count every key even if the last
+  // bucket exceeds the requested batch size or contains no matching keys.
+  const uint64_t start_scan_count = scanned_key_count_;
+  while (scanned_key_count_ - start_scan_count < batch_size) {
     auto ctx_flags = ValkeyModule_GetContextFlags(ctx);
     if (ctx_flags & VALKEYMODULE_CTX_FLAGS_OOM) {
-      backfill_job->paused_by_oom = true;
-      return 0;
+      paused_by_oom_ = true;
+      break;
     }
 
-    // Scan will return zero if there are no more keys to scan. This could be
-    // the case either if there are no keys at all or if we have reached the
-    // end of the current iteration. Because of this, we use the scanned key
-    // count to know how many keys we have scanned in total (either zero or
-    // one).
-    if (!ValkeyModule_Scan(backfill_job->scan_ctx.get(),
-                           backfill_job->cursor.get(), BackfillScanCallback,
-                           reinterpret_cast<void *>(this))) {
+    if (!ValkeyModule_Scan(scan_ctx_.get(), cursor_.get(), visit, &data)) {
       VMSDK_LOG_EVERY_N_SEC(NOTICE, ctx, 1)
-          << "Index schema " << vmsdk::config::RedactIfNeeded(name_)
-          << " finished backfill. Scanned " << backfill_job->scanned_key_count
-          << " keys in "
-          << absl::FormatDuration(backfill_job->stopwatch.Duration());
-      uint32_t res = current_scan_count - start_scan_count;
-      backfill_job->MarkScanAsDone();
-      return res;
+          << "Index schema " << vmsdk::config::RedactIfNeeded(name)
+          << " finished backfill. Scanned " << scanned_key_count_ << " keys in "
+          << absl::FormatDuration(stopwatch_.Duration());
+      MarkScanAsDone();
+      break;
     }
   }
-  return current_scan_count - start_scan_count;
+  return scanned_key_count_ - start_scan_count;
+}
+
+uint32_t IndexSchema::PerformBackfill(ValkeyModuleCtx *ctx,
+                                      uint32_t batch_size) {
+  auto process_key = [this](ValkeyModuleCtx *scan_ctx,
+                            ValkeyModuleString *key) {
+    const auto name = vmsdk::ToStringView(key);
+    if (std::ranges::any_of(
+            subscribed_key_prefixes_,
+            [name](const auto &prefix) { return name.starts_with(prefix); })) {
+      ProcessKeyspaceNotification(scan_ctx, key, /*from_backfill=*/true);
+    }
+  };
+  auto &job = backfill_job_.Get();
+  const auto scanned = job.ScanBatch(ctx, batch_size, name_, process_key);
+  // A batch paused by OOM does not consume the remaining cron budget.
+  return job.IsPausedByOom() ? 0 : scanned;
 }
 
 float IndexSchema::GetBackfillPercent() const {
-  const auto &backfill_job = backfill_job_.Get();
-  if (!IsBackfillInProgress() || (backfill_job->db_size == 0)) {
+  const auto &job = backfill_job_.Get();
+  const auto db_size = job.GetDbSize();
+  if (!IsBackfillInProgress() || db_size == 0) {
     return 1;
   }
-  DCHECK(backfill_job->scanned_key_count >= stats_.backfill_inqueue_tasks);
-  auto processed_keys =
-      backfill_job->scanned_key_count - stats_.backfill_inqueue_tasks;
-  if (backfill_job->scanned_key_count < stats_.backfill_inqueue_tasks ||
-      backfill_job->db_size < processed_keys) {
+  const auto scanned = job.GetScannedKeyCount();
+  const uint32_t pending = stats_.backfill_inqueue_tasks;
+  DCHECK(scanned >= pending);
+  const auto processed_keys = scanned - pending;
+  if (scanned < pending || db_size < processed_keys) {
     // This is a special case. Our scanned key count could be bigger than the
     // DB size if we have resized the hash table during the scan, causing us
     // to reiterate over keys we have already processed. The number of keys
@@ -1382,14 +1401,14 @@ float IndexSchema::GetBackfillPercent() const {
     // state for long.
     return 0.99;
   }
-  return (float)processed_keys / backfill_job->db_size;
+  return static_cast<float>(processed_keys) / db_size;
 }
 
 absl::string_view IndexSchema::GetStateForInfo() const {
   if (!IsBackfillInProgress()) {
     return "ready";
   }
-  if (backfill_job_.Get()->paused_by_oom) {
+  if (backfill_job_.Get().IsPausedByOom()) {
     return "backfill_paused_by_oom";
   }
   return "backfill_in_progress";
@@ -2131,7 +2150,7 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
               if (!supplemental_content->mutation_queue_header()
                        .backfilling()) {
                 VMSDK_LOG(DEBUG, ctx) << "Backfill suppressed.";
-                index_schema->backfill_job_.Get()->MarkScanAsDone();
+                index_schema->backfill_job_.Get().MarkScanAsDone();
               } else {
                 rdb_load_backfilling_indexes.Increment();
               }
@@ -2185,10 +2204,7 @@ void IndexSchema::OnSwapDB(ValkeyModuleSwapDbInfo *swap_db_info) {
       attribute.GetIndex()->OnSwapDB(db_to_swap_to);
     }
   }
-  auto &backfill_job = backfill_job_.Get();
-  if (IsBackfillInProgress() && !backfill_job->IsScanDone()) {
-    ValkeyModule_SelectDb(backfill_job->scan_ctx.get(), db_to_swap_to);
-  }
+  backfill_job_.Get().SelectDb(db_to_swap_to);
 }
 
 void IndexSchema::DrainMutationQueue(ValkeyModuleCtx *ctx) const {
@@ -2223,10 +2239,9 @@ void IndexSchema::OnLoadingEnded(ValkeyModuleCtx *ctx) {
     VMSDK_LOG(NOTICE, ctx) << "RDB load completed, "
                            << " Mutation Queue contains "
                            << GetMutatedRecordsSize() << " entries."
-                           << (backfill_job_.Get().has_value() &&
-                                       !backfill_job_.Get()->IsScanDone()
-                                   ? " Backfill still required."
-                                   : " Backfill not needed.");
+                           << (backfill_job_.Get().IsScanDone()
+                                   ? " Backfill not needed."
+                                   : " Backfill still required.");
     if (options::GetDrainMutationQueueOnLoad().GetValue()) {
       DrainMutationQueue(ctx);
     }
@@ -2504,7 +2519,7 @@ void IndexSchema::MarkAsDestructing() {
     }
   }
 
-  backfill_job_.Get()->MarkScanAsDone();
+  backfill_job_.Get().MarkScanAsDone();
 
   absl::flat_hash_map<indexes::VectorBase *, std::vector<InternedStringPtr>>
       pending_keys_by_index;
@@ -2593,14 +2608,12 @@ IndexSchema::InfoIndexPartitionData IndexSchema::Stats::GetStats() const {
 
 // backfill scanned key count
 uint64_t IndexSchema::GetBackfillScannedKeyCount() const {
-  const auto &backfill_job = backfill_job_.Get();
-  return backfill_job.has_value() ? backfill_job->scanned_key_count : 0;
+  return backfill_job_.Get().GetScannedKeyCount();
 }
 
 // backfill database size
 uint64_t IndexSchema::GetBackfillDbSize() const {
-  const auto &backfill_job = backfill_job_.Get();
-  return backfill_job.has_value() ? backfill_job->db_size : 0;
+  return backfill_job_.Get().GetDbSize();
 }
 
 IndexSchema::InfoIndexPartitionData IndexSchema::GetInfoIndexPartitionData()

@@ -452,6 +452,36 @@ absl::StatusOr<float> RecomputeCurrentDistance(
                                         parameters.query);
 }
 
+void RankHeadFirst(std::vector<indexes::Neighbor> &neighbors,
+                   const query::SearchParameters &parameters, size_t head) {
+  const auto head_end = neighbors.begin() + std::min(head, neighbors.size());
+  // A KNN query's results are the K nearest, whatever the reply then orders
+  // them by (a tag=>[KNN] query orders by relevance): the coordinator keeps
+  // the K nearest. Any other query's are its most relevant.
+  if (parameters.IsVectorQuery()) {
+    std::partial_sort(neighbors.begin(), head_end, neighbors.end(),
+                      query::RanksBeforeByDistance());
+  } else {
+    std::partial_sort(neighbors.begin(), head_end, neighbors.end(),
+                      query::RanksBeforeByRelevance());
+  }
+}
+
+size_t MoveChangedIntoHead(std::vector<indexes::Neighbor> &neighbors,
+                           const query::SearchParameters &parameters,
+                           size_t head) {
+  const auto &index_schema = *parameters.index_schema;
+  // A key the index no longer tracks has no sequence number: it left the
+  // index, and the head's checks drop it, as the single-round reply does.
+  const auto changed_end = std::stable_partition(
+      neighbors.begin() + std::min(head, neighbors.size()), neighbors.end(),
+      [&index_schema](const indexes::Neighbor &neighbor) {
+        return index_schema.TryGetDbMutationSequenceNumber(
+                   neighbor.external_id) != neighbor.sequence_number;
+      });
+  return static_cast<size_t>(changed_end - neighbors.begin());
+}
+
 // Adds all local content for neighbors to the list of neighbors.
 //
 // Any neighbors already contained in the attribute content map will be skipped.
@@ -460,7 +490,11 @@ void ProcessNeighborsForReply(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     std::vector<indexes::Neighbor> &neighbors,
     const query::SearchParameters &parameters,
-    const std::optional<std::string> &vector_identifier) {
+    const std::optional<std::string> &vector_identifier, size_t head_limit) {
+  // Everything below -- fetch, revalidation, removal, re-ranking -- applies to
+  // the head only; the tail is left exactly as it came in.
+  const auto head_end =
+      neighbors.begin() + std::min(head_limit, neighbors.size());
   const auto max_content_size =
       options::GetMaxSearchResultRecordSize().GetValue();
   const auto max_content_fields =
@@ -495,7 +529,8 @@ void ProcessNeighborsForReply(
   // the rest of the reply, so leaf resolution runs once instead of once per
   // recomputed document.
   std::unique_ptr<query::QueryContext> query_ctx;
-  for (auto &neighbor : neighbors) {
+  for (auto it = neighbors.begin(); it != head_end; ++it) {
+    auto &neighbor = *it;
     // Remote neighbors (from fanout) always have attribute_contents populated,
     // so they skip this entire block. Only local neighbors without content
     // reach the slot ownership check below.
@@ -602,14 +637,13 @@ void ProcessNeighborsForReply(
       neighbor.attribute_contents = std::move(content.value());
     }
   }
-  // Remove all entries that don't have content now.
+  // Remove all head entries that don't have content now.
   // TODO: incorporate a retry in case of removal.
-  neighbors.erase(
-      std::remove_if(neighbors.begin(), neighbors.end(),
-                     [](const indexes::Neighbor &neighbor) {
-                       return !neighbor.attribute_contents.has_value();
-                     }),
-      neighbors.end());
+  const auto survivors_end = std::remove_if(
+      neighbors.begin(), head_end, [](const indexes::Neighbor &neighbor) {
+        return !neighbor.attribute_contents.has_value();
+      });
+  const auto kept_head = neighbors.erase(survivors_end, head_end);
 
   // Re-rank survivors when any score was recomputed: a document mutated
   // between shard-side scoring and this content fetch, so VerifyFilter
@@ -623,15 +657,8 @@ void ProcessNeighborsForReply(
   // when SORTBY is present (explicit ordering wins).
   if (any_score_recomputed && !neighbors.empty() && !ranks_on_distance &&
       !parameters.sortby_parameter.has_value()) {
-    std::stable_sort(
-        neighbors.begin(), neighbors.end(),
-        [](const indexes::Neighbor &a, const indexes::Neighbor &b) {
-          if (a.score != b.score) {
-            return a.score > b.score;
-          }
-          // Tie-break on key ascending for a deterministic result order
-          return a.external_id->Str() < b.external_id->Str();
-        });
+    std::stable_sort(neighbors.begin(), kept_head,
+                     query::RanksBeforeByRelevance());
   }
 
   // And the same for a refreshed distance, which sorts the other way: a KNN
@@ -640,14 +667,8 @@ void ProcessNeighborsForReply(
   // has just corrected.
   if (any_distance_recomputed && !neighbors.empty() && ranks_on_distance &&
       !parameters.sortby_parameter.has_value()) {
-    std::stable_sort(
-        neighbors.begin(), neighbors.end(),
-        [](const indexes::Neighbor &a, const indexes::Neighbor &b) {
-          if (a.distance != b.distance) {
-            return a.distance < b.distance;
-          }
-          return a.external_id->Str() < b.external_id->Str();
-        });
+    std::stable_sort(neighbors.begin(), kept_head,
+                     query::RanksBeforeByDistance());
   }
 }
 

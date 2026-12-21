@@ -12,6 +12,7 @@
 #include "absl/time/clock.h"
 #include "src/coordinator/metadata_manager.h"
 #include "src/cursor.h"
+#include "src/index_schema.h"
 #include "src/indexes/vector_svs.h"
 #include "src/schema_manager.h"
 #include "src/utils/string_interning.h"
@@ -42,6 +43,10 @@ void OnFlushDBCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
 void OnLoadingCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
                        uint64_t subevent, void *data) {
   SchemaManager::Instance().OnLoadingCallback(ctx, eid, subevent, data);
+  if (subevent == VALKEYMODULE_SUBEVENT_LOADING_ENDED ||
+      subevent == VALKEYMODULE_SUBEVENT_LOADING_FAILED) {
+    VectorRegistry::Instance().OnLoadingEnded();
+  }
   if (coordinator::MetadataManager::IsInitialized()) {
     coordinator::MetadataManager::Instance().OnLoadingCallback(ctx, eid,
                                                                subevent, data);
@@ -63,11 +68,14 @@ void OnServerCronCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
     coordinator::MetadataManager::Instance().OnServerCronCallback(
         ctx, eid, subevent, data);
   }
-  VectorRegistry::Instance().OnServerCronCallback(ctx, eid, subevent, data);
-  // Drain the intern store's hash-table background without any traffic.
   if (vmsdk::HugeMapAdvisoryMigrationEnabled()) {
-    StringInternStore::MigrateSome(vmsdk::HugeMapCronMigrateBatch());
+    const auto batch =
+        vmsdk::HugeMapCronMigrateBatch(ValkeyModule_GetContextFlags(ctx));
+    IndexSchema::MigrateRequestedHugeMaps(batch);
+    VectorRegistry::Instance().MigrateSome(batch);
+    StringInternStore::MigrateSome(batch);
   }
+  VectorRegistry::Instance().OnServerCronCallback(ctx, eid, subevent, data);
   if (CursorTable::HasInstance()) {
     CursorTable::Instance().ExpireIdle(absl::Now());
   }

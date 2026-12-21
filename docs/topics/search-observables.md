@@ -82,10 +82,16 @@ Valkey prefixes each field with `search_` and each section with `search_` in `IN
 | `vector_registry_shared_externally_cnt`                          | `vector_registry`  |    Count     | Count of vectors successfully shared with the engine's hash field, so only one copy is kept in memory                                                               |
 | `vector_registry_shared_externally_errors`                       | `vector_registry`  |    Count     | Count of failed attempts to share a vector with the engine's hash field                                                                                             |
 | `vector_registry_sharing_active`                                 | `vector_registry`  |   Boolean    | 1 if vector memory sharing with the engine is enabled, otherwise 0                                                                                                  |
+| `vector_externing_deferred_entry_cnt`                            | `vector_externing` |    Count     | Deprecated, always 0. Use the `vector_registry_*` fields instead                                                                                                    |
+| `vector_externing_entry_count`                                   | `vector_externing` |    Count     | Deprecated, always 0. Use the `vector_registry_*` fields instead                                                                                                    |
+| `vector_externing_generated_value_cnt`                           | `vector_externing` |    Count     | Deprecated, always 0. Use the `vector_registry_*` fields instead                                                                                                    |
+| `vector_externing_hash_extern_errors`                            | `vector_externing` |    Count     | Deprecated, always 0. Use the `vector_registry_*` fields instead                                                                                                    |
+| `vector_externing_lru_promote_cnt`                               | `vector_externing` |    Count     | Deprecated, always 0. Use the `vector_registry_*` fields instead                                                                                                    |
+| `vector_externing_num_lru_entries`                               | `vector_externing` |    Count     | Deprecated, always 0. Use the `vector_registry_*` fields instead                                                                                                    |
 
 ## Compatibility counters
 
 The `compatibility_usage` metric is a comma-separated list of `label=count` pairs. Each count is how often a legacy, incompatible
 behavior was used because `search.emulate-release` is set below the release that fixed it. See
-[Compatibility Defects](../../COMPATIBILITY.md#compatibility-defects) for the full list of labels and what each one changes. The metric
+[Compatibility Defects](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md#compatibility-defects) for the full list of labels and what each one changes. The metric
 is always reported; a label appears in the list only after its legacy behavior is first used, and an absent label has a count of 0.

@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -491,7 +492,13 @@ class MetadataManagerReconciliationTest
     : public ValkeySearchTestWithParam<MetadataManagerReconciliationTestParam> {
  public:
   std::unique_ptr<MockClientPool> mock_client_pool_;
-  MetadataManager* test_metadata_manager_;
+  MetadataManager* test_metadata_manager_{nullptr};
+
+  // Queues a reconciliation of kV2Metadata over kV1Metadata, runs
+  // before_apply just before the queued main-thread callback, and expects
+  // the callback to apply nothing.
+  void ExpectQueuedReconciliationSkipped(
+      absl::FunctionRef<void(int& context_flags)> before_apply);
 
  protected:
   void SetUp() override {
@@ -1632,8 +1639,8 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.test_name;
     });
 
-TEST_F(MetadataManagerReconciliationTest,
-       SkipsQueuedReconciliationAfterDemotion) {
+void MetadataManagerReconciliationTest::ExpectQueuedReconciliationSkipped(
+    absl::FunctionRef<void(int& context_flags)> before_apply) {
   GlobalMetadata existing_metadata;
   GlobalMetadata proposed_metadata;
   ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
@@ -1727,12 +1734,26 @@ TEST_F(MetadataManagerReconciliationTest,
   callback_thread.join();
 
   ASSERT_NE(pending_callback, nullptr);
-  context_flags = VALKEYMODULE_CTX_FLAGS_SLAVE;
+  before_apply(context_flags);
   pending_callback(pending_data);
 
   EXPECT_FALSE(callback_called);
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
       *test_metadata_manager_->GetGlobalMetadata(), existing_metadata));
+}
+
+TEST_F(MetadataManagerReconciliationTest,
+       SkipsQueuedReconciliationAfterDemotion) {
+  ExpectQueuedReconciliationSkipped(
+      [](int& context_flags) { context_flags = VALKEYMODULE_CTX_FLAGS_SLAVE; });
+}
+
+TEST_F(MetadataManagerReconciliationTest,
+       SkipsQueuedReconciliationWhileWritesPaused) {
+  ExpectQueuedReconciliationSkipped([](int&) {
+    EXPECT_CALL(*kMockValkeyModule, AvoidReplicaTraffic())
+        .WillOnce(testing::Return(1));
+  });
 }
 
 class MetadataManagerTest : public vmsdk::ValkeyTest {
@@ -2013,7 +2034,7 @@ class MetadataManagerTimestampTest : public MetadataManagerTest {
         .WillByDefault(testing::Return(mock_current_time_));
   }
 
-  mstime_t mock_current_time_;
+  mstime_t mock_current_time_{0};
 };
 
 TEST_F(MetadataManagerTimestampTest, TestTimestampInitialization) {

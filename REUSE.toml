@@ -1,0 +1,11 @@
+version = 1
+
+# Files imported whole from valkey-io/valkey-doc. License from valkey-doc LICENSE at
+# 7c5512ae34b8c066db77e04058459c3603c958b5. Both files were written in 2026, so the
+# holder is the Valkey contributors, not the 2009-2014 line in valkey-doc COPYRIGHT.
+# The other pages in docs/ were contributed here and stay under the repository LICENSE.
+[[annotations]]
+path = ["docs/topics/search-monitoring.md", "docs/nav.yml"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026-present, Valkey contributors"
+SPDX-License-Identifier = "CC-BY-SA-4.0"

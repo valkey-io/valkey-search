@@ -45,6 +45,9 @@ config::Number &GetUtilityThreadCount();
 /// Return the configuration entry for search result background cleanup
 const config::Boolean &GetSearchResultBackgroundCleanup();
 
+/// Return the configuration entry for background shard reply
+const config::Boolean &GetBackgroundShardReply();
+
 /// Return the max time in seconds that the worker thread pool is
 /// suspended after fork started
 config::Number &GetMaxWorkerSuspensionSecs();
@@ -162,6 +165,17 @@ const config::Boolean &GetRdbWriteV2();
 
 /// Return the configuration entry for RDB read v2
 const config::Boolean &GetRdbReadV2();
+
+/// Return whether cluster FT.SEARCH bounds per-shard content
+/// (valkey-search#1324)
+const config::Boolean &GetFanoutBoundedContent();
+
+/// Return the target fraction of bounded-content queries that may restart
+double GetFanoutContentRefetchRatio();
+
+/// Return the least average content bytes per result at which a query is
+/// bounded
+config::Number &GetFanoutContentMinBytes();
 
 /// Return the threshold for async fanout operations
 config::Number &GetAsyncFanoutThreshold();

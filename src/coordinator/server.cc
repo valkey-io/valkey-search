@@ -7,6 +7,7 @@
 
 #include "src/coordinator/server.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -50,6 +51,8 @@
 namespace valkey_search::coordinator {
 
 CONTROLLED_SIZE_T(ForceRemoteFailCount, 0);
+// Test only: serve searches as a shard that predates content_limit would.
+CONTROLLED_BOOLEAN(ForceIgnoreContentLimit, false);
 CONTROLLED_SIZE_T(ForceIndexNotFoundError, 0);
 CONTROLLED_BOOLEAN(ForceServerQueueDepthExceeded, false);
 
@@ -97,14 +100,20 @@ void RecordSearchMetrics(bool failure,
   }
 }
 
+// `bounded_content` is set for a request carrying content_limit, where a
+// neighbor without content was deliberately left key and score only; it is
+// marked so the coordinator can tell it from a result with empty content.
 void SerializeNeighbors(SearchIndexPartitionResponse *response,
-                        const std::vector<indexes::Neighbor> &neighbors) {
+                        const std::vector<indexes::Neighbor> &neighbors,
+                        bool bounded_content) {
   for (const auto &neighbor : neighbors) {
     auto *neighbor_proto = response->add_neighbors();
     neighbor_proto->set_key(std::move(*neighbor.external_id));
     neighbor_proto->set_score(neighbor.score);
     neighbor_proto->set_distance(neighbor.distance);
-    if (neighbor.attribute_contents) {
+    if (!neighbor.attribute_contents) {
+      neighbor_proto->set_content_omitted(bounded_content);
+    } else {
       const auto &attribute_contents = neighbor.attribute_contents.value();
       for (const auto &[identifier, record] : attribute_contents) {
         auto contents = neighbor_proto->add_attribute_contents();
@@ -138,22 +147,28 @@ class RemoteResponderSearch : public query::SearchParameters {
   // would be wrong with no error anywhere to say so. So partial-results
   // tolerance, which is about losing a whole shard, does not apply per arm.
   bool multi_arm{false};
+  // Sends replies for main-thread completions; owned by Service.
+  ShardReplyDispatcher *reply_dispatcher{nullptr};
   void QueryCompleteBackground(
       std::unique_ptr<SearchParameters> self) override {
     CHECK(!vmsdk::IsMainThread());
     CHECK(NoProcessingRequired());
-    QueryCompleteImpl();
+    SendReply();
   }
 
   void QueryCompleteMainThread(
       std::unique_ptr<SearchParameters> self) override {
     CHECK(vmsdk::IsMainThread());
     CHECK(!NoProcessingRequired());
-    QueryCompleteImpl();
+    CHECK(this == self.get());
+    CHECK(reply_dispatcher != nullptr);
+    // Nothing here needs main, so the dispatcher may free it off main.
+    reply_dispatcher->Dispatch(std::unique_ptr<RemoteResponderSearch>(
+        static_cast<RemoteResponderSearch *>(self.release())));
   }
 
- private:
-  void QueryCompleteImpl() {
+  // Serializes the result and finishes the gRPC arm.
+  void SendReply() {
     if (!search_result.status.ok() && (!enable_partial_results || multi_arm)) {
       (*on_done)(ToGrpcStatus(search_result.status));
       RecordSearchMetrics(true, std::move(latency_sample));
@@ -165,13 +180,70 @@ class RemoteResponderSearch : public query::SearchParameters {
       RecordSearchMetrics(true, std::move(latency_sample));
       return;
     }
-    SerializeNeighbors(response, search_result.neighbors);
+    SerializeNeighbors(response, search_result.neighbors,
+                       content_limit.has_value());
     response->set_total_count(search_result.total_count);
     response->set_sortby_keyed_by_lookup_key(sortby_by_lookup_key);
     (*on_done)(grpc::Status::OK);
     RecordSearchMetrics(false, std::move(latency_sample));
   }
 };
+
+namespace {
+// Pool task: sends the reply, then frees the operation on the pool thread.
+class ShardReplyTask {
+ public:
+  ShardReplyTask(std::unique_ptr<RemoteResponderSearch> operation,
+                 std::atomic<size_t> *queued)
+      : operation_(std::move(operation)), queued_(queued) {}
+
+  void operator()() {
+    // Decrement first: once the reply is sent, Service may be destroyed.
+    queued_->fetch_sub(1, std::memory_order_relaxed);
+    operation_->SendReply();
+    operation_.reset();
+  }
+
+ private:
+  std::unique_ptr<RemoteResponderSearch> operation_;
+  std::atomic<size_t> *queued_;
+};
+
+// A reply queued on the reader pool during a write phase waits behind searches
+// parked on the index mutex. Offload only when no write is running or queued.
+bool PoolCanTakeReply(const RemoteResponderSearch &operation) {
+  auto *writer_pool = ValkeySearch::Instance().GetWriterThreadPool();
+  if (writer_pool != nullptr && writer_pool->QueueSize() > 0) {
+    return false;
+  }
+  return operation.index_schema != nullptr &&
+         !operation.index_schema->GetTimeSlicedMutex().InWritePhase();
+}
+}  // namespace
+
+void ShardReplyDispatcher::Dispatch(
+    std::unique_ptr<RemoteResponderSearch> operation) {
+  // A one-thread pool is also running the searches, so a reply queued there
+  // waits behind them while main sits idle. Reply inline instead.
+  if (pool_ == nullptr || pool_->Size() <= 1 ||
+      !options::GetBackgroundShardReply().GetValue()) {
+    operation->SendReply();
+    return;
+  }
+  if (!PoolCanTakeReply(*operation)) {
+    operation->SendReply();
+    return;
+  }
+  queued_.fetch_add(1, std::memory_order_relaxed);
+  // kMax runs the reply ahead of queued searches: a reply behind a deep search
+  // queue can miss the client's gRPC deadline after the search already ran.
+  auto refused = vmsdk::ScheduleOrReturn(
+      *pool_, ShardReplyTask(std::move(operation), &queued_),
+      vmsdk::ThreadPool::Priority::kMax);
+  if (refused) {
+    (*refused)();
+  }
+}
 
 grpc::Status Service::PerformSlotConsistencyCheck(
     uint64_t expected_slot_fingerprint) {
@@ -208,6 +280,7 @@ void Service::EnqueueSearchRequest(
     ArmCompletionCallback on_done) {
   search_operation->response = response;
   search_operation->latency_sample = std::move(latency_sample);
+  search_operation->reply_dispatcher = &reply_dispatcher_;
   // Keep a handle on the (move-only) completion callback. The operation is
   // about to be moved into SearchAsync, so on failure it is gone and cannot be
   // asked for its callback back; sharing it is what lets this frame finish the
@@ -244,6 +317,9 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
     auto search_operation = std::make_unique<RemoteResponderSearch>();
     VMSDK_RETURN_IF_ERROR(GRPCSearchRequestToParameters(
         request, context, search_operation.get()));
+    if (ForceIgnoreContentLimit.GetValue()) {
+      search_operation->content_limit.reset();
+    }
     search_operation->multi_arm = multi_arm;
 
     // perform index consistency check (index fingerprint/version), required
@@ -263,11 +339,16 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
     // Server-side queue depth check: reject partition requests when the reader
     // thread pool is overloaded. Without this, coordinators keep sending work
     // to an already-saturated node while its pair in the shard sits idle.
+    // Queued replies are not search load, so leave them out.
     auto configured_limit = options::GetMaxQueryQueueDepth().GetValue();
-    if (configured_limit > 0 && (ForceServerQueueDepthExceeded.GetValue() ||
-                                 reader_thread_pool_->QueueSize() >=
-                                     static_cast<size_t>(configured_limit))) {
-      return absl::ResourceExhaustedError(query::kQueueDepthMsg);
+    if (configured_limit > 0) {
+      size_t queued = reader_thread_pool_->QueueSize();
+      size_t replies = reply_dispatcher_.QueuedCount();
+      size_t searches = queued > replies ? queued - replies : 0;
+      if (ForceServerQueueDepthExceeded.GetValue() ||
+          searches >= static_cast<size_t>(configured_limit)) {
+        return absl::ResourceExhaustedError(query::kQueueDepthMsg);
+      }
     }
     EnqueueSearchRequest(std::move(search_operation), reader_thread_pool_,
                          detached_ctx_.get(), response,

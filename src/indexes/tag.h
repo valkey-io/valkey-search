@@ -130,6 +130,8 @@ class Tag : public IndexBase {
     InternedStringPtr current_;
   };
 
+  // Reads the index in place, so the caller must hold the time-sliced mutex in
+  // read phase for the life of the fetcher and its iterators.
   class EntriesFetcher : public EntriesFetcherBase {
    public:
     EntriesFetcher(std::vector<void *> matched_slots,

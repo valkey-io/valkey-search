@@ -80,7 +80,7 @@ struct ShardInfo {
   // map start slot to end slot
   absl::btree_map<uint16_t, uint16_t> owned_slots;
   // Hash of owned_slots
-  uint64_t slots_fingerprint;
+  uint64_t slots_fingerprint{0};
   NodeInfo GetRandomNode(bool replica_only, bool prefer_local) const;
   std::optional<NodeInfo> GetLocalNode(bool replica_only) const;
 };

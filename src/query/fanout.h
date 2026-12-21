@@ -21,12 +21,17 @@
 
 namespace valkey_search::query::fanout {
 
+// Whether a fan-out may bound per-shard content (fanout_content_bounding.h).
+// A restart runs with kDisabled, so it cannot restart again.
+enum class ContentBounding { kAllowed, kDisabled };
+
 absl::Status PerformSearchFanoutAsync(
     ValkeyModuleCtx* ctx,
     std::vector<vmsdk::cluster_map::NodeInfo>& search_targets,
     coordinator::ClientPool* coordinator_client_pool,
     std::unique_ptr<query::SearchParameters> parameters,
-    vmsdk::ThreadPool* thread_pool);
+    vmsdk::ThreadPool* thread_pool,
+    ContentBounding bounding = ContentBounding::kAllowed);
 
 // Cluster fanout for FT.HYBRID multi-arm search. Sends ONE
 // MultiSearchIndexPartition RPC per shard carrying every arm's

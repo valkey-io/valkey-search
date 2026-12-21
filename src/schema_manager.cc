@@ -140,7 +140,7 @@ SchemaManager::SchemaManager(
           return this->OnMetadataCallback(obj_name, metadata, fingerprint,
                                           version);
         },
-        [this](auto) { return this->GetMinVersion(); }, ValidateMetadata);
+        [this](auto) { return this->GetMinVersion(); }, NormalizeMetadataId);
   }
 }
 
@@ -475,22 +475,25 @@ absl::flat_hash_set<std::string> SchemaManager::GetIndexSchemasInDB(
   return GetIndexSchemasInDBInternal(db_num);
 }
 
-absl::Status SchemaManager::ValidateMetadata(
+absl::StatusOr<std::optional<std::string>> SchemaManager::NormalizeMetadataId(
     absl::string_view encoded_id, const google::protobuf::Any &metadata) {
   data_model::IndexSchema schema;
   if (!metadata.UnpackTo(&schema)) {
     return absl::InvalidArgumentError("Unable to unpack index schema");
   }
-  // Compare against the id this schema would be stored under, not the decoded
-  // id: decoding is ambiguous for db-0 names that start with a {<digits>} tag.
-  if (coordinator::ObjName(schema.db_num(), schema.name()).Encode() !=
-      encoded_id) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("index schema ", schema.db_num(), "/",
-                     vmsdk::config::RedactIfNeeded(schema.name()),
-                     " does not match its id"));
+  auto canonical_id =
+      coordinator::ObjName(schema.db_num(), schema.name()).Encode();
+  if (canonical_id == encoded_id) {
+    return std::nullopt;
   }
-  return absl::OkStatus();
+  // Older writers used the literal DB 0 name as the key. The live schema
+  // distinguishes that name from a database tag on an unrelated index.
+  if (schema.db_num() == 0 && schema.name() == encoded_id) {
+    return canonical_id;
+  }
+  return absl::InvalidArgumentError(absl::StrCat(
+      "index schema ", schema.db_num(), "/",
+      vmsdk::config::RedactIfNeeded(schema.name()), " does not match its id"));
 }
 
 absl::StatusOr<uint64_t> SchemaManager::ComputeFingerprint(

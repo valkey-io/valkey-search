@@ -717,7 +717,127 @@ TEST_F(SchemaManagerTest, ReplicaRejectsEntryWhoseIdDoesNotMatchItsSchema) {
   EXPECT_FALSE(SchemaManager::Instance().GetIndexSchema(0, "test_key").ok());
 }
 
-TEST(SchemaManagerValidateMetadataTest, ChecksIdAgainstContents) {
+TEST_F(SchemaManagerTest, RestoresLegacyMetadataWithNestedIndexNames) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+  auto &manager = coordinator::MetadataManager::Instance();
+  auto section = std::make_unique<data_model::RDBSection>();
+  section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
+  auto *entries =
+      (*section->mutable_global_metadata_contents()
+            ->mutable_type_namespace_map())[kSchemaManagerMetadataTypeName]
+          .mutable_entries();
+  auto schema = test_index_schema_proto_;
+  schema.set_db_num(0);
+  schema.set_name("{1}idx");
+  (*entries)["{1}idx"].mutable_content()->PackFrom(schema);
+  (*entries)["{1}idx"].set_version(1);
+  schema.set_name("{0}{1}idx");
+  (*entries)["{0}{1}idx"].mutable_content()->PackFrom(schema);
+  (*entries)["{0}{1}idx"].set_version(2);
+
+  manager.OnReplicationLoadStart(&fake_ctx_);
+  auto status = manager.LoadMetadata(&fake_ctx_, std::move(section));
+  ASSERT_TRUE(status.ok()) << status;
+  manager.OnLoadingEnded(&fake_ctx_);
+
+  auto metadata = manager.GetGlobalMetadata();
+  const auto &stored = metadata->type_namespace_map()
+                           .at(kSchemaManagerMetadataTypeName)
+                           .entries();
+  ASSERT_EQ(stored.size(), 2);
+  EXPECT_EQ(stored.at("{0}{1}idx").version(), 1);
+  EXPECT_EQ(stored.at("{0}{0}{1}idx").version(), 2);
+  EXPECT_EQ(metadata->version_header().top_level_fingerprint(),
+            coordinator::MetadataManager::ComputeTopLevelFingerprint(
+                metadata->type_namespace_map()));
+}
+
+TEST_F(SchemaManagerTest, RestoreUsesIndexSectionToResolveLegacyCollision) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+  auto &manager = coordinator::MetadataManager::Instance();
+  data_model::RDBSection metadata_section;
+  metadata_section.set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
+  auto *entries =
+      (*metadata_section.mutable_global_metadata_contents()
+            ->mutable_type_namespace_map())[kSchemaManagerMetadataTypeName]
+          .mutable_entries();
+
+  auto schema = test_index_schema_proto_;
+  schema.set_db_num(0);
+  schema.set_name("{1}idx");
+  (*entries)["{1}idx"].mutable_content()->PackFrom(schema);
+  (*entries)["{1}idx"].set_version(1);
+  (*entries)["{0}{1}idx"].set_version(7);
+  (*entries)["unrelated"].set_version(8);
+
+  auto stale = schema;
+  stale.set_name("{2}idx");
+  (*entries)["{2}idx"].mutable_content()->PackFrom(stale);
+  (*entries)["{0}{2}idx"].set_version(9);
+
+  data_model::RDBSection index_section;
+  index_section.set_type(data_model::RDB_SECTION_INDEX_SCHEMA);
+  *index_section.mutable_index_schema_contents() = schema;
+
+  FakeSafeRDB rdb;
+  VMSDK_EXPECT_OK(rdb.SaveUnsigned(kModuleVersion));
+  VMSDK_EXPECT_OK(rdb.SaveUnsigned(2));
+  VMSDK_EXPECT_OK(rdb.SaveStringBuffer(metadata_section.SerializeAsString()));
+  VMSDK_EXPECT_OK(rdb.SaveStringBuffer(index_section.SerializeAsString()));
+  auto status = PerformRDBLoad(&fake_ctx_, &rdb, kCurrentEncVer);
+  ASSERT_TRUE(status.ok()) << status;
+
+  auto live = manager.GetEntryContent(kSchemaManagerMetadataTypeName,
+                                      coordinator::ObjName(0, "{1}idx"));
+  ASSERT_TRUE(live.ok()) << live.status();
+  data_model::IndexSchema restored;
+  ASSERT_TRUE(live->UnpackTo(&restored));
+  EXPECT_EQ(restored.name(), "{1}idx");
+
+  auto metadata = manager.GetGlobalMetadata();
+  const auto &stored = metadata->type_namespace_map()
+                           .at(kSchemaManagerMetadataTypeName)
+                           .entries();
+  EXPECT_FALSE(stored.contains("{1}idx"));
+  EXPECT_EQ(stored.at("{0}{1}idx").version(), 1);
+  EXPECT_FALSE(stored.at("{0}{2}idx").has_content());
+  EXPECT_EQ(stored.at("{0}{2}idx").version(), 9);
+  EXPECT_FALSE(stored.contains("{2}idx"));
+  EXPECT_EQ(stored.at("unrelated").version(), 8);
+}
+
+TEST_F(SchemaManagerTest, InvalidMetadataStopsLoadBeforeFollowingIndexSection) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+
+  data_model::RDBSection metadata;
+  metadata.set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
+  auto *entries =
+      (*metadata.mutable_global_metadata_contents()
+            ->mutable_type_namespace_map())[kSchemaManagerMetadataTypeName]
+          .mutable_entries();
+  (*entries)["unrelated"].mutable_content()->PackFrom(test_index_schema_proto_);
+
+  data_model::RDBSection index;
+  index.set_type(data_model::RDB_SECTION_INDEX_SCHEMA);
+  *index.mutable_index_schema_contents() = test_index_schema_proto_;
+
+  FakeSafeRDB rdb;
+  VMSDK_EXPECT_OK(rdb.SaveUnsigned(kModuleVersion));
+  VMSDK_EXPECT_OK(rdb.SaveUnsigned(2));
+  VMSDK_EXPECT_OK(rdb.SaveStringBuffer(metadata.SerializeAsString()));
+  VMSDK_EXPECT_OK(rdb.SaveStringBuffer(index.SerializeAsString()));
+  auto status = PerformRDBLoad(&fake_ctx_, &rdb, kCurrentEncVer);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_FALSE(SchemaManager::Instance().GetIndexSchema(0, index_name_).ok());
+}
+
+TEST(SchemaManagerNormalizeMetadataIdTest, ChecksIdAgainstContents) {
   auto pack = [](absl::string_view name, std::optional<uint32_t> db_num) {
     data_model::IndexSchema schema;
     schema.set_name(std::string(name));
@@ -729,16 +849,23 @@ TEST(SchemaManagerValidateMetadataTest, ChecksIdAgainstContents) {
     return any;
   };
   auto code = [](absl::string_view id, const google::protobuf::Any &any) {
-    return SchemaManager::ValidateMetadata(id, any).code();
+    return SchemaManager::NormalizeMetadataId(id, any).status().code();
   };
 
-  VMSDK_EXPECT_OK(SchemaManager::ValidateMetadata("{3}idx", pack("idx", 3)));
+  VMSDK_EXPECT_OK(SchemaManager::NormalizeMetadataId("{3}idx", pack("idx", 3)));
   // Pre-9.0 entries have no db_num and a bare-name id.
   VMSDK_EXPECT_OK(
-      SchemaManager::ValidateMetadata("idx", pack("idx", std::nullopt)));
+      SchemaManager::NormalizeMetadataId("idx", pack("idx", std::nullopt)));
   // A db-0 name that looks like a db prefix is stored under "{0}".
   VMSDK_EXPECT_OK(
-      SchemaManager::ValidateMetadata("{0}{5}idx", pack("{5}idx", 0)));
+      SchemaManager::NormalizeMetadataId("{0}{5}idx", pack("{5}idx", 0)));
+
+  auto legacy = SchemaManager::NormalizeMetadataId("{1}idx", pack("{1}idx", 0));
+  ASSERT_TRUE(legacy.ok()) << legacy.status();
+  EXPECT_EQ(*legacy, "{0}{1}idx");
+  auto db_one = SchemaManager::NormalizeMetadataId("{1}idx", pack("idx", 1));
+  ASSERT_TRUE(db_one.ok()) << db_one.status();
+  EXPECT_FALSE(db_one->has_value());
 
   EXPECT_EQ(code("{3}idx", pack("other", 3)),
             absl::StatusCode::kInvalidArgument);
@@ -1016,6 +1143,23 @@ TEST_F(SchemaManagerTest, TestOnMetadataCallbackAllowsLegalHashTagIndexName) {
   ASSERT_TRUE(loaded_numeric.ok()) << loaded_numeric.status();
   EXPECT_EQ((*loaded_numeric)->GetFingerprint(), 67890u);
   EXPECT_EQ((*loaded_numeric)->GetVersion(), 2u);
+
+  // An append-only file from an older writer can replay the same index using
+  // the literal DB 0 name. Both deliveries must address the same entry.
+  num_entry.set_version(3);
+  num_header.set_top_level_version(3);
+  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().CreateEntryOnReplica(
+      &fake_ctx_, kSchemaManagerMetadataTypeName, numeric_hashtag_name,
+      &num_entry, &num_header));
+  auto metadata = coordinator::MetadataManager::Instance().GetGlobalMetadata();
+  const auto &entries = metadata->type_namespace_map()
+                            .at(kSchemaManagerMetadataTypeName)
+                            .entries();
+  EXPECT_FALSE(entries.contains(numeric_hashtag_name));
+  EXPECT_EQ(entries.at(encoded_numeric_id).version(), 3);
+  EXPECT_EQ(metadata->version_header().top_level_fingerprint(),
+            coordinator::MetadataManager::ComputeTopLevelFingerprint(
+                metadata->type_namespace_map()));
 }
 
 }  // namespace valkey_search

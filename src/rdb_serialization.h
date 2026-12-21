@@ -10,8 +10,10 @@
 
 #include <cstddef>
 #include <cstdlib>
+#include <string>
 #include <type_traits>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -40,8 +42,16 @@ using RDBSectionLoadCallback = absl::AnyInvocable<absl::Status(
     ValkeyModuleCtx *ctx, std::unique_ptr<data_model::RDBSection> section,
     SupplementalContentIter &&supplemental_iter)>;
 
-// Callback to save an arbitrary count of RDBSections to RDB on aux save events.
-// Return value is an error status or the count of written RDBSections.
+// Coordinator metadata is checked when read and applied after the index
+// sections.
+using RDBMetadataValidateCallback =
+    absl::AnyInvocable<absl::Status(const data_model::RDBSection &section)>;
+
+using RDBMetadataLoadCallback = absl::AnyInvocable<absl::Status(
+    ValkeyModuleCtx *ctx, std::unique_ptr<data_model::RDBSection> section,
+    const absl::flat_hash_set<std::string> &restored_db0_names)>;
+
+// Callback to save sections on aux save events.
 using RDBSectionSaveCallback = absl::AnyInvocable<absl::Status(
     ValkeyModuleCtx *ctx, SafeRDB *rdb, int when)>;
 
@@ -57,6 +67,8 @@ using RDBSectionCallbacks = struct RDBSectionCallbacks {
   RDBSectionSaveCallback save;
   RDBSectionCountCallback section_count;
   RDBSectionMinVersionCallback minimum_semantic_version;
+  RDBMetadataValidateCallback validate_metadata;
+  RDBMetadataLoadCallback load_metadata;
 };
 
 // Static mapping from section type to callback.
@@ -271,6 +283,7 @@ class RDBSectionIter {
   }
   absl::StatusOr<std::unique_ptr<data_model::RDBSection>> Next();
   bool HasNext() { return remaining_ > 0; }
+  void Abandon() { remaining_ = 0; }
   ~RDBSectionIter() {
     if (remaining_ > 0) {
       VMSDK_LOG(WARNING, nullptr)

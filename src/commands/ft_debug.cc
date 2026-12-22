@@ -17,6 +17,7 @@
 #include "src/vector_registry.h"
 #include "vmsdk/src/command_parser.h"
 #include "vmsdk/src/debug.h"
+#include "vmsdk/src/huge/huge_page_slab.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/module_config.h"
@@ -334,6 +335,18 @@ absl::Status VectorSharingStatsCmd(ValkeyModuleCtx *ctx,
   return absl::OkStatus();
 }
 
+absl::Status HugePageStatsCmd(ValkeyModuleCtx *ctx, vmsdk::ArgsIterator &itr) {
+  VMSDK_RETURN_IF_ERROR(CheckEndOfArgs(itr));
+  ValkeyModule_ReplyWithArray(ctx, 4);
+  ValkeyModule_ReplyWithCString(ctx, "huge_page_region_bytes");
+  ValkeyModule_ReplyWithLongLong(ctx,
+                                 vmsdk::huge_page_slab::MaterializedBytes());
+  ValkeyModule_ReplyWithCString(ctx, "anon_huge_pages_bytes");
+  ValkeyModule_ReplyWithLongLong(ctx,
+                                 vmsdk::huge_page_slab::ReadAnonHugePages());
+  return absl::OkStatus();
+}
+
 absl::Status HelpCmd(ValkeyModuleCtx *ctx, vmsdk::ArgsIterator &itr) {
   VMSDK_RETURN_IF_ERROR(CheckEndOfArgs(itr));
   static std::vector<std::pair<std::string, std::string>> help_text{
@@ -349,9 +362,11 @@ absl::Status HelpCmd(ValkeyModuleCtx *ctx, vmsdk::ArgsIterator &itr) {
       {"FT._DEBUG TEXTINFO <index> ...", "show info about schema-level text"},
       {"FT._DEBUG STRINGPOOLSTATS", "Show InternStringPool Stats"},
       {"FT._DEBUG VECTOR_SHARING_STATS", "Show VectorRegistry Sharing Stats"},
-      {"FT_DEBUG SHOW_METADATA",
+      {"FT._DEBUG HUGE_PAGE_STATS",
+       "Show huge page usage; walks the process's page tables"},
+      {"FT._DEBUG SHOW_METADATA",
        "list internal metadata manager table namespace"},
-      {"FT_DEBUG SHOW_INDEXSCHEMAS", "list internal index schema tables"},
+      {"FT._DEBUG SHOW_INDEXSCHEMAS", "list internal index schema tables"},
       {"FT._DEBUG BROADCAST_METADATA",
        "send this node's metadata version to the cluster now"},
       {"FT._DEBUG SHOW_CURSORS",
@@ -393,6 +408,8 @@ absl::Status FTDebugCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
     return StringPoolStats(ctx, itr);
   } else if (keyword == "VECTOR_SHARING_STATS") {
     return VectorSharingStatsCmd(ctx, itr);
+  } else if (keyword == "HUGE_PAGE_STATS") {
+    return HugePageStatsCmd(ctx, itr);
   } else if (keyword == "TEXTINFO") {
     return IndexSchema::TextInfoCmd(ctx, itr);
   } else if (keyword == "SHOW_METADATA") {

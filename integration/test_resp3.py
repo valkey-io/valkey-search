@@ -130,6 +130,53 @@ class TestResp3(ValkeySearchTestCaseBase):
         )
 
     @pytest.mark.parametrize(
+        "fields,resp3_fields,resp2_fields",
+        [
+            (
+                ("tag", "tag"),
+                {b"tag": b"group"},
+                [b"tag", b"group", b"tag", b"group"],
+            ),
+            (
+                ("tag", "AS", "x", "n", "AS", "x"),
+                {b"x": b"group"},
+                [b"x", b"group", b"x", b"1"],
+            ),
+            (
+                ("missing", "AS", "x", "n", "AS", "x"),
+                {},
+                [b"x", b"1"],
+            ),
+        ],
+    )
+    def test_duplicate_return_names(
+        self, resp3, fields, resp3_fields, resp2_fields
+    ):
+        """A RESP3 name belongs to its first field; RESP2 replies every field."""
+        self.populate(resp3)
+        args = ("FT.SEARCH", "idx", "@n:[1 1]", "RETURN", len(fields), *fields)
+        # The client's dict would hide a repeated key, so check the pairs.
+        resp3.connection_pool.disconnect()
+        conn = resp3.connection_pool.get_connection("_")
+        try:
+            conn.send_command(*args)
+            raw = b""
+            while not raw.endswith(b"+values\r\n*0\r\n"):
+                raw += conn._sock.recv(65536)
+        finally:
+            conn.disconnect()
+            resp3.connection_pool.release(conn)
+        assert b"+extra_attributes\r\n%%%d\r\n" % len(resp3_fields) in raw
+        assert resp3.execute_command(*args) == envelope(
+            1, [row(b"doc:1", resp3_fields)]
+        )
+        assert self.client.execute_command(*args) == [
+            1,
+            b"doc:1",
+            resp2_fields,
+        ]
+
+    @pytest.mark.parametrize(
         "options",
         [
             ("NOCONTENT",),

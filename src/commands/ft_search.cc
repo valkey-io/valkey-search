@@ -385,32 +385,37 @@ bool SearchCommand::SortKey(const indexes::Neighbor &neighbor,
 }
 
 SearchCommand::ReturnFields SearchCommand::CollectReturnFields(
-    const indexes::Neighbor &neighbor, const RowFormat &format) const {
+    const indexes::Neighbor &neighbor, const RowFormat &format,
+    bool unique_names) const {
   const bool is_vector = !IsNonVectorQuery();
   const auto &contents = neighbor.attribute_contents.value();
   ReturnFields fields;
-  for (const auto &return_attribute : return_attributes) {
+  for (auto itr = return_attributes.begin(); itr != return_attributes.end();
+       ++itr) {
+    const auto &return_attribute = *itr;
     absl::string_view ret_id =
         vmsdk::ToStringView(return_attribute.identifier.get());
+    absl::string_view name = vmsdk::ToStringView(return_attribute.alias.get());
+    if (unique_names &&
+        std::any_of(return_attributes.begin(), itr, [&](const auto &earlier) {
+          return vmsdk::ToStringView(earlier.alias.get()) == name;
+        })) {
+      continue;
+    }
     if (is_vector && vmsdk::ToStringView(score_as.get()) == ret_id) {
-      fields.push_back(
-          {.name = vmsdk::ToStringView(return_attribute.alias.get()),
-           .is_distance = true});
+      fields.push_back({.name = name, .is_distance = true});
       continue;
     }
     if (!format.vr_field.empty() && ret_id == format.vr_field) {
       if (HasVrDistance(neighbor)) {
-        fields.push_back(
-            {.name = vmsdk::ToStringView(return_attribute.alias.get()),
-             .is_distance = true});
+        fields.push_back({.name = name, .is_distance = true});
       }
       continue;
     }
     auto it = contents.find(ret_id);
     if (it != contents.end()) {
       fields.push_back(
-          {.name = vmsdk::ToStringView(return_attribute.alias.get()),
-           .value = vmsdk::ToStringView(it->second.value.get())});
+          {.name = name, .value = vmsdk::ToStringView(it->second.value.get())});
     }
   }
   return fields;
@@ -428,7 +433,7 @@ void SearchCommand::ReplyAttributes(ValkeyModuleCtx *ctx,
     }
   };
   if (!return_attributes.empty()) {
-    const ReturnFields fields = CollectReturnFields(neighbor, format);
+    const ReturnFields fields = CollectReturnFields(neighbor, format, as_map);
     reply_header(fields.size());
     for (const auto &field : fields) {
       ReplyWithStringView(ctx, field.name);

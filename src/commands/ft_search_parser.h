@@ -97,10 +97,13 @@ struct SearchCommand : public QueryCommand {
     bool is_distance{false};
   };
   using ReturnFields = absl::InlinedVector<ReturnField, 8>;
-  // The RETURN fields this document has, in RETURN order. Views into the
-  // command and the neighbor, valid while both are.
+  // The RETURN fields this document has, in RETURN order. With unique_names,
+  // a name belongs to its first RETURN field even if the document lacks it,
+  // like Redis Search. Views into the command and the neighbor, valid while
+  // both are.
   ReturnFields CollectReturnFields(const indexes::Neighbor &neighbor,
-                                   const RowFormat &format) const;
+                                   const RowFormat &format,
+                                   bool unique_names) const;
   class RowFields;
   // Replies the name/value pairs, see ResultsReply::Fields. A map skips a field
   // named like the distance.

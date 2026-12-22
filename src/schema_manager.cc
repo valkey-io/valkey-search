@@ -499,6 +499,14 @@ namespace {
 
 using proto_validation::Invalid;
 
+// IndexSchema saves an index with no prefixes (PREFIX 0, or no PREFIX) as one
+// empty prefix. It matches every key, so it carries no hash tag.
+absl::Status VerifySavedPrefix(
+    absl::string_view prefix, std::optional<absl::string_view> index_hash_tag) {
+  return prefix.empty() ? absl::OkStatus()
+                        : VerifyPrefixHashTag(prefix, index_hash_tag);
+}
+
 absl::Status ValidateVectorIndex(const data_model::Attribute &attribute) {
   VMSDK_RETURN_IF_ERROR(indexes::VectorBase::ValidateProto(attribute));
   const auto &vector = attribute.index().vector_index();
@@ -548,7 +556,7 @@ absl::Status SchemaManager::ValidateIndexSchema(
   PROTOBUF_VALIDATE_FIELD(ValidateCount, schema, subscribed_key_prefixes, 0,
                           options::GetMaxPrefixes().GetValue());
   PROTOBUF_VALIDATE_FIELD(ValidateEach, schema, subscribed_key_prefixes,
-                          VerifyPrefixHashTag,
+                          VerifySavedPrefix,
                           vmsdk::ParseHashTag(schema.name()));
   PROTOBUF_VALIDATE_FIELD(ValidateEnum, schema, attribute_data_type);
   PROTOBUF_VALIDATE_FIELD(ValidateEnum, schema, language, !has_text);
@@ -971,13 +979,18 @@ absl::Status SchemaManager::LoadIndex(
   // Load the index schema into memory
   auto index_schema_pb = std::unique_ptr<data_model::IndexSchema>(
       section->release_index_schema_contents());
+  // For the messages below: the schema is moved into LoadFromRDB.
+  const auto failed_to_load =
+      absl::StrCat("Failed to load index schema ",
+                   vmsdk::config::RedactIfNeeded(index_schema_pb->name()),
+                   " in DB ", index_schema_pb->db_num(), " from RDB!");
   VMSDK_RETURN_IF_ERROR(ValidateIndexSchema(*index_schema_pb))
-      << "Failed to load index schema from RDB!";
+      << failed_to_load;
   VMSDK_ASSIGN_OR_RETURN(auto index_schema,
                          IndexSchema::LoadFromRDB(ctx, mutations_thread_pool_,
                                                   std::move(index_schema_pb),
                                                   std::move(supplemental_iter)),
-                         _ << "Failed to load index schema from RDB!");
+                         _ << failed_to_load);
   int db_num = index_schema->GetDBNum();
   const std::string &name = index_schema->GetName();
 

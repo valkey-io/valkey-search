@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -458,6 +459,30 @@ TEST_F(SchemaManagerTest, LoadIndexRejectsInvalidSchema) {
             absl::StatusCode::kNotFound);
 }
 
+// FT.CREATE accepts a hash-tagged index with PREFIX 0, which IndexSchema saves
+// as one empty prefix.
+TEST_F(SchemaManagerTest, HashTaggedIndexWithoutPrefixesReloads) {
+  const std::string name = "{tag}idx";
+  auto proto = test_index_schema_proto_;
+  proto.set_name(name);
+  proto.clear_subscribed_key_prefixes();
+  VMSDK_EXPECT_OK(
+      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto).status());
+  auto index_schema = SchemaManager::Instance().GetIndexSchema(db_num_, name);
+  VMSDK_EXPECT_OK(index_schema);
+  auto saved = (*index_schema)->ToProto();
+  ASSERT_EQ(saved->subscribed_key_prefixes_size(), 1);
+  EXPECT_EQ(saved->subscribed_key_prefixes(0), "");
+
+  FakeSafeRDB fake_rdb;
+  auto section = std::make_unique<data_model::RDBSection>();
+  section->set_type(data_model::RDB_SECTION_INDEX_SCHEMA);
+  section->set_allocated_index_schema_contents(saved.release());
+  section->set_supplemental_count(0);
+  VMSDK_EXPECT_OK(SchemaManager::Instance().LoadIndex(
+      &fake_ctx_, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+}
+
 TEST_F(SchemaManagerTest,
        TestCreateIndexSchemaSetsFingerprintVersionForNonZeroDb) {
   constexpr uint32_t kDbNum = 5;
@@ -879,6 +904,13 @@ TEST_F(SchemaManagerTest, ValidateMetadataAcceptsValidSchemas) {
   Hnsw(grown).set_initial_cap(20000000);
   VMSDK_EXPECT_OK(Validate(grown));
 
+  // hnswlib saves max(ef_construction, m), which may exceed the
+  // ef_construction limit when m does.
+  auto large_m = ValidSchema();
+  Hnsw(large_m).mutable_hnsw_algorithm()->set_m(1500000);
+  Hnsw(large_m).mutable_hnsw_algorithm()->set_ef_construction(1500000);
+  VMSDK_EXPECT_OK(Validate(large_m));
+
   // Indexes from before 1.3 may have any BLOCK_SIZE.
   for (uint32_t block_size : {0u, 20000000u}) {
     auto old_flat = ValidSchema();
@@ -943,6 +975,8 @@ INSTANTIATE_TEST_SUITE_P(
          }},
         {"score_out_of_range", "IndexSchema.score",
          [](auto &s) { s.set_score(1.5); }},
+        {"score_nan", "IndexSchema.score",
+         [](auto &s) { s.set_score(std::numeric_limits<float>::quiet_NaN()); }},
         {"no_attributes", "IndexSchema.attributes",
          [](auto &s) { s.clear_attributes(); }},
         {"too_many_attributes", "IndexSchema.attributes",
@@ -1003,6 +1037,13 @@ INSTANTIATE_TEST_SUITE_P(
                ->mutable_text_index()
                ->set_weight(2.0);
          }},
+        {"text_weight_nan", "TextIndex.weight",
+         [](auto &s) {
+           s.mutable_attributes(kText)
+               ->mutable_index()
+               ->mutable_text_index()
+               ->set_weight(std::numeric_limits<double>::quiet_NaN());
+         }},
         {"dimension_count_zero", "VectorIndex.dimension_count",
          [](auto &s) { Hnsw(s).set_dimension_count(0); }},
         {"dimension_count_too_big", "VectorIndex.dimension_count",
@@ -1025,6 +1066,11 @@ INSTANTIATE_TEST_SUITE_P(
         {"hnsw_ef_construction_zero", "HNSWAlgorithm.ef_construction",
          [](auto &s) {
            Hnsw(s).mutable_hnsw_algorithm()->set_ef_construction(0);
+         }},
+        {"hnsw_ef_construction_above_limit_and_m",
+         "HNSWAlgorithm.ef_construction",
+         [](auto &s) {
+           Hnsw(s).mutable_hnsw_algorithm()->set_ef_construction(1000001);
          }},
         {"hnsw_ef_runtime_too_big", "HNSWAlgorithm.ef_runtime",
          [](auto &s) {

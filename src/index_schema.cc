@@ -13,12 +13,14 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/optimization.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
@@ -33,6 +35,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "google/protobuf/repeated_ptr_field.h"
+#include "google/protobuf/util/message_differencer.h"
 #include "src/attribute.h"
 #include "src/attribute_data_type.h"
 #include "src/filter_expr.h"
@@ -49,6 +52,7 @@
 #include "src/metrics.h"
 #include "src/query/search.h"
 #include "src/rdb_serialization.h"
+#include "src/utils/proto_validation.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search.h"
 #include "src/valkey_search_options.h"
@@ -2024,6 +2028,39 @@ static absl::Status SkipSupplementalContent(
   return absl::OkStatus();
 }
 
+namespace {
+
+// The RDB holds a copy of each attribute ahead of its index contents, and the
+// index is built from that copy. It must match the attribute of the same alias
+// in the schema, which SchemaManager validated. Only initial_cap may differ:
+// each copy saves the capacity when it was written, and foreground saves
+// before 1.3 ran alongside writer threads.
+absl::Status VerifySavedAttribute(const data_model::IndexSchema &schema,
+                                  const data_model::Attribute &saved) {
+  auto it = absl::c_find_if(schema.attributes(), [&](const auto &attribute) {
+    return attribute.alias() == saved.alias();
+  });
+  if (it == schema.attributes().end()) {
+    return proto_validation::Invalid({saved, "alias"},
+                                     "not an attribute of the index schema");
+  }
+  google::protobuf::util::MessageDifferencer differencer;
+  differencer.IgnoreField(
+      data_model::VectorIndex::descriptor()->FindFieldByName("initial_cap"));
+  if (!differencer.Compare(*it, saved)) {
+    return proto_validation::Invalid({saved, ""},
+                                     "does not match the index schema");
+  }
+  if (saved.index().has_vector_index()) {
+    PROTOBUF_VALIDATE_FIELD(ValidateRange, saved.index().vector_index(),
+                            initial_cap, 1,
+                            std::numeric_limits<uint32_t>::max());
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
     ValkeyModuleCtx *ctx, vmsdk::ThreadPool *mutations_thread_pool,
     std::unique_ptr<data_model::IndexSchema> index_schema_proto,
@@ -2073,6 +2110,8 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
           VMSDK_LOG(DEBUG, nullptr)
               << "Loading Index Content for attribute: "
               << vmsdk::config::RedactIfNeeded(attribute.alias());
+          VMSDK_RETURN_IF_ERROR(
+              VerifySavedAttribute(*index_schema_proto, attribute));
           auto key_labels = key_labels_by_alias.extract(attribute.alias());
           VMSDK_ASSIGN_OR_RETURN(
               std::shared_ptr<indexes::IndexBase> index,

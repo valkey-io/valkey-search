@@ -667,8 +667,11 @@ absl::Status VectorHNSW<T>::ValidateProto(
     const data_model::HNSWAlgorithm &proto) {
   PROTOBUF_VALIDATE_FIELD(ValidateRange, proto, m, 2,
                           options::GetMaxM().GetValue());
-  PROTOBUF_VALIDATE_FIELD(ValidateRange, proto, ef_construction, 1,
-                          options::GetMaxEfConstruction().GetValue());
+  // hnswlib saves max(ef_construction, m), so a saved value may exceed the
+  // limit FT.CREATE checked by as much as m does.
+  PROTOBUF_VALIDATE_FIELD(
+      ValidateRange, proto, ef_construction, 1,
+      std::max<int64_t>(options::GetMaxEfConstruction().GetValue(), proto.m()));
   PROTOBUF_VALIDATE_FIELD(ValidateRange, proto, ef_runtime, 1,
                           options::GetMaxEfRuntime().GetValue());
   return absl::OkStatus();

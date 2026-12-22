@@ -75,7 +75,8 @@ template <typename T>
 absl::Status ValidateRange(const Field &field, T value,
                            std::type_identity_t<T> min,
                            std::type_identity_t<T> max) {
-  if (value < min || value > max) {
+  // Written so that NaN, which compares false with everything, fails.
+  if (!(min <= value && value <= max)) {
     return Invalid(field, absl::StrCat("outside [", min, ", ", max, "]"));
   }
   return absl::OkStatus();

@@ -47,13 +47,16 @@ The infrastructure requires that all info fields be designated as either
 Application or Developer fields. The primary difference is that the OSS
 Community pledges to maintain Application info fields compatibly between
 releases. Whereas Developer info fields explicitly do not have this pledge and
-are subject to change from release to release without notice. Best practices for
-application developers is to only rely on Application info fields. There is a
-CONFIG variable in the infrastructure to enable/disable the visibility of
-Developer info fields. When this is at its default setting, there is no external
-visibility for Developer info fields. Thus applications which are developed
-around unmodified OSS code (or a pre-built binary) can safely use all of the
-info fields that appear.
+are subject to change from release to release without notice. Both types are
+required to follow the INFO metric best practices, namely being safe and quick
+to fetch in any state so as not to cause main thread latency.
+
+The best practice for application developers is to only rely on Application info
+fields. There is a CONFIG variable in the infrastructure to enable/disable the
+visibility of Developer info fields. When this is at its default setting, there
+is no external visibility for Developer info fields. Thus applications which are
+developed around unmodified OSS code (or a pre-built binary) can safely use all
+of the info fields that appear.
 
 Generally, there is one info class for each data type: Number and String are
 currently supported (Enum is possible).

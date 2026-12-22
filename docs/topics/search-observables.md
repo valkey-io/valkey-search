@@ -6,7 +6,8 @@ description: Valkey Search Module INFO SEARCH Metrics
 # INFO SEARCH metrics
 
 Only Application metrics are listed here. These are kept compatible across releases. Developer metrics are hidden unless
-`search.info-developer-visible` is set to `yes`, and may change or be removed in any release without notice.
+`search.info-developer-visible` is set to `yes`, and may change or be removed in any release without notice. Applications
+and monitorig systems should not rely on them, but they can be a helpful source of information while debugging an event.
 
 Some metrics are reported only when they apply. The `coordinator_*` metrics appear only when the module is loaded with
 `--use-coordinator`. Metrics ending in `_latency_usec` additionally appear only after at least one sample has been recorded.

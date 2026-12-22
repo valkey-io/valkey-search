@@ -13,6 +13,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -185,13 +187,20 @@ class MetadataManager {
   absl::StatusOr<std::optional<std::string>> NormalizeEntryId(
       absl::string_view type_name, absl::string_view id,
       const GlobalMetadataEntry &entry);
-  absl::Status ValidateRDBMetadata(const data_model::RDBSection &section);
+  using MetadataIdRewrites =
+      absl::flat_hash_map<std::string,
+                          std::vector<std::pair<std::string, std::string>>>;
+  absl::StatusOr<MetadataIdRewrites> CollectMetadataIdRewrites(
+      const GlobalMetadata &metadata);
+  absl::Status RewriteMetadataIds(
+      GlobalMetadata &metadata, const MetadataIdRewrites &id_rewrites,
+      const absl::flat_hash_set<std::string> &restored_db0_names,
+      GlobalMetadataEntryMap *unresolved_deletes);
+  absl::StatusOr<RDBMetadataLoad> PrepareRDBMetadata(
+      std::unique_ptr<data_model::RDBSection> section);
   absl::Status ApplyRDBMetadata(
-      ValkeyModuleCtx *ctx, std::unique_ptr<data_model::RDBSection> section,
+      data_model::RDBSection &section, const MetadataIdRewrites &id_rewrites,
       const absl::flat_hash_set<std::string> &restored_db0_names);
-  absl::Status NormalizeGlobalMetadata(
-      GlobalMetadata &metadata,
-      const absl::flat_hash_set<std::string> *restored_db0_names = nullptr);
   int GetSectionsCount() const;
   absl::StatusOr<const GlobalMetadataEntry *> GetEntry(
       absl::string_view type_name, const ObjName &obj_name) const;
@@ -201,7 +210,8 @@ class MetadataManager {
       const coordinator::GlobalMetadataVersionHeader &header,
       absl::string_view id);
   vmsdk::MainThreadAccessGuard<GlobalMetadata> metadata_;
-  vmsdk::MainThreadAccessGuard<GlobalMetadata> staged_metadata_;
+  vmsdk::MainThreadAccessGuard<GlobalMetadataEntryMap> unresolved_deletes_;
+  vmsdk::MainThreadAccessGuard<data_model::RDBSection> staged_metadata_;
   vmsdk::MainThreadAccessGuard<bool> staging_metadata_due_to_repl_load_ = false;
   vmsdk::MainThreadAccessGuard<bool> is_loading_ = false;
   vmsdk::MainThreadAccessGuard<absl::flat_hash_map<std::string, RegisteredType>>

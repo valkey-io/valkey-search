@@ -191,8 +191,8 @@ absl::Status PerformRDBLoad(ValkeyModuleCtx *ctx, SafeRDB *rdb, int encver) {
       data_model::RDB_SECTION_GLOBAL_METADATA);
   const bool defer_metadata =
       metadata_callback != kRegisteredRDBSectionCallbacks.end() &&
-      metadata_callback->second.load_metadata;
-  std::unique_ptr<data_model::RDBSection> metadata_section;
+      metadata_callback->second.prepare_metadata;
+  RDBMetadataLoad load_metadata;
   absl::flat_hash_set<std::string> restored_db0_names;
   RDBSectionIter it(rdb, rdb_section_count);
   absl::Cleanup abandon_on_error = [&it] { it.Abandon(); };
@@ -201,12 +201,12 @@ absl::Status PerformRDBLoad(ValkeyModuleCtx *ctx, SafeRDB *rdb, int encver) {
 
     if (defer_metadata &&
         section->type() == data_model::RDB_SECTION_GLOBAL_METADATA) {
-      if (metadata_section || section->supplemental_count() != 0) {
+      if (load_metadata || section->supplemental_count() != 0) {
         return absl::InvalidArgumentError("Invalid RDB metadata section");
       }
-      VMSDK_RETURN_IF_ERROR(
-          metadata_callback->second.validate_metadata(*section));
-      metadata_section = std::move(section);
+      VMSDK_ASSIGN_OR_RETURN(
+          load_metadata,
+          metadata_callback->second.prepare_metadata(std::move(section)));
       continue;
     }
     if (kRegisteredRDBSectionCallbacks.contains(section->type())) {
@@ -236,9 +236,8 @@ absl::Status PerformRDBLoad(ValkeyModuleCtx *ctx, SafeRDB *rdb, int encver) {
     }
   }
 
-  if (metadata_section) {
-    VMSDK_RETURN_IF_ERROR(metadata_callback->second.load_metadata(
-        ctx, std::move(metadata_section), restored_db0_names));
+  if (load_metadata) {
+    VMSDK_RETURN_IF_ERROR(std::move(load_metadata)(restored_db0_names));
   }
 
   // Restore progress counters are cleared by clear_restore_progress above.

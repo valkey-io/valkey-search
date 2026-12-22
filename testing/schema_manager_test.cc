@@ -17,11 +17,13 @@
 #include "absl/strings/str_format.h"
 #include "gmock/gmock.h"
 #include "google/protobuf/text_format.h"
+#include "google/protobuf/util/message_differencer.h"
 #include "gtest/gtest.h"
 #include "src/coordinator/metadata_manager.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
 #include "vmsdk/src/testing_infra/module.h"
+#include "vmsdk/src/utils.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search {
@@ -773,6 +775,7 @@ TEST_F(SchemaManagerTest, RestoreUsesIndexSectionToResolveLegacyCollision) {
   (*entries)["{1}idx"].set_version(1);
   (*entries)["{0}{1}idx"].set_version(7);
   (*entries)["unrelated"].set_version(8);
+  (*entries)["{3}idx"].set_version(10);
 
   auto stale = schema;
   stale.set_name("{2}idx");
@@ -804,10 +807,38 @@ TEST_F(SchemaManagerTest, RestoreUsesIndexSectionToResolveLegacyCollision) {
                            .entries();
   EXPECT_FALSE(stored.contains("{1}idx"));
   EXPECT_EQ(stored.at("{0}{1}idx").version(), 1);
-  EXPECT_FALSE(stored.at("{0}{2}idx").has_content());
-  EXPECT_EQ(stored.at("{0}{2}idx").version(), 9);
+  EXPECT_FALSE(stored.contains("{0}{2}idx"));
   EXPECT_FALSE(stored.contains("{2}idx"));
+  EXPECT_FALSE(stored.contains("{3}idx"));
   EXPECT_EQ(stored.at("unrelated").version(), 8);
+
+  auto save_metadata = [&]() {
+    FakeSafeRDB saved_rdb;
+    VMSDK_EXPECT_OK(manager.SaveMetadata(&fake_ctx_, &saved_rdb,
+                                         VALKEYMODULE_AUX_AFTER_RDB));
+    auto result = std::make_unique<data_model::RDBSection>();
+    auto saved = saved_rdb.LoadString();
+    EXPECT_TRUE(saved.ok()) << saved.status();
+    if (saved.ok()) {
+      EXPECT_TRUE(result->ParseFromString(
+          std::string(vmsdk::ToStringView(saved->get()))));
+    }
+    return result;
+  };
+  auto saved = save_metadata();
+  const auto expected_deletes = saved->unresolved_legacy_index_deletes();
+  ASSERT_EQ(expected_deletes.entries_size(), 3);
+  EXPECT_EQ(expected_deletes.entries().at("{0}{1}idx").version(), 7);
+  EXPECT_EQ(expected_deletes.entries().at("{0}{2}idx").version(), 9);
+  EXPECT_EQ(expected_deletes.entries().at("{3}idx").version(), 10);
+
+  manager.OnReplicationLoadStart(&fake_ctx_);
+  VMSDK_EXPECT_OK(manager.LoadMetadata(&fake_ctx_, std::move(saved)));
+  manager.OnLoadingEnded(&fake_ctx_);
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
+      *metadata, *manager.GetGlobalMetadata()));
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
+      expected_deletes, save_metadata()->unresolved_legacy_index_deletes()));
 }
 
 TEST_F(SchemaManagerTest, InvalidMetadataStopsLoadBeforeFollowingIndexSection) {

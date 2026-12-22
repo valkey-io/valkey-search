@@ -89,17 +89,9 @@ MetadataManager::MetadataManager(ValkeyModuleCtx *ctx, ClientPool &client_pool)
             CHECK(version.ok());
             return *version;
           },
-          .validate_metadata =
-              [this](const data_model::RDBSection &section) {
-                return ValidateRDBMetadata(section);
-              },
-          .load_metadata =
-              [this](
-                  ValkeyModuleCtx *ctx,
-                  std::unique_ptr<data_model::RDBSection> section,
-                  const absl::flat_hash_set<std::string> &restored_db0_names) {
-                return ApplyRDBMetadata(ctx, std::move(section),
-                                        restored_db0_names);
+          .prepare_metadata =
+              [this](std::unique_ptr<data_model::RDBSection> section) {
+                return PrepareRDBMetadata(std::move(section));
               }});
 }
 
@@ -213,26 +205,32 @@ absl::StatusOr<std::optional<std::string>> MetadataManager::NormalizeEntryId(
   return normalized_id;
 }
 
-absl::Status MetadataManager::NormalizeGlobalMetadata(
-    GlobalMetadata &metadata,
-    const absl::flat_hash_set<std::string> *restored_db0_names) {
-  auto *namespaces = metadata.mutable_type_namespace_map();
-  const auto &local = metadata_.Get().type_namespace_map();
-  for (auto &[type_name, inner_map] : *namespaces) {
-    auto *entries = inner_map.mutable_entries();
-    std::vector<std::pair<std::string, std::string>> rewrites;
-    for (const auto &[id, entry] : *entries) {
+absl::StatusOr<MetadataManager::MetadataIdRewrites>
+MetadataManager::CollectMetadataIdRewrites(const GlobalMetadata &metadata) {
+  MetadataIdRewrites id_rewrites;
+  for (const auto &[type_name, inner_map] : metadata.type_namespace_map()) {
+    for (const auto &[id, entry] : inner_map.entries()) {
       VMSDK_ASSIGN_OR_RETURN(auto normalized_id,
                              NormalizeEntryId(type_name, id, entry));
       if (normalized_id) {
-        rewrites.emplace_back(id, std::move(*normalized_id));
+        id_rewrites[type_name].emplace_back(id, std::move(*normalized_id));
       }
     }
-    if (rewrites.empty()) {
-      continue;
-    }
+  }
+  return id_rewrites;
+}
 
-    if (!restored_db0_names && type_name == kSchemaManagerMetadataTypeName) {
+absl::Status MetadataManager::RewriteMetadataIds(
+    GlobalMetadata &metadata, const MetadataIdRewrites &id_rewrites,
+    const absl::flat_hash_set<std::string> &restored_db0_names,
+    GlobalMetadataEntryMap *unresolved_deletes) {
+  auto *namespaces = metadata.mutable_type_namespace_map();
+  const auto &local = metadata_.Get().type_namespace_map();
+  for (const auto &[type_name, rewrites] : id_rewrites) {
+    auto *entries = namespaces->at(type_name).mutable_entries();
+
+    const bool index_metadata = type_name == kSchemaManagerMetadataTypeName;
+    if (!unresolved_deletes && index_metadata) {
       for (const auto &[id, entry] : *entries) {
         if (!entry.has_content() && vmsdk::ParseDbTag(id)) {
           return absl::FailedPreconditionError(
@@ -257,19 +255,19 @@ absl::Status MetadataManager::NormalizeGlobalMetadata(
       auto current = entries->find(id);
       if (current != entries->end()) {
         // The same backup's index section proves the index is live.
-        if (current->second.has_content() || !restored_db0_names ||
-            type_name != kSchemaManagerMetadataTypeName ||
-            !restored_db0_names->contains(old_id)) {
+        if (current->second.has_content() || !unresolved_deletes ||
+            !index_metadata || !restored_db0_names.contains(old_id)) {
           continue;
         }
         VMSDK_LOG_EVERY_N_SEC(WARNING, detached_ctx_.get(), 1)
             << "Restoring live metadata over an ambiguous delete marker for "
             << vmsdk::config::RedactIfNeeded(id);
         current->second.Swap(&moved[i]);
+        (*unresolved_deletes->mutable_entries())[id].Swap(&moved[i]);
         continue;
       }
       // Revisions under different keys can belong to separate histories.
-      if (!restored_db0_names && local_namespace != local.end()) {
+      if (!unresolved_deletes && local_namespace != local.end()) {
         auto local_entry = local_namespace->second.entries().find(id);
         if (local_entry != local_namespace->second.entries().end()) {
           if (local_entry->second.version() != moved[i].version() ||
@@ -282,6 +280,17 @@ absl::Status MetadataManager::NormalizeGlobalMetadata(
         }
       }
       (*entries)[id].Swap(&moved[i]);
+    }
+    if (unresolved_deletes && index_metadata) {
+      // The old live keys identify this as a backup with ambiguous deletes.
+      for (auto it = entries->begin(); it != entries->end();) {
+        auto entry = it++;
+        if (!entry->second.has_content() && vmsdk::ParseDbTag(entry->first)) {
+          (*unresolved_deletes->mutable_entries())[entry->first].Swap(
+              &entry->second);
+          entries->erase(entry);
+        }
+      }
     }
   }
   // Reconciliation compares the result against the sender's original header.
@@ -600,7 +609,12 @@ void MetadataManager::HandleBroadcastedMetadata(
               << "Got GlobalMetadata from " << address << ": "
               << schema->DebugString();
           auto &metadata_manager = MetadataManager::Instance();
-          auto validation = metadata_manager.NormalizeGlobalMetadata(*schema);
+          auto id_rewrites =
+              metadata_manager.CollectMetadataIdRewrites(*schema);
+          auto validation = id_rewrites.ok()
+                                ? metadata_manager.RewriteMetadataIds(
+                                      *schema, *id_rewrites, {}, nullptr)
+                                : id_rewrites.status();
           if (!validation.ok()) {
             VMSDK_LOG_EVERY_N_SEC(WARNING, ctx, 1)
                 << "Rejecting GlobalMetadata from " << address << ": "
@@ -772,7 +786,10 @@ bool DoesGlobalMetadataContainEntry(const GlobalMetadata &metadata) {
 }
 
 int MetadataManager::GetSectionsCount() const {
-  return DoesGlobalMetadataContainEntry(metadata_.Get()) ? 1 : 0;
+  return DoesGlobalMetadataContainEntry(metadata_.Get()) ||
+                 !unresolved_deletes_.Get().entries().empty()
+             ? 1
+             : 0;
 }
 
 absl::Status MetadataManager::SaveMetadata(ValkeyModuleCtx *ctx, SafeRDB *rdb,
@@ -781,7 +798,7 @@ absl::Status MetadataManager::SaveMetadata(ValkeyModuleCtx *ctx, SafeRDB *rdb,
     return absl::OkStatus();
   }
 
-  if (!DoesGlobalMetadataContainEntry(metadata_.Get())) {
+  if (GetSectionsCount() == 0) {
     // Auxsave2 will ensure nothing is written to the aux section if we write
     // nothing.
     VMSDK_LOG(NOTICE, ctx)
@@ -796,6 +813,10 @@ absl::Status MetadataManager::SaveMetadata(ValkeyModuleCtx *ctx, SafeRDB *rdb,
   std::string serialized_metadata;
   section.set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   section.mutable_global_metadata_contents()->CopyFrom(metadata_.Get());
+  if (!unresolved_deletes_.Get().entries().empty()) {
+    section.mutable_unresolved_legacy_index_deletes()->CopyFrom(
+        unresolved_deletes_.Get());
+  }
   if (!section.SerializeToString(&serialized_metadata)) {
     return absl::InternalError("Failed to serialize metadata");
   }
@@ -806,33 +827,38 @@ absl::Status MetadataManager::SaveMetadata(ValkeyModuleCtx *ctx, SafeRDB *rdb,
 absl::Status MetadataManager::LoadMetadata(
     ValkeyModuleCtx *ctx, std::unique_ptr<data_model::RDBSection> section,
     const absl::flat_hash_set<std::string> &restored_db0_names) {
-  VMSDK_RETURN_IF_ERROR(ValidateRDBMetadata(*section));
-  return ApplyRDBMetadata(ctx, std::move(section), restored_db0_names);
+  VMSDK_ASSIGN_OR_RETURN(auto load_metadata,
+                         PrepareRDBMetadata(std::move(section)));
+  return std::move(load_metadata)(restored_db0_names);
 }
 
-absl::Status MetadataManager::ValidateRDBMetadata(
-    const data_model::RDBSection &section) {
-  if (section.type() != data_model::RDB_SECTION_GLOBAL_METADATA) {
+absl::StatusOr<RDBMetadataLoad> MetadataManager::PrepareRDBMetadata(
+    std::unique_ptr<data_model::RDBSection> section) {
+  if (section->type() != data_model::RDB_SECTION_GLOBAL_METADATA) {
     return absl::InternalError(
         "Unexpected RDB section type passed to MetadataManager");
   }
-  for (const auto &[type_name, entries] :
-       section.global_metadata_contents().type_namespace_map()) {
-    for (const auto &[id, entry] : entries.entries()) {
-      VMSDK_RETURN_IF_ERROR(NormalizeEntryId(type_name, id, entry).status());
-    }
-  }
-  return absl::OkStatus();
+  VMSDK_ASSIGN_OR_RETURN(
+      auto id_rewrites,
+      CollectMetadataIdRewrites(section->global_metadata_contents()));
+  return RDBMetadataLoad(
+      [this, section = std::move(section),
+       id_rewrites = std::move(id_rewrites)](
+          const absl::flat_hash_set<std::string> &restored_db0_names) {
+        return ApplyRDBMetadata(*section, id_rewrites, restored_db0_names);
+      });
 }
 
 absl::Status MetadataManager::ApplyRDBMetadata(
-    ValkeyModuleCtx *ctx, std::unique_ptr<data_model::RDBSection> section,
+    data_model::RDBSection &section, const MetadataIdRewrites &id_rewrites,
     const absl::flat_hash_set<std::string> &restored_db0_names) {
-  auto &proposed = *section->mutable_global_metadata_contents();
-  VMSDK_RETURN_IF_ERROR(NormalizeGlobalMetadata(proposed, &restored_db0_names));
+  auto &proposed = *section.mutable_global_metadata_contents();
+  VMSDK_RETURN_IF_ERROR(
+      RewriteMetadataIds(proposed, id_rewrites, restored_db0_names,
+                         section.mutable_unresolved_legacy_index_deletes()));
 
   if (staging_metadata_due_to_repl_load_.Get()) {
-    staged_metadata_ = std::move(proposed);
+    staged_metadata_ = std::move(section);
   } else {
     // In case we had an existing state, we need to merge the two views. This
     // could happen if a module triggers a load after we have already been
@@ -840,6 +866,8 @@ absl::Status MetadataManager::ApplyRDBMetadata(
     VMSDK_RETURN_IF_ERROR(ReconcileMetadata(proposed, "RDB Load",
                                             /*trigger_callbacks=*/false,
                                             /*prefer_incoming=*/true));
+    unresolved_deletes_.Get().MergeFrom(
+        section.unresolved_legacy_index_deletes());
   }
   return absl::OkStatus();
 }
@@ -895,14 +923,19 @@ void MetadataManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
     // Clear the local metadata, then use ReconcileMetadata to recompute
     // fingerprints in case encoding has changed.
     metadata_ = GlobalMetadata();
-    auto status = ReconcileMetadata(staged_metadata_.Get(), "RDB Load Staged",
-                                    /*trigger_callbacks=*/false,
-                                    /*prefer_incoming=*/true);
-    if (!status.ok()) {
+    auto &staged = staged_metadata_.Get();
+    auto status =
+        ReconcileMetadata(staged.global_metadata_contents(), "RDB Load Staged",
+                          /*trigger_callbacks=*/false,
+                          /*prefer_incoming=*/true);
+    if (status.ok()) {
+      unresolved_deletes_.Get().Swap(
+          staged.mutable_unresolved_legacy_index_deletes());
+    } else {
       VMSDK_LOG(WARNING, ctx)
           << "Failed to apply staged metadata: %s" << status.message().data();
     }
-    staged_metadata_ = GlobalMetadata();
+    staged.Clear();
     staging_metadata_due_to_repl_load_ = false;
   }
   is_loading_ = false;
@@ -927,6 +960,7 @@ void MetadataManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
 void MetadataManager::OnReplicationLoadStart(ValkeyModuleCtx *ctx) {
   VMSDK_LOG(NOTICE, ctx) << "Staging metadata during RDB load due to "
                             "replication, will apply on loading finished";
+  staged_metadata_.Get().Clear();
   staging_metadata_due_to_repl_load_ = true;
 }
 

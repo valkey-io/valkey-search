@@ -42,14 +42,14 @@ using RDBSectionLoadCallback = absl::AnyInvocable<absl::Status(
     ValkeyModuleCtx *ctx, std::unique_ptr<data_model::RDBSection> section,
     SupplementalContentIter &&supplemental_iter)>;
 
-// Coordinator metadata is checked when read and applied after the index
-// sections.
-using RDBMetadataValidateCallback =
-    absl::AnyInvocable<absl::Status(const data_model::RDBSection &section)>;
-
-using RDBMetadataLoadCallback = absl::AnyInvocable<absl::Status(
-    ValkeyModuleCtx *ctx, std::unique_ptr<data_model::RDBSection> section,
-    const absl::flat_hash_set<std::string> &restored_db0_names)>;
+// Validate coordinator metadata when read, then apply it after the index
+// sections have been restored.
+using RDBMetadataLoad =
+    absl::AnyInvocable<absl::Status(
+                           const absl::flat_hash_set<std::string> &) &&>;
+using RDBMetadataPrepareCallback =
+    absl::AnyInvocable<absl::StatusOr<RDBMetadataLoad>(
+        std::unique_ptr<data_model::RDBSection> section)>;
 
 // Callback to save sections on aux save events.
 using RDBSectionSaveCallback = absl::AnyInvocable<absl::Status(
@@ -67,8 +67,7 @@ using RDBSectionCallbacks = struct RDBSectionCallbacks {
   RDBSectionSaveCallback save;
   RDBSectionCountCallback section_count;
   RDBSectionMinVersionCallback minimum_semantic_version;
-  RDBMetadataValidateCallback validate_metadata;
-  RDBMetadataLoadCallback load_metadata;
+  RDBMetadataPrepareCallback prepare_metadata;
 };
 
 // Static mapping from section type to callback.

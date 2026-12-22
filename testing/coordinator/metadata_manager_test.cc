@@ -2624,7 +2624,7 @@ TEST_F(MetadataManagerTest, ExplicitDeleteAtCorrectedLegacyKey) {
       stored.at("{0}{1}idx"), marker));
 }
 
-TEST_F(MetadataManagerTest, LastIndexDropSurvivesRestoreAndOlderPeer) {
+TEST_F(MetadataManagerTest, SavesNamedDeleteOnlyWhenAnotherIndexNeedsMetadata) {
   const ObjName index(0, "{1}idx");
   GlobalMetadata created;
   auto& live =
@@ -2637,6 +2637,20 @@ TEST_F(MetadataManagerTest, LastIndexDropSurvivesRestoreAndOlderPeer) {
       created, "create", /*trigger_callbacks=*/false));
   VMSDK_EXPECT_OK(test_metadata_manager_->DeleteEntry(
       kSchemaManagerMetadataTypeName, index));
+
+  FakeSafeRDB empty;
+  VMSDK_EXPECT_OK(test_metadata_manager_->SaveMetadata(
+      fake_ctx, &empty, VALKEYMODULE_AUX_AFTER_RDB));
+  EXPECT_TRUE(empty.buffer_.str().empty());
+
+  GlobalMetadata sibling;
+  schema.set_name("products");
+  (*(*sibling.mutable_type_namespace_map())[kSchemaManagerMetadataTypeName]
+        .mutable_entries())["products"]
+      .mutable_content()
+      ->PackFrom(schema);
+  VMSDK_EXPECT_OK(test_metadata_manager_->ReconcileMetadata(
+      sibling, "create products", /*trigger_callbacks=*/false));
 
   FakeSafeRDB rdb;
   VMSDK_EXPECT_OK(test_metadata_manager_->SaveMetadata(

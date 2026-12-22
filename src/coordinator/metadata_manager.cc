@@ -816,9 +816,9 @@ bool DoesGlobalMetadataContainEntry(const GlobalMetadata &metadata) {
     return false;
   }
   for (const auto &[type_name, inner_map] : metadata.type_namespace_map()) {
-    // Keep an identified delete even when the last index has been dropped.
+    // A backup with only ordinary delete records can open without Search.
     for (const auto &[id, entry] : inner_map.entries()) {
-      if (entry.has_content() || entry.has_deleted_index()) {
+      if (entry.has_content()) {
         return true;
       }
     }

@@ -1063,11 +1063,7 @@ MutationSequenceNumber IndexSchema::UpdateDbInfoKey(
   auto iter = dbkeyinfo_map.find(interned_key);
   if (iter != dbkeyinfo_map.end()) {
     // Remove this key size(s) from the index tracked size array.
-    for (const auto &attr_info : iter->second.GetAttributeInfoVec()) {
-      CHECK(attr_info.GetPosition() < attributes_indexed_data_size_.size());
-      attributes_indexed_data_size_[attr_info.GetPosition()] -=
-          attr_info.GetSize();
-    }
+    iter->second.RemoveContributions(attributes_indexed_data_size_);
   }
 
   if (is_delete) {
@@ -1080,35 +1076,20 @@ MutationSequenceNumber IndexSchema::UpdateDbInfoKey(
   dbkeyinfo.mutation_sequence_number_ = this_mutation;
   stats_.document_cnt = dbkeyinfo_map.size();
 
-  auto &attr_info_vec = dbkeyinfo.GetAttributeInfoVec();
-  // Clear the array, we will re-use it.
-  attr_info_vec.clear();
-
-  // Go over the mutated attributes and increment the global size
-  // array
-  for (const auto &mutated_attr : mutated_attributes) {
+  auto resolve_position = [this](const auto &name) {
     // We should accept here the alias
-    auto res = GetAttributePositionByAlias(mutated_attr.first);
+    auto res = GetAttributePositionByAlias(name);
     if (!res.ok()) {
       // No such alias? try to see if we got an identifier instead
-      res = GetAttributePositionByIdentifier(mutated_attr.first);
+      res = GetAttributePositionByIdentifier(name);
     }
     CHECK(res.ok()) << "Index: [" << vmsdk::config::RedactIfNeeded(GetName())
                     << "]: could not find attribute position for alias: "
-                    << vmsdk::config::RedactIfNeeded(mutated_attr.first);
-    CHECK(res.value() < attributes_indexed_data_size_.size())
-        << "Invalid attribute position found";
-
-    const auto &attr_pos = res.value();
-    size_t data_len = mutated_attr.second.GetLength();
-    if (!mutated_attr.second.IsNull()) {
-      attr_info_vec.emplace_back(attr_pos, data_len);
-    }
-    // update the global tracking array
-    attributes_indexed_data_size_[attr_pos] += data_len;
-  }
-
-  attr_info_vec.shrink_to_fit();
+                    << vmsdk::config::RedactIfNeeded(name);
+    return res.value();
+  };
+  dbkeyinfo.RecordContributions(mutated_attributes, resolve_position,
+                                attributes_indexed_data_size_);
   return this_mutation;
 }
 

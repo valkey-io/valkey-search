@@ -33,6 +33,7 @@
 #include "gmock/gmock.h"
 #include "google/protobuf/any.pb.h"
 #include "gtest/gtest.h"
+#include "src/attribute_data.h"
 #include "src/attribute_data_type.h"
 #include "src/index_schema.pb.h"
 #include "src/indexes/index_base.h"
@@ -3947,6 +3948,38 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   FakeSafeRDB rdb;
   EXPECT_TRUE(
       index_schema->SaveIndexExtension(RDBChunkOutputStream(&rdb)).ok());
+}
+
+// The byte totals follow one key's contributions without touching what other
+// keys added, and removing twice subtracts only once.
+TEST_F(ValkeySearchTest, DbKeyInfoContributions) {
+  auto attribute = [](absl::string_view value) {
+    return AttributeData(vmsdk::MakeUniqueValkeyString(value));
+  };
+  auto position = [](absl::string_view name) -> uint16_t {
+    return name == "a" ? 0 : 1;
+  };
+  std::vector<uint64_t> totals = {100, 200};  // Other keys' bytes.
+  IndexSchema::DbKeyInfo info;
+
+  IndexSchema::MutatedAttributes attributes;
+  attributes["a"] = attribute("red");
+  attributes["b"] = attribute("small");
+  info.RecordContributions(attributes, position, totals);
+  EXPECT_THAT(totals, testing::ElementsAre(103, 205));
+
+  // Replace "a" and drop "b", which arrives as null data.
+  info.RemoveContributions(totals);
+  EXPECT_THAT(totals, testing::ElementsAre(100, 200));
+  attributes["a"] = attribute("magenta");
+  attributes["b"] = AttributeData(indexes::DeletionType::kIdentifier);
+  info.RecordContributions(attributes, position, totals);
+  EXPECT_THAT(totals, testing::ElementsAre(107, 200));
+
+  info.RemoveContributions(totals);
+  EXPECT_THAT(totals, testing::ElementsAre(100, 200));
+  info.RemoveContributions(totals);
+  EXPECT_THAT(totals, testing::ElementsAre(100, 200));
 }
 
 }  // namespace valkey_search

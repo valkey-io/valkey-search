@@ -15,6 +15,7 @@
 #include <type_traits>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -1686,23 +1687,33 @@ class RecordFields : public ResultsReply::Fields {
     const auto data_type =
         parameters_.index_schema->GetAttributeDataType().ToProto();
     size_t pairs = 0;
+    // LOAD * can add a stored field named like a column. A map can't repeat the
+    // name, so it keeps the column.
+    absl::flat_hash_set<absl::string_view> map_names;
+    auto reply_pair = [&](const std::string &name, indexes::IndexerType type,
+                          const expr::Value &value) {
+      if (as_map && map_names.contains(name)) {
+        return;
+      }
+      if (ReplyWithValue(ctx, data_type, name, type, value,
+                         parameters_.dialect)) {
+        ++pairs;
+        if (as_map) {
+          map_names.insert(name);
+        }
+      }
+    };
     CHECK(rec_.fields_.size() <= parameters_.record_info_by_index_.size());
     for (size_t i = 0; i < rec_.fields_.size(); ++i) {
       if (parameters_.suppressed_reply_column_ == i) {
         continue;
       }
       const auto &info = parameters_.record_info_by_index_[i];
-      if (ReplyWithValue(ctx, data_type, info.output_name_, info.data_type_,
-                         rec_.fields_[i], parameters_.dialect)) {
-        ++pairs;
-      }
+      reply_pair(info.output_name_, info.data_type_, rec_.fields_[i]);
     }
 
     for (const auto &[name, value] : rec_.extra_fields_) {
-      if (ReplyWithValue(ctx, data_type, name, indexes::IndexerType::kNone,
-                         value, parameters_.dialect)) {
-        ++pairs;
-      }
+      reply_pair(name, indexes::IndexerType::kNone, value);
     }
     if (as_map) {
       ValkeyModule_ReplySetMapLength(ctx, pairs);

@@ -83,6 +83,20 @@ class TestResp3(ValkeySearchTestCaseBase):
             )
         self.wait_for_count(client, "idx", 3)
 
+    def assert_attribute_count(self, resp3, args, count):
+        """Checks the raw reply: the client's dict would hide a repeated key."""
+        resp3.connection_pool.disconnect()
+        conn = resp3.connection_pool.get_connection("_")
+        try:
+            conn.send_command(*args)
+            raw = b""
+            while not raw.endswith(b"+values\r\n*0\r\n"):
+                raw += conn._sock.recv(65536)
+        finally:
+            conn.disconnect()
+            resp3.connection_pool.release(conn)
+        assert b"+extra_attributes\r\n%%%d\r\n" % count in raw
+
     @pytest.mark.parametrize("transaction", [False, True])
     def test_search_fields_and_resp2(self, resp3, transaction):
         self.populate(resp3)
@@ -155,18 +169,7 @@ class TestResp3(ValkeySearchTestCaseBase):
         """A RESP3 name belongs to its first field; RESP2 replies every field."""
         self.populate(resp3)
         args = ("FT.SEARCH", "idx", "@n:[1 1]", "RETURN", len(fields), *fields)
-        # The client's dict would hide a repeated key, so check the pairs.
-        resp3.connection_pool.disconnect()
-        conn = resp3.connection_pool.get_connection("_")
-        try:
-            conn.send_command(*args)
-            raw = b""
-            while not raw.endswith(b"+values\r\n*0\r\n"):
-                raw += conn._sock.recv(65536)
-        finally:
-            conn.disconnect()
-            resp3.connection_pool.release(conn)
-        assert b"+extra_attributes\r\n%%%d\r\n" % len(resp3_fields) in raw
+        self.assert_attribute_count(resp3, args, len(resp3_fields))
         assert resp3.execute_command(*args) == envelope(
             1, [row(b"doc:1", resp3_fields)]
         )
@@ -583,6 +586,29 @@ class TestResp3(ValkeySearchTestCaseBase):
         assert resp3.execute_command(
             *args, "LIMIT", 0, 0, "WITHCURSOR"
         ) == [envelope(3, []), 0]
+
+    def test_duplicate_aggregate_names(self, resp3):
+        """A stored field named like an alias doesn't repeat the RESP3 key."""
+        resp3.config_set("search.emulate-release", "1.3.0")
+        resp3.execute_command(
+            "FT.CREATE", "alias", "PREFIX", 1, "alias:",
+            "SCHEMA", "a", "AS", "x", "NUMERIC",
+        )
+        resp3.hset("alias:1", mapping={"a": "1", "x": "2"})
+        self.wait_for_count(resp3, "alias", 1)
+        args = (
+            "FT.AGGREGATE", "alias", "@x:[1 1]", "LOAD", "*",
+            "APPLY", "@x", "AS", "y",
+        )
+        self.assert_attribute_count(resp3, args, 2)
+        assert resp3.execute_command(*args) == envelope(
+            1,
+            [{b"extra_attributes": {b"x": b"1", b"y": b"1"}, b"values": []}],
+        )
+        assert self.client.execute_command(*args) == [
+            1,
+            [b"x", b"1", b"y", b"1", b"x", b"2"],
+        ]
 
     def test_aggregate_cursor(self, resp3):
         self.populate(resp3)

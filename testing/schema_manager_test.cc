@@ -776,6 +776,10 @@ TEST_F(SchemaManagerTest, RestoreUsesIndexSectionToResolveLegacyCollision) {
   (*entries)["{0}{1}idx"].set_version(7);
   (*entries)["unrelated"].set_version(8);
   (*entries)["{3}idx"].set_version(10);
+  auto &identified = (*entries)["{5}idx"];
+  identified.set_version(11);
+  identified.mutable_deleted_index()->set_db_num(5);
+  identified.mutable_deleted_index()->set_index_name("idx");
 
   auto stale = schema;
   stale.set_name("{2}idx");
@@ -811,6 +815,9 @@ TEST_F(SchemaManagerTest, RestoreUsesIndexSectionToResolveLegacyCollision) {
   EXPECT_FALSE(stored.contains("{2}idx"));
   EXPECT_FALSE(stored.contains("{3}idx"));
   EXPECT_EQ(stored.at("unrelated").version(), 8);
+  ASSERT_TRUE(stored.at("{5}idx").has_deleted_index());
+  EXPECT_EQ(stored.at("{5}idx").deleted_index().db_num(), 5u);
+  EXPECT_EQ(stored.at("{5}idx").deleted_index().index_name(), "idx");
 
   auto save_metadata = [&]() {
     FakeSafeRDB saved_rdb;

@@ -50,6 +50,19 @@ namespace {
 constexpr mstime_t kMetadataBroadcastIntervalMs = 30000;
 constexpr float kMetadataBroadcastJitterRatio = 0.5;
 
+bool IsAmbiguousDelete(absl::string_view id, const GlobalMetadataEntry &entry) {
+  return !entry.has_content() && !entry.has_deleted_index() &&
+         vmsdk::ParseDbTag(id).has_value();
+}
+
+ObjName EntryName(absl::string_view id, const GlobalMetadataEntry &entry) {
+  if (entry.has_deleted_index()) {
+    const auto &target = entry.deleted_index();
+    return {target.db_num(), target.index_name()};
+  }
+  return ObjName::Decode(id);
+}
+
 }  // namespace
 
 CONTROLLED_BOOLEAN(PauseHandleClusterMessage, false);
@@ -181,6 +194,15 @@ absl::Status MetadataManager::TriggerCallbacks(
 absl::StatusOr<std::optional<std::string>> MetadataManager::NormalizeEntryId(
     absl::string_view type_name, absl::string_view id,
     const GlobalMetadataEntry &entry) {
+  if (entry.has_deleted_index()) {
+    // Older readers use the key. Both readers must select the same index.
+    if (type_name != kSchemaManagerMetadataTypeName || entry.has_content() ||
+        EntryName(id, entry).Encode() != id) {
+      Metrics::GetStats().metadata_validation_failures_cnt++;
+      return absl::InvalidArgumentError("Invalid deleted index metadata");
+    }
+    return std::nullopt;
+  }
   if (!entry.has_content()) {
     return std::nullopt;
   }
@@ -232,7 +254,7 @@ absl::Status MetadataManager::RewriteMetadataIds(
     const bool index_metadata = type_name == kSchemaManagerMetadataTypeName;
     if (!unresolved_deletes && index_metadata) {
       for (const auto &[id, entry] : *entries) {
-        if (!entry.has_content() && vmsdk::ParseDbTag(id)) {
+        if (IsAmbiguousDelete(id, entry)) {
           return absl::FailedPreconditionError(
               "Legacy peer metadata also contains a delete with an ambiguous "
               "key");
@@ -254,6 +276,13 @@ absl::Status MetadataManager::RewriteMetadataIds(
       const auto &[old_id, id] = rewrites[i];
       auto current = entries->find(id);
       if (current != entries->end()) {
+        if (current->second.has_deleted_index()) {
+          if (unresolved_deletes && restored_db0_names.contains(old_id)) {
+            return absl::FailedPreconditionError(
+                "Backup lists the same index as both live and deleted");
+          }
+          continue;
+        }
         // The same backup's index section proves the index is live.
         if (current->second.has_content() || !unresolved_deletes ||
             !index_metadata || !restored_db0_names.contains(old_id)) {
@@ -285,7 +314,7 @@ absl::Status MetadataManager::RewriteMetadataIds(
       // The old live keys identify this as a backup with ambiguous deletes.
       for (auto it = entries->begin(); it != entries->end();) {
         auto entry = it++;
-        if (!entry->second.has_content() && vmsdk::ParseDbTag(entry->first)) {
+        if (IsAmbiguousDelete(entry->first, entry->second)) {
           (*unresolved_deletes->mutable_entries())[entry->first].Swap(
               &entry->second);
           entries->erase(entry);
@@ -399,6 +428,11 @@ absl::Status MetadataManager::DeleteEntry(absl::string_view type_name,
   }
   GlobalMetadataEntry new_entry;
   new_entry.set_version(inner_it->second.version() + 1);
+  if (type_name == kSchemaManagerMetadataTypeName) {
+    auto *target = new_entry.mutable_deleted_index();
+    target->set_db_num(obj_name.GetDbNum());
+    target->set_index_name(obj_name.GetName());
+  }
   // Note that fingerprint and encoding version are not set and will default
   // to 0.
 
@@ -663,8 +697,9 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
         {type_name, GlobalMetadataEntryMap()});
     auto &existing_inner_map = insert_result.first->second;
     for (const auto &[id, proposed_entry] : proposed_inner_map.entries()) {
-      auto it = existing_inner_map.entries().find(id);
-      if (it != existing_inner_map.entries().end() && !prefer_incoming) {
+      auto *mutable_entries = existing_inner_map.mutable_entries();
+      auto it = mutable_entries->find(id);
+      if (it != mutable_entries->end() && !prefer_incoming) {
         auto &existing_entry = it->second;
         if (proposed_entry.version() < existing_entry.version()) {
           continue;
@@ -679,6 +714,14 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
           }
           if (proposed_entry.encoding_version() ==
               existing_entry.encoding_version()) {
+            // A peer can supply the name for a delete we already applied.
+            if (proposed_entry.fingerprint() == existing_entry.fingerprint() &&
+                proposed_entry.has_deleted_index() &&
+                !existing_entry.has_content() &&
+                !existing_entry.has_deleted_index()) {
+              *existing_entry.mutable_deleted_index() =
+                  proposed_entry.deleted_index();
+            }
             // Simultaneous update. Resolve by ignoring the change if the
             // fingerprint is less than (or equal, if no change) to ours.
             if (proposed_entry.fingerprint() <= existing_entry.fingerprint()) {
@@ -688,7 +731,6 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
         }
       }
 
-      auto mutable_entries = existing_inner_map.mutable_entries();
       (*mutable_entries)[id] = proposed_entry;
       auto &registered_types = registered_types_.Get();
       auto rt_it = registered_types.find(type_name);
@@ -711,7 +753,7 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
       }
 
       if (trigger_callbacks) {
-        auto obj_name = ObjName::Decode(id);
+        auto obj_name = EntryName(id, proposed_entry);
         auto result = TriggerCallbacks(type_name, obj_name, proposed_entry);
         if (!result.ok()) {
           VMSDK_LOG(WARNING, detached_ctx_.get())
@@ -774,10 +816,9 @@ bool DoesGlobalMetadataContainEntry(const GlobalMetadata &metadata) {
     return false;
   }
   for (const auto &[type_name, inner_map] : metadata.type_namespace_map()) {
-    // The id is not deleted when index is dropped, need to check if content is
-    // empty
+    // Keep an identified delete even when the last index has been dropped.
     for (const auto &[id, entry] : inner_map.entries()) {
-      if (entry.has_content()) {
+      if (entry.has_content() || entry.has_deleted_index()) {
         return true;
       }
     }
@@ -1092,7 +1133,7 @@ absl::Status MetadataManager::CreateEntryOnReplica(
   if (normalized_id) {
     id = *normalized_id;
   }
-  auto obj_name = ObjName::Decode(id);
+  auto obj_name = EntryName(id, *metadata_entry);
 
   const bool is_loading =
       (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) != 0;
@@ -1153,7 +1194,9 @@ absl::Status MetadataManager::CallFTInternalUpdateForReconciliation(
 
   if (reply == nullptr ||
       ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_ERROR) {
-    if (reply) ValkeyModule_FreeCallReply(reply);
+    if (reply) {
+      ValkeyModule_FreeCallReply(reply);
+    }
     CHECK(false) << "FT.INTERNAL_UPDATE failed for id: "
                  << vmsdk::config::RedactIfNeeded(id);
   }

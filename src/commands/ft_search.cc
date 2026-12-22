@@ -51,6 +51,12 @@ inline bool HasVrDistance(const indexes::Neighbor &neighbor) {
 // FT.SEARCH idx "*=>[KNN 10 @vec $BLOB AS score]" PARAMS 2 BLOB
 // "\x12\xa9\xf5\x6c" DIALECT 2
 
+// Replies a bulk string straight from a buffer. ValkeyModule_ReplyWithString
+// would need a ValkeyModuleString, allocated and freed per element.
+void ReplyWithStringView(ValkeyModuleCtx *ctx, absl::string_view str) {
+  ValkeyModule_ReplyWithStringBuffer(ctx, str.data(), str.size());
+}
+
 // A fanout sums shard counts, so a vector query's total is capped at k.
 size_t TotalResults(const query::SearchResult &search_result,
                     const query::SearchParameters &parameters) {
@@ -67,8 +73,7 @@ void ReplyScore(ValkeyModuleCtx *ctx, ValkeyModuleString &score_as,
   // For pure vector queries Neighbor.score == distance; for hybrid text=>[KNN]
   // queries Neighbor.score is the text relevance while distance stays here.
   auto score_value = expr::FormatDouble(neighbor.distance);
-  ValkeyModule_ReplyWithString(
-      ctx, vmsdk::MakeUniqueValkeyString(score_value).get());
+  ReplyWithStringView(ctx, score_value);
 }
 
 // Whether the sort key is the neighbor's VR distance (SORTBY on the VR alias).
@@ -105,13 +110,12 @@ bool IsSortByFieldNumeric(const SearchCommand &command,
 // Returns std::nullopt when the query has no SORTBY or the document lacks the
 // sort field.
 std::optional<absl::string_view> GetSortKeyValue(
-    const indexes::Neighbor &neighbor, const SearchCommand &command) {
-  if (!command.sortby_parameter.has_value() ||
-      !neighbor.attribute_contents.has_value()) {
+    const indexes::Neighbor &neighbor, const query::SortByKey &sortby_key) {
+  if (!neighbor.attribute_contents.has_value()) {
     return std::nullopt;
   }
 
-  auto it = neighbor.attribute_contents->find(command.sortby_parameter->field);
+  auto it = sortby_key.Find(*neighbor.attribute_contents);
   if (it == neighbor.attribute_contents->end()) {
     return std::nullopt;
   }
@@ -136,7 +140,8 @@ void PerformSortingOnRelevantPortion(std::vector<indexes::Neighbor> &neighbors,
 
 // Apply sorting to neighbors based on attribute values in attribute_contents
 void ApplySorting(std::vector<indexes::Neighbor> &neighbors,
-                  const SearchCommand &parameters) {
+                  const SearchCommand &parameters,
+                  const query::SortByKey &sortby_key) {
   if (!parameters.sortby_parameter.has_value() || neighbors.empty()) {
     return;
   }
@@ -199,8 +204,8 @@ void ApplySorting(std::vector<indexes::Neighbor> &neighbors,
       return false;
     }
 
-    auto it_a = a.attribute_contents->find(sortby.field);
-    auto it_b = b.attribute_contents->find(sortby.field);
+    auto it_a = sortby_key.Find(*a.attribute_contents);
+    auto it_b = sortby_key.Find(*b.attribute_contents);
 
     if (it_a == a.attribute_contents->end()) {
       return false;
@@ -214,10 +219,17 @@ void ApplySorting(std::vector<indexes::Neighbor> &neighbors,
 
     expr::Value val_a, val_b;
     if (is_numeric) {
-      auto num_a = vmsdk::To<double>(str_a).value_or(0.0);
-      auto num_b = vmsdk::To<double>(str_b).value_or(0.0);
-      val_a = expr::Value(num_a);
-      val_b = expr::Value(num_b);
+      // An unparsable value (NaN indexed before 1.3.0) sorts last.
+      auto num_a = vmsdk::To<double>(str_a);
+      if (!num_a.ok()) {
+        return false;
+      }
+      auto num_b = vmsdk::To<double>(str_b);
+      if (!num_b.ok()) {
+        return true;
+      }
+      val_a = expr::Value(*num_a);
+      val_b = expr::Value(*num_b);
     } else {
       val_a = expr::Value(str_a);
       val_b = expr::Value(str_b);
@@ -345,6 +357,9 @@ SearchCommand::RowFormat SearchCommand::GetRowFormat(int resp_version) const {
                      1, 3, 0, "ft_search_sortkey_nil", [&]() { return true; },
                      [&]() { return false; });
   }
+  if (sortby_parameter.has_value()) {
+    format.sortby_key.emplace(*index_schema, sortby_parameter->field);
+  }
   if (IsVectorRangeQuery()) {
     format.vr_field = query::GetVrScoreFieldName(*this);
   }
@@ -361,15 +376,71 @@ bool SearchCommand::SortKey(const indexes::Neighbor &neighbor,
     value = buffer;
     return true;
   }
-  auto field_value = GetSortKeyValue(neighbor, *this);
+  std::optional<absl::string_view> field_value;
+  if (format.sortby_key.has_value()) {
+    field_value = GetSortKeyValue(neighbor, *format.sortby_key);
+  }
   value = field_value.value_or("");
   return field_value.has_value() || !format.nil_absent_sort_key;
 }
 
-size_t SearchCommand::ReplyAttributes(ValkeyModuleCtx *ctx,
-                                      const indexes::Neighbor &neighbor,
-                                      const RowFormat &format,
-                                      bool unique_names) const {
+SearchCommand::ReturnFields SearchCommand::CollectReturnFields(
+    const indexes::Neighbor &neighbor, const RowFormat &format) const {
+  const bool is_vector = !IsNonVectorQuery();
+  const auto &contents = neighbor.attribute_contents.value();
+  ReturnFields fields;
+  for (const auto &return_attribute : return_attributes) {
+    absl::string_view ret_id =
+        vmsdk::ToStringView(return_attribute.identifier.get());
+    if (is_vector && vmsdk::ToStringView(score_as.get()) == ret_id) {
+      fields.push_back(
+          {.name = vmsdk::ToStringView(return_attribute.alias.get()),
+           .is_distance = true});
+      continue;
+    }
+    if (!format.vr_field.empty() && ret_id == format.vr_field) {
+      if (HasVrDistance(neighbor)) {
+        fields.push_back(
+            {.name = vmsdk::ToStringView(return_attribute.alias.get()),
+             .is_distance = true});
+      }
+      continue;
+    }
+    auto it = contents.find(ret_id);
+    if (it != contents.end()) {
+      fields.push_back(
+          {.name = vmsdk::ToStringView(return_attribute.alias.get()),
+           .value = vmsdk::ToStringView(it->second.value.get())});
+    }
+  }
+  return fields;
+}
+
+void SearchCommand::ReplyAttributes(ValkeyModuleCtx *ctx,
+                                    const indexes::Neighbor &neighbor,
+                                    const RowFormat &format,
+                                    bool as_map) const {
+  auto reply_header = [&](size_t pairs) {
+    if (as_map) {
+      ValkeyModule_ReplyWithMap(ctx, pairs);
+    } else {
+      ValkeyModule_ReplyWithArray(ctx, 2 * pairs);
+    }
+  };
+  if (!return_attributes.empty()) {
+    const ReturnFields fields = CollectReturnFields(neighbor, format);
+    reply_header(fields.size());
+    for (const auto &field : fields) {
+      ReplyWithStringView(ctx, field.name);
+      if (field.is_distance) {
+        auto score_value = expr::FormatDouble(neighbor.distance);
+        ReplyWithStringView(ctx, score_value);
+      } else {
+        ReplyWithStringView(ctx, field.value);
+      }
+    }
+    return;
+  }
   // Vector queries also reply the distance, as the score_as field. A
   // standalone/compound VR query (no KNN) instead reports its distance under
   // the $yield_distance_as (or AS) name (format.vr_field), and only for a
@@ -379,55 +450,34 @@ size_t SearchCommand::ReplyAttributes(ValkeyModuleCtx *ctx,
   const bool emit_vr_field =
       !format.vr_field.empty() && HasVrDistance(neighbor);
   const auto &contents = neighbor.attribute_contents.value();
-  size_t cnt = 0;
-  if (return_attributes.empty()) {
-    if (is_vector) {
-      ReplyScore(ctx, *score_as, neighbor);
-      ++cnt;
-    }
-    if (emit_vr_field) {
-      ReplyScore(ctx, *vmsdk::MakeUniqueValkeyString(format.vr_field),
-                 neighbor);
-      ++cnt;
-    }
+  // A map can't repeat the distance's name; Redis Search drops the field.
+  auto skipped = [&](absl::string_view name) {
+    return as_map &&
+           ((is_vector && name == vmsdk::ToStringView(score_as.get())) ||
+            (emit_vr_field && name == format.vr_field));
+  };
+  size_t pairs = contents.size() + is_vector + emit_vr_field;
+  if (as_map) {
     for (const auto &attribute_content : contents) {
-      // A map can't repeat the distance's name; Redis Search drops the field.
-      if (unique_names &&
-          ((is_vector &&
-            attribute_content.first == vmsdk::ToStringView(score_as.get())) ||
-           (emit_vr_field && attribute_content.first == format.vr_field))) {
-        continue;
-      }
-      ValkeyModule_ReplyWithString(ctx,
-                                   attribute_content.second.GetIdentifier());
-      ValkeyModule_ReplyWithString(ctx, attribute_content.second.value.get());
-      ++cnt;
-    }
-    return cnt;
-  }
-  for (const auto &return_attribute : return_attributes) {
-    absl::string_view ret_id =
-        vmsdk::ToStringView(return_attribute.identifier.get());
-    if (is_vector && vmsdk::ToStringView(score_as.get()) == ret_id) {
-      ReplyScore(ctx, *score_as, neighbor);
-      ++cnt;
-      continue;
-    }
-    if (!format.vr_field.empty() && ret_id == format.vr_field) {
-      if (HasVrDistance(neighbor)) {
-        ReplyScore(ctx, *return_attribute.alias, neighbor);
-        ++cnt;
-      }
-      continue;
-    }
-    auto it = contents.find(ret_id);
-    if (it != contents.end()) {
-      ValkeyModule_ReplyWithString(ctx, return_attribute.alias.get());
-      ValkeyModule_ReplyWithString(ctx, it->second.value.get());
-      ++cnt;
+      pairs -= skipped(attribute_content.first);
     }
   }
-  return cnt;
+  reply_header(pairs);
+  if (is_vector) {
+    ReplyScore(ctx, *score_as, neighbor);
+  }
+  if (emit_vr_field) {
+    ReplyWithStringView(ctx, format.vr_field);
+    auto score_value = expr::FormatDouble(neighbor.distance);
+    ReplyWithStringView(ctx, score_value);
+  }
+  for (const auto &attribute_content : contents) {
+    if (skipped(attribute_content.first)) {
+      continue;
+    }
+    ValkeyModule_ReplyWithString(ctx, attribute_content.second.GetIdentifier());
+    ValkeyModule_ReplyWithString(ctx, attribute_content.second.value.get());
+  }
 }
 
 class SearchCommand::RowFields : public ResultsReply::Fields {
@@ -435,8 +485,8 @@ class SearchCommand::RowFields : public ResultsReply::Fields {
   RowFields(const SearchCommand &command, const indexes::Neighbor &neighbor,
             const RowFormat &format)
       : command_(command), neighbor_(neighbor), format_(format) {}
-  size_t Reply(ValkeyModuleCtx *ctx, bool unique_names) const override {
-    return command_.ReplyAttributes(ctx, neighbor_, format_, unique_names);
+  void Reply(ValkeyModuleCtx *ctx, bool as_map) const override {
+    command_.ReplyAttributes(ctx, neighbor_, format_, as_map);
   }
 
  private:
@@ -455,7 +505,14 @@ ResultsReply::Columns SearchCommand::ReplyColumns() const {
 void SearchCommand::ReplyRows(ValkeyModuleCtx *ctx, ResultsReply &reply,
                               const query::SearchResult &search_result,
                               size_t start, size_t end) const {
-  auto format = GetRowFormat(reply.RespVersion());
+  ReplyRows(ctx, reply, search_result, start, end,
+            GetRowFormat(reply.RespVersion()));
+}
+
+void SearchCommand::ReplyRows(ValkeyModuleCtx *ctx, ResultsReply &reply,
+                              const query::SearchResult &search_result,
+                              size_t start, size_t end,
+                              const RowFormat &format) const {
   std::string sort_key_buffer;
   for (auto i = start; i < end; ++i) {
     const auto &neighbor = search_result.neighbors[i];
@@ -506,8 +563,9 @@ void SearchCommand::SendReply(ValkeyModuleCtx *ctx,
   if (inkeys.has_value()) {
     ApplyInkeysFilter(search_result, *inkeys);
   }
-  if (!skip_content) {
-    ApplySorting(search_result.neighbors, *this);
+  const auto format = GetRowFormat(reply->RespVersion());
+  if (!skip_content && format.sortby_key.has_value()) {
+    ApplySorting(search_result.neighbors, *this, *format.sortby_key);
   }
 
   auto range = search_result.GetSerializationRange(*this);
@@ -518,7 +576,7 @@ void SearchCommand::SendReply(ValkeyModuleCtx *ctx,
           : range.count();
   reply->Begin(TotalResults(search_result, *this), count);
   ReplyRows(ctx, *reply, search_result, range.start_index,
-            range.start_index + count);
+            range.start_index + count, format);
   if (count == range.count()) {
     reply->End();
     return;

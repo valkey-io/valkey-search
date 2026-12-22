@@ -23,10 +23,12 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "gmock/gmock.h"
 #include "grpcpp/support/status.h"
 #include "gtest/gtest.h"
@@ -70,6 +72,8 @@ struct SendReplyTestInput {
   query::LimitParameter limit;
   std::vector<TestReturnAttribute> return_attributes;
   bool with_scores{false};
+  bool with_sort_keys{false};
+  std::optional<query::SortByParameter> sortby;
 };
 
 struct SendReplyTestCase {
@@ -179,6 +183,10 @@ void SendReplyTest::DoSendReplyTest(
                                .value();
   EXPECT_CALL(*test_index_schema, GetIdentifier(input.attribute_alias))
       .WillRepeatedly(testing::Return(attribute_id));
+  if (input.sortby.has_value()) {
+    EXPECT_CALL(*test_index_schema, GetIdentifier(input.sortby->field))
+        .WillRepeatedly(testing::Return(input.sortby->field));
+  }
   std::vector<indexes::Neighbor> neighbors;
   neighbors.reserve(input.neighbors.size());
   for (const auto &neighbor : input.neighbors) {
@@ -193,6 +201,8 @@ void SendReplyTest::DoSendReplyTest(
   parameters->limit = input.limit;
   parameters->no_content = no_content;
   parameters->with_scores = input.with_scores;
+  parameters->with_sort_keys = input.with_sort_keys;
+  parameters->sortby_parameter = input.sortby;
   for (const auto &return_attribute : input.return_attributes) {
     parameters->return_attributes.push_back(
         ToReturnAttribute(return_attribute));
@@ -268,6 +278,36 @@ INSTANTIATE_TEST_SUITE_P(
                 "6\r\nvalue1\r\n$3\r\ndef\r\n$1\r\n0\r\n*6\r\n$"
                 "10\r\nscore_as_1\r\n$14\r\n0.019999999553\r\n$"
                 "17\r\nattribute_alias_1\r\n$"
+                "28\r\nattribute_alias_1_hash_value\r\n$6\r\nfield1\r\n$"
+                "6\r\nvalue1\r\n",
+            .expected_output_no_content =
+                "*5\r\n:2\r\n$3\r\nabc\r\n$1\r\n0\r\n$3\r\ndef\r\n$1\r\n0\r\n",
+        },
+        {
+            // WITHSCORES and WITHSORTKEYS, sorted by the KNN distance: each
+            // row is the key, the score, the '#'-prefixed sort key, then the
+            // fields. NOCONTENT drops the sort key with the fields.
+            .test_name = "with_scores_and_sort_keys",
+            .input =
+                {
+                    .neighbors =
+                        {{.external_id = "abc", .score = 0.00999999977648},
+                         {.external_id = "def", .score = 0.019999999553}},
+                    .attribute_alias = "attribute_alias_1",
+                    .score_as = "score_as_1",
+                    .limit = {.first_index = 0, .number = 10},
+                    .with_scores = true,
+                    .with_sort_keys = true,
+                    .sortby = query::SortByParameter{.field = "score_as_1"},
+                },
+            .expected_output =
+                "*9\r\n:2\r\n$3\r\nabc\r\n$1\r\n0\r\n$17\r\n#0."
+                "00999999977648\r\n*6\r\n$10\r\nscore_as_1\r\n$16\r\n0."
+                "00999999977648\r\n$17\r\nattribute_alias_1\r\n$"
+                "28\r\nattribute_alias_1_hash_value\r\n$6\r\nfield1\r\n$"
+                "6\r\nvalue1\r\n$3\r\ndef\r\n$1\r\n0\r\n$15\r\n#0."
+                "019999999553\r\n*6\r\n$10\r\nscore_as_1\r\n$14\r\n0."
+                "019999999553\r\n$17\r\nattribute_alias_1\r\n$"
                 "28\r\nattribute_alias_1_hash_value\r\n$6\r\nfield1\r\n$"
                 "6\r\nvalue1\r\n",
             .expected_output_no_content =
@@ -461,6 +501,46 @@ INSTANTIATE_TEST_SUITE_P(
                 "hash_value\r\n$10\r\nscore_as_1\r\n$14\r\n0.019999999553\r\n",
             .expected_output_no_content =
                 "*3\r\n:2\r\n$3\r\nabc\r\n$3\r\ndef\r\n",
+        },
+        {
+            .test_name = "return_attributes_knn_score_alias",
+            .input =
+                {
+                    .neighbors =
+                        {{.external_id = "abc", .score = 0.00999999977648},
+                         {.external_id = "def", .score = 0.019999999553}},
+                    .attribute_alias = "attribute_alias_1",
+                    .score_as = "score_as_1",
+                    .limit = {.first_index = 0, .number = 10},
+                    .return_attributes = {{.identifier = "score_as_1",
+                                           .alias = "dist"}},
+                },
+            .expected_output =
+                "*5\r\n:2\r\n$3\r\nabc\r\n*2\r\n$4\r\ndist\r\n$"
+                "16\r\n0.00999999977648\r\n$3\r\ndef\r\n*2\r\n$4\r\ndist\r\n$"
+                "14\r\n0.019999999553\r\n",
+            .expected_output_no_content =
+                "*3\r\n:2\r\n$3\r\nabc\r\n$3\r\ndef\r\n",
+        },
+        {
+            .test_name = "return_attributes_knn_default_score_alias_and_field",
+            .input =
+                {
+                    .neighbors = {{.external_id = "abc",
+                                   .score = 0.00999999977648}},
+                    .attribute_alias = "attribute_alias_1",
+                    .score_as = "__v_score",
+                    .limit = {.first_index = 0, .number = 10},
+                    .return_attributes = {{.identifier = "__v_score",
+                                           .alias = "dist"},
+                                          {.identifier = "attribute_alias_1",
+                                           .alias = "attr_alias"}},
+                },
+            .expected_output =
+                "*3\r\n:1\r\n$3\r\nabc\r\n*4\r\n$4\r\ndist\r\n$"
+                "16\r\n0.00999999977648\r\n$10\r\nattr_alias\r\n$"
+                "28\r\nattribute_alias_1_hash_value\r\n",
+            .expected_output_no_content = "*2\r\n:1\r\n$3\r\nabc\r\n",
         },
         {
             .test_name = "pagination_offset_exceeds_remaining",
@@ -1070,8 +1150,7 @@ TEST_P(FTSearchTest, FTSearchTests) {
   }
   const FTSearchTestCase &test_case = std::get<2>(params);
   EXPECT_CALL(*kMockValkeyModule,
-              HashGet(An<ValkeyModuleKey *>(),
-                      VALKEYMODULE_HASH_CFIELDS | VALKEYMODULE_HASH_EXISTS,
+              HashGet(An<ValkeyModuleKey *>(), VALKEYMODULE_HASH_EXISTS,
                       An<const char *>(), An<int *>(), An<void *>()))
       .WillRepeatedly([&](ValkeyModuleKey *module_key, int flags,
                           const char *field, int *exists,
@@ -1242,6 +1321,70 @@ INSTANTIATE_TEST_SUITE_P(
                                       : "WithoutThreadPool") +
              "_" + (std::get<0>(info.param) ? "WithFanout" : "WithoutFanout");
     });
+
+// Queued shard replies are not search load, so they must not count toward
+// max-query-queue-depth.
+TEST_F(ValkeySearchTest, QueueDepthExcludesQueuedShardReplies) {
+  InitThreadPools(/*readers=*/1, std::nullopt, /*utility=*/1);
+  auto mock_server = std::make_unique<coordinator::MockServer>();
+  // First query: the 2 queued tasks are searches. Second: they are replies.
+  EXPECT_CALL(*mock_server, QueuedShardReplyCount())
+      .WillOnce(testing::Return(0))
+      .WillOnce(testing::Return(2));
+  ValkeySearch::Instance().SetCoordinatorServer(std::move(mock_server));
+  auto index_schema = CreateVectorHNSWSchema("my_index", &fake_ctx_).value();
+  VMSDK_EXPECT_OK(options::GetMaxQueryQueueDepth().SetValue(2));
+  auto *pool = ValkeySearch::Instance().GetReaderThreadPool();
+  VMSDK_EXPECT_OK(pool->SuspendWorkers());
+  pool->Schedule([] {}, vmsdk::ThreadPool::Priority::kLow);
+  pool->Schedule([] {}, vmsdk::ThreadPool::Priority::kLow);
+
+  std::vector<float> vec(100, 1.0f);
+  std::vector<ValkeyModuleString *> argv;
+  for (const std::string &arg : std::vector<std::string>{
+           "FT.SEARCH", "my_index", "*=>[KNN 1 @vector $vec]", "NOCONTENT",
+           "PARAMS", "2", "vec",
+           std::string((char *)vec.data(), vec.size() * sizeof(float)),
+           "DIALECT", "2"}) {
+    argv.push_back(
+        ValkeyModule_CreateString(&fake_ctx_, arg.data(), arg.size()));
+  }
+  // Runs on every exit, including an ASSERT failure below.
+  absl::Cleanup cleanup = [&] {
+    for (auto *arg : argv) {
+      TestValkeyModule_FreeString(&fake_ctx_, arg);
+    }
+    VMSDK_EXPECT_OK(options::GetMaxQueryQueueDepth().SetValue(
+        options::GetMaxQueryQueueDepth().GetDefaultValue()));
+  };
+
+  vmsdk::CreateCommand<FTSearchCmd>(&fake_ctx_, argv.data(), argv.size());
+  EXPECT_THAT(fake_ctx_.reply_capture.GetReply(),
+              testing::HasSubstr(query::kQueueDepthMsg));
+
+  // Shared with the callback, so a search finishing after a timeout below
+  // never touches this test's stack.
+  struct Completion {
+    absl::Notification done;
+    void *private_data = nullptr;
+  };
+  auto completion = std::make_shared<Completion>();
+  EXPECT_CALL(*kMockValkeyModule, BlockClient)
+      .WillOnce(testing::Return((ValkeyModuleBlockedClient *)1));
+  EXPECT_CALL(*kMockValkeyModule, UnblockClient)
+      .WillOnce([completion](ValkeyModuleBlockedClient *, void *data) {
+        completion->private_data = data;
+        completion->done.Notify();
+        return VALKEYMODULE_OK;
+      });
+  vmsdk::CreateCommand<FTSearchCmd>(&fake_ctx_, argv.data(), argv.size());
+  EXPECT_EQ(pool->QueueSize(), 3u);  // Admitted: the search was queued.
+
+  VMSDK_EXPECT_OK(pool->ResumeWorkers());
+  ASSERT_TRUE(
+      completion->done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  async::Free(&fake_ctx_, completion->private_data);
+}
 
 // Struct to hold parameters for max limit tests
 struct MaxLimitTestCase {

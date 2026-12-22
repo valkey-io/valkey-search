@@ -5,6 +5,29 @@ target_link_libraries(blocked_client_test PUBLIC vmsdklib)
 target_link_libraries(blocked_client_test PUBLIC vmsdk_testing_infra)
 finalize_test_flags(blocked_client_test)
 
+set(SRCS_HUGE_ALLOCATOR_TEST ${CMAKE_CURRENT_LIST_DIR}/huge_allocator_test.cc)
+add_executable(huge_allocator_test ${SRCS_HUGE_ALLOCATOR_TEST})
+target_include_directories(huge_allocator_test PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(huge_allocator_test PUBLIC vmsdklib)
+target_link_libraries(huge_allocator_test PUBLIC vmsdk_testing_infra)
+finalize_test_flags(huge_allocator_test)
+
+set(SRCS_HUGE_FLAT_HASH_MAP_TEST
+    ${CMAKE_CURRENT_LIST_DIR}/huge_flat_hash_map_test.cc)
+add_executable(huge_flat_hash_map_test ${SRCS_HUGE_FLAT_HASH_MAP_TEST})
+target_include_directories(huge_flat_hash_map_test
+                           PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(huge_flat_hash_map_test PUBLIC vmsdklib)
+target_link_libraries(huge_flat_hash_map_test PUBLIC vmsdk_testing_infra)
+finalize_test_flags(huge_flat_hash_map_test)
+
+set(SRCS_HUGE_PAGE_SLAB_TEST ${CMAKE_CURRENT_LIST_DIR}/huge_page_slab_test.cc)
+add_executable(huge_page_slab_test ${SRCS_HUGE_PAGE_SLAB_TEST})
+target_include_directories(huge_page_slab_test PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(huge_page_slab_test PUBLIC vmsdklib)
+target_link_libraries(huge_page_slab_test PUBLIC vmsdk_testing_infra)
+finalize_test_flags(huge_page_slab_test)
+
 set(SRCS_COMMAND_PARSER_TEST ${CMAKE_CURRENT_LIST_DIR}/command_parser_test.cc)
 add_executable(command_parser_test ${SRCS_COMMAND_PARSER_TEST})
 target_include_directories(command_parser_test PUBLIC ${CMAKE_CURRENT_LIST_DIR})
@@ -28,6 +51,15 @@ target_include_directories(epoch_reclamation_test
 target_link_libraries(epoch_reclamation_test PUBLIC vmsdklib)
 finalize_test_flags(epoch_reclamation_test)
 
+set(SRCS_MEMORY_ALLOCATION_TEST
+    ${CMAKE_CURRENT_LIST_DIR}/memory_allocation_test.cc)
+add_executable(memory_allocation_test ${SRCS_MEMORY_ALLOCATION_TEST})
+target_include_directories(memory_allocation_test
+                           PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(memory_allocation_test PUBLIC vmsdklib)
+target_link_libraries(memory_allocation_test PUBLIC vmsdk_testing_infra)
+finalize_test_flags(memory_allocation_test)
+
 set(SRCS_MODULE_TYPE_TEST ${CMAKE_CURRENT_LIST_DIR}/module_type_test.cc)
 add_executable(module_type_test ${SRCS_MODULE_TYPE_TEST})
 target_include_directories(module_type_test PUBLIC ${CMAKE_CURRENT_LIST_DIR})
@@ -47,6 +79,17 @@ add_executable(thread_pool_test ${SRCS_THREAD_POOL_TEST})
 target_include_directories(thread_pool_test PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(thread_pool_test PUBLIC vmsdklib)
 finalize_test_flags(thread_pool_test)
+
+set(SRCS_SCOPED_THREAD_CPU_MONITOR_TEST
+    ${CMAKE_CURRENT_LIST_DIR}/scoped_thread_cpu_monitor_test.cc)
+add_executable(scoped_thread_cpu_monitor_test
+               ${SRCS_SCOPED_THREAD_CPU_MONITOR_TEST})
+target_include_directories(scoped_thread_cpu_monitor_test
+                           PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(scoped_thread_cpu_monitor_test PUBLIC vmsdklib)
+target_link_libraries(scoped_thread_cpu_monitor_test
+                      PUBLIC vmsdk_testing_infra)
+finalize_test_flags(scoped_thread_cpu_monitor_test)
 
 set(SRCS_TIME_SLICED_MRMW_MUTEX_TEST
     ${CMAKE_CURRENT_LIST_DIR}/mrmw_mutex_test.cc)
@@ -112,4 +155,6 @@ if("${SAN_BUILD_LOWER}" STREQUAL "no")
     target_link_libraries(sharded_atomic_benchmark PUBLIC benchmark::benchmark)
     target_link_libraries(sharded_atomic_benchmark PUBLIC benchmark::benchmark_main)
     finalize_test_flags(sharded_atomic_benchmark)
+    # A benchmark, not a test: no assertions, and it saturates every core.
+    set_tests_properties(sharded_atomic_benchmark PROPERTIES DISABLED TRUE)
 endif()

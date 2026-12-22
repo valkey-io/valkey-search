@@ -8,8 +8,10 @@
 #ifndef VALKEYSEARCH_SRC_COMMANDS_FT_SEARCH_PARSER_H_
 #define VALKEYSEARCH_SRC_COMMANDS_FT_SEARCH_PARSER_H_
 
+#include <optional>
 #include <string>
 
+#include "absl/container/inlined_vector.h"
 #include "absl/strings/string_view.h"
 #include "results_reply.h"
 #include "src/commands/commands.h"
@@ -38,6 +40,12 @@ struct SearchCommand : public QueryCommand {
   // return true when those clauses are present.
   bool RequiresCompleteResults() const override {
     return sortby_parameter.has_value() || inkeys.has_value();
+  }
+
+  // The FT.SEARCH reply is the merged top results' content and nothing else,
+  // so its fan-out may bound per-shard content.
+  const query::BoundedContentCapable *bounded_content() const override {
+    return this;
   }
 
   query::SerializationRange GetSerializationRange() const;
@@ -70,6 +78,7 @@ struct SearchCommand : public QueryCommand {
     bool sort_by_vec_score{false};
     bool nil_absent_sort_key{false};
     char sort_key_prefix{0};
+    std::optional<query::SortByKey> sortby_key;
     // The single VR distance field name (query::GetVrScoreFieldName).
     // Empty unless the query named the distance ($yield_distance_as or AS).
     std::string vr_field;
@@ -80,11 +89,28 @@ struct SearchCommand : public QueryCommand {
   bool SortKey(const indexes::Neighbor &neighbor, const RowFormat &format,
                std::string &buffer, char &prefix,
                absl::string_view &value) const;
+  // One RETURN field of a document, as replied: the name, then the value.
+  struct ReturnField {
+    absl::string_view name;
+    absl::string_view value;
+    // The value is the neighbor's distance, formatted when replied.
+    bool is_distance{false};
+  };
+  using ReturnFields = absl::InlinedVector<ReturnField, 8>;
+  // The RETURN fields this document has, in RETURN order. Views into the
+  // command and the neighbor, valid while both are.
+  ReturnFields CollectReturnFields(const indexes::Neighbor &neighbor,
+                                   const RowFormat &format) const;
   class RowFields;
-  // Returns the pair count. unique_names skips a field named like the distance.
-  size_t ReplyAttributes(ValkeyModuleCtx *ctx,
-                         const indexes::Neighbor &neighbor,
-                         const RowFormat &format, bool unique_names) const;
+  // Replies the name/value pairs, see ResultsReply::Fields. A map skips a field
+  // named like the distance.
+  void ReplyAttributes(ValkeyModuleCtx *ctx, const indexes::Neighbor &neighbor,
+                       const RowFormat &format, bool as_map) const;
+  // Same as the public ReplyRows, with the row format computed once by the
+  // caller: GetRowFormat() counts compatibility uses.
+  void ReplyRows(ValkeyModuleCtx *ctx, ResultsReply &reply,
+                 const query::SearchResult &search_result, size_t start,
+                 size_t end, const RowFormat &format) const;
 };
 
 }  // namespace valkey_search

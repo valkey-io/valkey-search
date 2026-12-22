@@ -47,8 +47,9 @@ class ResultsReply {
   class Fields {
    public:
     virtual ~Fields() = default;
-    // Returns the pair count. unique_names is set for a RESP3 map.
-    virtual size_t Reply(ValkeyModuleCtx *ctx, bool unique_names) const = 0;
+    // Replies the name/value pairs: a map with unique names if as_map (RESP3),
+    // else a flat array.
+    virtual void Reply(ValkeyModuleCtx *ctx, bool as_map) const = 0;
   };
 
   // Only the members enabled in Columns are read.

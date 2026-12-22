@@ -21,14 +21,15 @@ endif()
 
 # Check for compiler compatibility
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  # We require GCC v12 and later
+  # We require GCC v13 and later: src/indexes/fp16.h uses _Float16, which GCC 12
+  # does not accept in C++ on AArch64.
   string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)" GCC_VERSION_MATCH
                ${CMAKE_CXX_COMPILER_VERSION})
   set(GCC_MAJOR_VERSION ${CMAKE_MATCH_1})
-  if(GCC_MAJOR_VERSION LESS 12)
+  if(GCC_MAJOR_VERSION LESS 13)
     message(
       FATAL_ERROR
-        "Minimum GCC required is 12 and later. Your GCC version is ${CMAKE_CXX_COMPILER_VERSION}"
+        "Minimum GCC required is 13 and later. Your GCC version is ${CMAKE_CXX_COMPILER_VERSION}"
     )
   endif()
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -67,6 +68,9 @@ function(valkey_search_target_update_san_flags TARGET)
     target_compile_options(${TARGET} PRIVATE -O1)
     target_compile_options(${TARGET} PRIVATE -fno-omit-frame-pointer)
     target_compile_options(${TARGET} PRIVATE "-fsanitize=${SAN_BUILD}")
+    # Fill uninitialized stack variables with a fixed pattern so reading one
+    # fails the same way on every run instead of depending on stack garbage.
+    target_compile_options(${TARGET} PRIVATE -ftrivial-auto-var-init=pattern)
 
     target_compile_options(${TARGET} PRIVATE -fno-lto)
     target_compile_definitions(${TARGET} PRIVATE "SAN_BUILD=${SAN_BUILD}")
@@ -118,7 +122,6 @@ function(valkey_search_target_update_compile_flags TARGET)
     target_compile_options(${TARGET}
                            PRIVATE -ffile-prefix-map=${CMAKE_SOURCE_DIR}=)
   endif()
-  target_compile_options(${TARGET} PRIVATE -ffast-math)
   target_compile_options(${TARGET} PRIVATE -funroll-loops)
   target_compile_options(${TARGET} PRIVATE -ftree-vectorize)
   if(UNIX AND NOT APPLE)
@@ -134,6 +137,7 @@ function(valkey_search_target_update_compile_flags TARGET)
   elseif(VALKEY_SEARCH_DEBUG_BUILD)
     target_compile_options(${TARGET} PRIVATE -O0)
     target_compile_options(${TARGET} PRIVATE -fno-omit-frame-pointer)
+    target_compile_options(${TARGET} PRIVATE -ftrivial-auto-var-init=pattern)
     target_compile_definitions(${TARGET} PRIVATE NDEBUG)
     target_compile_options(${TARGET} PRIVATE -fno-lto)
   else()

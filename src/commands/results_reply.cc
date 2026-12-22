@@ -30,10 +30,8 @@ class Resp2ResultsReply : public ResultsReply {
   void Begin(size_t total, size_t count) override {
     switch (layout_) {
       case Layout::kSearch:
-        // The length is the number of row elements, known at End().
-        ValkeyModule_ReplyWithArray(ctx_, VALKEYMODULE_POSTPONED_LEN);
+        ValkeyModule_ReplyWithArray(ctx_, 1 + count * RowElementCount());
         ValkeyModule_ReplyWithLongLong(ctx_, total);
-        elements_ = 1;
         break;
       case Layout::kSearchCursor:
         ValkeyModule_ReplyWithArray(ctx_, 3);
@@ -50,56 +48,38 @@ class Resp2ResultsReply : public ResultsReply {
   void AddRow(const Row &row) override {
     if (!columns_.id) {
       // FT.AGGREGATE: [field, value...].
-      ValkeyModule_ReplyWithArray(ctx_, VALKEYMODULE_POSTPONED_LEN);
-      ValkeyModule_ReplySetArrayLength(ctx_,
-                                       2 * row.fields->Reply(ctx_, false));
-      ++elements_;
+      row.fields->Reply(ctx_, false);
       return;
     }
-    const bool inline_row = layout_ == Layout::kSearch;
-    if (!inline_row) {
-      ValkeyModule_ReplyWithArray(ctx_, VALKEYMODULE_POSTPONED_LEN);
+    if (layout_ != Layout::kSearch) {
+      ValkeyModule_ReplyWithArray(ctx_, RowElementCount());
     }
     ReplyWithStringView(ctx_, row.id);
-    size_t elements = 1;
     if (columns_.score) {
       ReplyWithStringView(ctx_, expr::FormatDouble(row.score));
-      ++elements;
     }
     // RESP2 drops the sort key under NOCONTENT.
     if (columns_.fields) {
       if (columns_.sort_key) {
         ReplySortKey(row);
-        ++elements;
       }
-      ValkeyModule_ReplyWithArray(ctx_, VALKEYMODULE_POSTPONED_LEN);
-      ValkeyModule_ReplySetArrayLength(ctx_,
-                                       2 * row.fields->Reply(ctx_, false));
-      ++elements;
-    }
-    if (inline_row) {
-      elements_ += elements;
-    } else {
-      ValkeyModule_ReplySetArrayLength(ctx_, elements);
+      row.fields->Reply(ctx_, false);
     }
   }
 
   void End(uint64_t cursor_id) override {
-    switch (layout_) {
-      case Layout::kSearch:
-        ValkeyModule_ReplySetArrayLength(ctx_, elements_);
-        break;
-      case Layout::kSearchCursor:
-        ValkeyModule_ReplyWithLongLong(ctx_, static_cast<long long>(cursor_id));
-        break;
-      case Layout::kRows:
-        break;
+    if (layout_ == Layout::kSearchCursor) {
+      ValkeyModule_ReplyWithLongLong(ctx_, static_cast<long long>(cursor_id));
     }
   }
 
  private:
-  // kSearch: the elements replied so far.
-  size_t elements_{0};
+  // The elements AddRow replies for an FT.SEARCH row, so arrays can be replied
+  // with their length up front rather than VALKEYMODULE_POSTPONED_LEN (each
+  // postponed length costs the server a reply-list node).
+  size_t RowElementCount() const {
+    return 1 + columns_.score + (columns_.fields ? columns_.sort_key + 1 : 0);
+  }
 };
 
 class Resp3ResultsReply : public ResultsReply {
@@ -142,8 +122,7 @@ class Resp3ResultsReply : public ResultsReply {
     }
     if (columns_.fields) {
       ValkeyModule_ReplyWithSimpleString(ctx_, "extra_attributes");
-      ValkeyModule_ReplyWithMap(ctx_, VALKEYMODULE_POSTPONED_LEN);
-      ValkeyModule_ReplySetMapLength(ctx_, row.fields->Reply(ctx_, true));
+      row.fields->Reply(ctx_, true);
     }
     ValkeyModule_ReplyWithSimpleString(ctx_, "values");
     ValkeyModule_ReplyWithArray(ctx_, 0);

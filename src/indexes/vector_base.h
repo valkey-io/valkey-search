@@ -298,6 +298,9 @@ struct Neighbor {
   // yielded-distance field, sorting, and aggregate LOAD on this flag rather
   // than inspecting the float, which is unreliable under -ffast-math.
   bool has_vr_distance;
+  // Only a local projection read from the index can become stale before
+  // content resolution. Remote rows have already been checked on their shard.
+  bool content_from_index{false};
   std::optional<RecordsMap> attribute_contents;
   Neighbor()
       : distance(0.0f),
@@ -330,6 +333,7 @@ struct Neighbor {
         score(other.score),
         sequence_number(other.sequence_number),
         has_vr_distance(other.has_vr_distance),
+        content_from_index(other.content_from_index),
         attribute_contents(std::move(other.attribute_contents)) {}
   Neighbor &operator=(Neighbor &&other) noexcept {
     if (this != &other) {
@@ -338,6 +342,7 @@ struct Neighbor {
       score = other.score;
       sequence_number = other.sequence_number;
       has_vr_distance = other.has_vr_distance;
+      content_from_index = other.content_from_index;
       attribute_contents = std::move(other.attribute_contents);
     }
     return *this;

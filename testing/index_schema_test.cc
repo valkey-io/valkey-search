@@ -3831,10 +3831,8 @@ TEST_F(IndexSchemaTest, IsInDBMatchesDbNum) {
   EXPECT_FALSE(index_schema->IsInDB(1));
 }
 
-// GetMinVersion must move an index schema to the 1.3 floor if and ONLY IF it
-// uses one of the new low-precision vector storage types. Nothing else about a
-// schema may push it to 1.3, or older modules would needlessly refuse to load
-// schemas they can in fact interpret.
+// Only schema features that older modules cannot interpret should raise the
+// minimum version. Ordinary FLOAT32 vectors remain backward compatible.
 namespace {
 
 data_model::IndexSchema MakeSchemaWithVectorType(
@@ -3861,19 +3859,51 @@ vmsdk::ValkeyVersion MinVersionOf(const data_model::IndexSchema &schema) {
   return *version;
 }
 
-TEST(IndexSchemaMinVersionTest, Float32VectorDoesNotRequire13) {
+// Initialize the SDK main thread even when this suite runs on its own.
+class IndexSchemaMinVersionTest : public ValkeySearchTest {};
+
+TEST_F(IndexSchemaMinVersionTest, SparseVectorRequires14) {
+  data_model::IndexSchema schema;
+  schema.set_name("idx");
+  schema.add_attributes()->mutable_index()->mutable_sparse_index();
+  EXPECT_EQ(MinVersionOf(schema), kRelease14);
+  EXPECT_LE(kRelease14, kModuleVersion);
+
+  // Later fields must not lower the version required by the sparse field.
+  schema.add_attributes()
+      ->mutable_index()
+      ->mutable_vector_index()
+      ->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT16);
+  EXPECT_EQ(MinVersionOf(schema), kRelease14);
+}
+
+TEST_F(IndexSchemaMinVersionTest, SparsePreservesTextLanguageValidation) {
+  data_model::IndexSchema schema;
+  schema.set_name("idx");
+  schema.add_attributes()->mutable_index()->mutable_sparse_index();
+  schema.add_attributes()->mutable_index()->mutable_text_index();
+  schema.set_language(data_model::LANGUAGE_ENGLISH);
+  EXPECT_EQ(MinVersionOf(schema), kRelease14);
+  schema.set_language(static_cast<data_model::Language>(999));
+  google::protobuf::Any any;
+  any.PackFrom(schema);
+  EXPECT_EQ(IndexSchema::GetMinVersion(any).status().code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+TEST_F(IndexSchemaMinVersionTest, Float32VectorDoesNotRequire13) {
   EXPECT_LT(MinVersionOf(
                 MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_FLOAT32)),
             kRelease13);
 }
 
-TEST(IndexSchemaMinVersionTest, Float16VectorRequires13) {
+TEST_F(IndexSchemaMinVersionTest, Float16VectorRequires13) {
   EXPECT_EQ(MinVersionOf(
                 MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_FLOAT16)),
             kRelease13);
 }
 
-TEST(IndexSchemaMinVersionTest, BFloat16VectorRequires13) {
+TEST_F(IndexSchemaMinVersionTest, BFloat16VectorRequires13) {
   EXPECT_EQ(MinVersionOf(MakeSchemaWithVectorType(
                 data_model::VECTOR_DATA_TYPE_BFLOAT16)),
             kRelease13);
@@ -3881,7 +3911,7 @@ TEST(IndexSchemaMinVersionTest, BFloat16VectorRequires13) {
 
 // A text index moves the floor to 1.2, not 1.3 -- i.e. the 1.3 gate is not
 // entangled with any other feature.
-TEST(IndexSchemaMinVersionTest, TextIndexDoesNotRequire13) {
+TEST_F(IndexSchemaMinVersionTest, TextIndexDoesNotRequire13) {
   data_model::IndexSchema schema;
   schema.set_name("idx");
   auto *attr = schema.add_attributes();
@@ -3892,7 +3922,7 @@ TEST(IndexSchemaMinVersionTest, TextIndexDoesNotRequire13) {
 }
 
 // A non-zero db_num moves the floor to 1.1, not 1.3.
-TEST(IndexSchemaMinVersionTest, DbNumDoesNotRequire13) {
+TEST_F(IndexSchemaMinVersionTest, DbNumDoesNotRequire13) {
   auto schema = MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_FLOAT32);
   schema.set_db_num(3);
   EXPECT_EQ(MinVersionOf(schema), kRelease11);
@@ -3900,7 +3930,7 @@ TEST(IndexSchemaMinVersionTest, DbNumDoesNotRequire13) {
 
 // Low precision wins over every other contributor, since 1.3 is the highest
 // floor any of them can demand.
-TEST(IndexSchemaMinVersionTest, LowPrecisionDominatesOtherContributors) {
+TEST_F(IndexSchemaMinVersionTest, LowPrecisionDominatesOtherContributors) {
   auto schema = MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_BFLOAT16);
   schema.set_db_num(3);
   auto *attr = schema.add_attributes();

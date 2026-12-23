@@ -140,15 +140,12 @@ struct MultiSearchParameters {
   // True for each arm whose Neighbor::score is a raw vector distance rather
   // than a relevance score -- a pure vector arm. Such an arm's score is
   // converted to a similarity before fusion so that every arm is
-  // higher-is-better; see ConvertVectorArmScoresToSimilarity in ft_hybrid.cc.
+  // higher-is-better; see KnnQuery::ToSimilarity.
   // Recorded at parse time because `arms` is emptied at dispatch (each
   // MultiArmShim is moved into SearchAsync), so it cannot be re-derived later.
   std::vector<bool> per_arm_score_is_distance;
-  // The metric each distance came from, captured for the same reason:
-  // turning a distance into a similarity depends on it, and by fusion
-  // time the arm is gone. UNSPECIFIED for an arm carrying a relevance
-  // score rather than a distance.
-  std::vector<data_model::DistanceMetric> per_arm_distance_metric;
+  // Preserve the similarity mapping after the arms move to SearchAsync.
+  std::vector<std::shared_ptr<const KnnQuery>> per_arm_knn;
 
   // ----- fusion + post-pipeline -----
   FusionConfig fusion;
@@ -245,9 +242,8 @@ class MultiSearchTracker
   size_t outstanding_ ABSL_GUARDED_BY(mu_);
   std::vector<std::unique_ptr<SearchParameters>> arm_owners_
       ABSL_GUARDED_BY(mu_);
-  std::atomic_bool any_arm_failed_{false};
   std::atomic_bool consistency_failed_{false};
-  absl::Status first_error_ ABSL_GUARDED_BY(mu_);
+  absl::Status arm_error_ ABSL_GUARDED_BY(mu_);
 };
 
 // Schedules each arm onto the reader thread pool. Each arm carries a

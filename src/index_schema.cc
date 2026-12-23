@@ -39,6 +39,7 @@
 #include "src/index_schema.pb.h"
 #include "src/indexes/index_base.h"
 #include "src/indexes/numeric.h"
+#include "src/indexes/sparse.h"
 #include "src/indexes/tag.h"
 #include "src/indexes/text.h"
 #include "src/indexes/text/language_registry.h"
@@ -218,6 +219,8 @@ absl::StatusOr<std::shared_ptr<indexes::IndexBase>> CreateVectorIndexForType(
 
 }  // namespace
 
+// Constructs the schema field's index, restoring persisted dense data when
+// present. Sparse postings are rebuilt from HASH values by schema backfill.
 absl::StatusOr<std::shared_ptr<indexes::IndexBase>> IndexFactory(
     ValkeyModuleCtx *ctx, IndexSchema *index_schema,
     const data_model::Attribute &attribute,
@@ -225,6 +228,8 @@ absl::StatusOr<std::shared_ptr<indexes::IndexBase>> IndexFactory(
     indexes::TrackedKeys *key_labels = nullptr) {
   const auto &index = attribute.index();
   switch (index.index_type_case()) {
+    case data_model::Index::IndexTypeCase::kSparseIndex:
+      return std::make_shared<indexes::Sparse>();
     case data_model::Index::IndexTypeCase::kTagIndex: {
       return std::make_shared<indexes::Tag>(index.tag_index());
     }
@@ -269,7 +274,10 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
   std::unique_ptr<AttributeDataType> attribute_data_type;
   switch (index_schema_proto.attribute_data_type()) {
     case data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH:
-      attribute_data_type = std::make_unique<HashAttributeDataType>();
+      attribute_data_type = std::make_unique<HashAttributeDataType>(std::any_of(
+          index_schema_proto.attributes().begin(),
+          index_schema_proto.attributes().end(),
+          [](const auto &attr) { return attr.index().has_sparse_index(); }));
       break;
     case data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_JSON:
       if (!IsJsonModuleSupported(ctx)) {
@@ -615,6 +623,12 @@ void IndexSchema::OnKeyspaceNotification(ValkeyModuleCtx *ctx, int type,
   if (ABSL_PREDICT_FALSE(!IsInCurrentDB(ctx))) {
     return;
   }
+  // SET (including MSET) can replace an indexed HASH without a DEL.
+  // Other string writes cannot overwrite a HASH.
+  if ((type & VALKEYMODULE_NOTIFY_STRING) &&
+      absl::string_view(event) != "set") {
+    return;
+  }
   ProcessKeyspaceNotification(ctx, key, false);
 }
 
@@ -900,6 +914,7 @@ bool IndexSchema::ProcessAttributeMutation(ValkeyModuleCtx *ctx,
         case indexes::IndexerType::kVector:
         case indexes::IndexerType::kHNSW:
         case indexes::IndexerType::kFlat:
+        case indexes::IndexerType::kSparse:
           Metrics::GetStats().ingest_field_vector++;
           break;
         case indexes::IndexerType::kNumeric:
@@ -1423,9 +1438,8 @@ int IndexSchema::GetVectorAttributeCount() const {
   return std::count_if(attributes_.begin(), attributes_.end(),
                        [](const auto &attr) {
                          auto type = attr.second.GetIndex()->GetIndexerType();
-                         return type == indexes::IndexerType::kVector ||
-                                type == indexes::IndexerType::kHNSW ||
-                                type == indexes::IndexerType::kFlat;
+                         return indexes::IsVectorIndex(type) ||
+                                type == indexes::IndexerType::kSparse;
                        });
 }
 
@@ -2313,6 +2327,8 @@ bool IndexSchema::PerformKeyContentionCheck(
   return false;
 }
 
+// Waits for changed neighbors to leave the mutation queue, applying them inline
+// when workers are suspended. Returns false if the deadline expires first.
 bool IndexSchema::WaitForContendedKeys(
     const std::vector<indexes::Neighbor> &neighbors, absl::Time deadline) {
   const auto &dbkeyinfo_map = db_key_info_.Get();
@@ -2635,9 +2651,16 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
         "Unable to unpack metadata for index schema fingerprint "
         "calculation");
   }
+  // A FILTER is only understood from 1.3.0. An older module does not know the
+  // proto field, so it would load the index, silently ignore the filter, and
+  // index every key the filter exists to exclude -- a wrong index rather than
+  // a failed load. Recording 1.3.0 makes that RDB refuse to load instead.
   bool has_text_index = false;
-  bool has_low_precision_vector = false;
+  auto minimum = unpacked->has_filter() ? kRelease13 : kRelease10;
   for (const auto &attr : unpacked->attributes()) {
+    if (attr.index().has_sparse_index()) {
+      minimum = kRelease14;
+    }
     if (attr.index().has_text_index()) {
       has_text_index = true;
     }
@@ -2645,16 +2668,9 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
       const auto dt = attr.index().vector_index().vector_data_type();
       if (dt == data_model::VECTOR_DATA_TYPE_FLOAT16 ||
           dt == data_model::VECTOR_DATA_TYPE_BFLOAT16) {
-        has_low_precision_vector = true;
+        minimum = std::max(minimum, kRelease13);
       }
     }
-  }
-  // A FILTER is only understood from 1.3.0. An older module does not know the
-  // proto field, so it would load the index, silently ignore the filter, and
-  // index every key the filter exists to exclude -- a wrong index rather than
-  // a failed load. Recording 1.3.0 makes that RDB refuse to load instead.
-  if (has_low_precision_vector || unpacked->has_filter()) {
-    return kRelease13;
   }
   if (has_text_index) {
     auto lang =
@@ -2664,19 +2680,15 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
           data_model::Language_Name(unpacked->language()),
           " is not supported in module version ", kModuleVersion.ToString()));
     }
-    auto min_lang_version = lang->MinRequiredVersion();
-    if (min_lang_version > kRelease12) {
-      return min_lang_version;
-    }
-    return kRelease12;
-  } else if ((unpacked->has_db_num() && unpacked->db_num() != 0) ||
-             vmsdk::ParseDbTag(unpacked->name()).has_value()) {
+    return std::max({minimum, kRelease12, lang->MinRequiredVersion()});
+  }
+  if ((unpacked->has_db_num() && unpacked->db_num() != 0) ||
+      vmsdk::ParseDbTag(unpacked->name()).has_value()) {
     // Both use the "{<db>}<name>" id. A DB 0 name that starts with a DB tag
     // gets "{0}" (coordinator::ObjName::Encode).
-    return kRelease11;
-  } else {
-    return kRelease10;
+    minimum = std::max(minimum, kRelease11);
   }
+  return minimum;
 }
 
 absl::StatusOr<std::unique_ptr<expr::Expression::AttributeReference>>

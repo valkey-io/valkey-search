@@ -90,7 +90,8 @@ MetadataManager::MetadataManager(ValkeyModuleCtx *ctx, ClientPool &client_pool)
           },
           .minimum_semantic_version = [](ValkeyModuleCtx *ctx,
                                          int when) -> int {
-            auto version = Instance().ComputeMinVersion();
+            auto &manager = Instance();
+            auto version = manager.ComputeMinVersion(manager.metadata_.Get());
             CHECK(version.ok());
             return *version;
           }});
@@ -282,7 +283,8 @@ absl::StatusOr<IndexFingerprintVersion> MetadataManager::CreateEntry(
       metadata.version_header().top_level_version() + 1);
   metadata.mutable_version_header()->set_top_level_fingerprint(
       ComputeTopLevelFingerprint(metadata.type_namespace_map()));
-  VMSDK_ASSIGN_OR_RETURN(auto top_level_min_version, ComputeMinVersion());
+  VMSDK_ASSIGN_OR_RETURN(auto top_level_min_version,
+                         ComputeMinVersion(metadata));
   metadata.mutable_version_header()->set_top_level_min_version(
       top_level_min_version);
 
@@ -331,6 +333,9 @@ absl::Status MetadataManager::DeleteEntry(absl::string_view type_name,
       metadata.version_header().top_level_version() + 1);
   metadata.mutable_version_header()->set_top_level_fingerprint(
       ComputeTopLevelFingerprint(metadata.type_namespace_map()));
+
+  VMSDK_ASSIGN_OR_RETURN(auto min_version, ComputeMinVersion(metadata));
+  metadata.mutable_version_header()->set_top_level_min_version(min_version);
 
   // Call FT.INTERNAL_UPDATE for coordinator to ensure unified AOF replication
   // for DROP
@@ -646,6 +651,8 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
   auto new_fingerprint =
       ComputeTopLevelFingerprint(result.type_namespace_map());
   result.mutable_version_header()->set_top_level_fingerprint(new_fingerprint);
+  VMSDK_ASSIGN_OR_RETURN(auto min_version, ComputeMinVersion(result));
+  result.mutable_version_header()->set_top_level_min_version(min_version);
 
   // The new version is the max of the old version and the proposed version.
   // We also bump the version if the fingerprint changed, as this indicates a
@@ -895,15 +902,18 @@ absl::Status MetadataManager::ShowMetadata(
   return absl::OkStatus();
 }
 
-absl::StatusOr<vmsdk::ValkeyVersion> MetadataManager::ComputeMinVersion()
-    const {
+absl::StatusOr<vmsdk::ValkeyVersion> MetadataManager::ComputeMinVersion(
+    const GlobalMetadata &metadata) const {
   vmsdk::ValkeyVersion max_encoding_version(0);
-  for (auto &[type_name, inner_map] : metadata_.Get().type_namespace_map()) {
+  for (auto &[type_name, inner_map] : metadata.type_namespace_map()) {
     auto it = registered_types_.Get().find(type_name);
     if (it == registered_types_.Get().end()) {
       continue;
     }
     for (auto &[id, entry] : inner_map.entries()) {
+      if (!entry.has_content()) {
+        continue;
+      }
       VMSDK_ASSIGN_OR_RETURN(auto min_version,
                              it->second.min_version_callback(entry.content()));
       max_encoding_version = std::max(min_version, max_encoding_version);
@@ -995,6 +1005,8 @@ absl::Status MetadataManager::CreateEntryOnReplica(
 
   result.mutable_version_header()->set_top_level_version(new_version);
   result.mutable_version_header()->set_top_level_fingerprint(new_fingerprint);
+  VMSDK_ASSIGN_OR_RETURN(auto min_version, ComputeMinVersion(result));
+  result.mutable_version_header()->set_top_level_min_version(min_version);
 
   metadata_ = result;
 

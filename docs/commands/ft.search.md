@@ -1,5 +1,7 @@
 Performs a search of the specified index. The keys which match the query expression are returned.
 
+For a [SPARSE field](../managed_sparse.md), KNN ranks documents that share a nonzero dimension with the query by ascending negative dot product. Filters restrict membership and do not change this ranking. Sparse KNN does not accept `EF_RUNTIME` or `HYBRID_POLICY`.
+
 ```
 FT.SEARCH <index> <query>
   [ALLSHARDS | SOMESHARDS]

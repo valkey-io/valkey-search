@@ -9,9 +9,11 @@
 #define VALKEYSEARCH_SRC_COMMANDS_FT_SEARCH_PARSER_H_
 
 #include <optional>
+#include <string>
 
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/string_view.h"
+#include "results_reply.h"
 #include "src/commands/commands.h"
 #include "src/query/search.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
@@ -48,9 +50,11 @@ struct SearchCommand : public QueryCommand {
 
   query::SerializationRange GetSerializationRange() const;
 
-  // Replies one array per document in search_result.neighbors[start, end).
-  void ReplyRows(ValkeyModuleCtx *ctx, const query::SearchResult &search_result,
-                 size_t start, size_t end) const;
+  ResultsReply::Columns ReplyColumns() const;
+
+  void ReplyRows(ValkeyModuleCtx *ctx, ResultsReply &reply,
+                 const query::SearchResult &search_result, size_t start,
+                 size_t end) const;
 
   bool with_sort_keys{false};
   bool with_scores{false};
@@ -73,13 +77,18 @@ struct SearchCommand : public QueryCommand {
     bool has_relevance{false};
     bool sort_by_vec_score{false};
     bool nil_absent_sort_key{false};
-    std::string sort_key_prefix;
+    char sort_key_prefix{0};
     std::optional<query::SortByKey> sortby_key;
     // The single VR distance field name (query::GetVrScoreFieldName).
     // Empty unless the query named the distance ($yield_distance_as or AS).
     std::string vr_field;
   };
-  RowFormat GetRowFormat() const;
+  // RESP3 sort keys always follow Redis Search.
+  RowFormat GetRowFormat(int resp_version) const;
+  // Returns false for a nil sort key. A distance is formatted into buffer.
+  bool SortKey(const indexes::Neighbor &neighbor, const RowFormat &format,
+               std::string &buffer, char &prefix,
+               absl::string_view &value) const;
   // One RETURN field of a document, as replied: the name, then the value.
   struct ReturnField {
     absl::string_view name;
@@ -88,23 +97,23 @@ struct SearchCommand : public QueryCommand {
     bool is_distance{false};
   };
   using ReturnFields = absl::InlinedVector<ReturnField, 8>;
-  // The RETURN fields this document has, in RETURN order. Views into the
-  // command and the neighbor, valid while both are.
+  // The RETURN fields this document has, in RETURN order. With unique_names,
+  // a name belongs to its first RETURN field even if the document lacks it,
+  // like Redis Search. Views into the command and the neighbor, valid while
+  // both are.
   ReturnFields CollectReturnFields(const indexes::Neighbor &neighbor,
-                                   const RowFormat &format) const;
-  // Replies a document's elements: key, [score], [sort key], fields. Returns
-  // the number of elements replied, always RowElementCount().
-  size_t ReplyRowElements(ValkeyModuleCtx *ctx,
-                          const indexes::Neighbor &neighbor,
-                          const RowFormat &format) const;
-  // Number of elements ReplyRowElements replies for any row, so arrays can be
-  // replied with their length up front rather than VALKEYMODULE_POSTPONED_LEN
-  // (each postponed length costs the server a reply-list node).
-  size_t RowElementCount() const;
+                                   const RowFormat &format,
+                                   bool unique_names) const;
+  class RowFields;
+  // Replies the name/value pairs, see ResultsReply::Fields. A map skips a field
+  // named like the distance.
+  void ReplyAttributes(ValkeyModuleCtx *ctx, const indexes::Neighbor &neighbor,
+                       const RowFormat &format, bool as_map) const;
   // Same as the public ReplyRows, with the row format computed once by the
   // caller: GetRowFormat() counts compatibility uses.
-  void ReplyRows(ValkeyModuleCtx *ctx, const query::SearchResult &search_result,
-                 size_t start, size_t end, const RowFormat &format) const;
+  void ReplyRows(ValkeyModuleCtx *ctx, ResultsReply &reply,
+                 const query::SearchResult &search_result, size_t start,
+                 size_t end, const RowFormat &format) const;
 };
 
 }  // namespace valkey_search

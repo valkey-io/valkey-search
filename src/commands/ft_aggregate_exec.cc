@@ -15,6 +15,7 @@
 #include <type_traits>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -26,6 +27,7 @@
 #include "absl/strings/strip.h"
 #include "absl/time/clock.h"
 #include "absl/types/span.h"
+#include "results_reply.h"
 #include "src/attribute_data_type.h"
 #include "src/commands/ft_aggregate_parser.h"
 #include "src/cursor.h"
@@ -1653,7 +1655,9 @@ class CursorAggregateResult : public Cursor {
                  const std::shared_ptr<IndexSchema> &index_schema,
                  size_t count) override {
     parameters_->index_schema = index_schema;
-    parameters_->ReplyRecords(ctx, records_, std::min(count, records_.size()));
+    // RESP3 reports total_results 0, like Redis Search.
+    parameters_->ReplyRecords(ctx, records_, std::min(count, records_.size()),
+                              0);
     parameters_->index_schema = nullptr;
   }
   void ReleaseMainThreadState() override {
@@ -1667,49 +1671,83 @@ class CursorAggregateResult : public Cursor {
 
 }  // namespace
 
-// Replies [count, row...] with the first `count` records, removing them.
+namespace {
+
+class RecordFields : public ResultsReply::Fields {
+ public:
+  RecordFields(const AggregateParameters &parameters, const Record &rec)
+      : parameters_(parameters), rec_(rec) {}
+
+  void Reply(ValkeyModuleCtx *ctx, bool as_map) const override {
+    if (as_map) {
+      ValkeyModule_ReplyWithMap(ctx, VALKEYMODULE_POSTPONED_LEN);
+    } else {
+      ValkeyModule_ReplyWithArray(ctx, VALKEYMODULE_POSTPONED_LEN);
+    }
+    const auto data_type =
+        parameters_.index_schema->GetAttributeDataType().ToProto();
+    size_t pairs = 0;
+    // LOAD * can add a stored field named like a column. A map can't repeat the
+    // name, so it keeps the column.
+    absl::flat_hash_set<absl::string_view> map_names;
+    auto reply_pair = [&](const std::string &name, indexes::IndexerType type,
+                          const expr::Value &value) {
+      if (as_map && map_names.contains(name)) {
+        return;
+      }
+      if (ReplyWithValue(ctx, data_type, name, type, value,
+                         parameters_.dialect)) {
+        ++pairs;
+        if (as_map) {
+          map_names.insert(name);
+        }
+      }
+    };
+    CHECK(rec_.fields_.size() <= parameters_.record_info_by_index_.size());
+    for (size_t i = 0; i < rec_.fields_.size(); ++i) {
+      if (parameters_.suppressed_reply_column_ == i) {
+        continue;
+      }
+      const auto &info = parameters_.record_info_by_index_[i];
+      reply_pair(info.output_name_, info.data_type_, rec_.fields_[i]);
+    }
+
+    for (const auto &[name, value] : rec_.extra_fields_) {
+      reply_pair(name, indexes::IndexerType::kNone, value);
+    }
+    if (as_map) {
+      ValkeyModule_ReplySetMapLength(ctx, pairs);
+    } else {
+      ValkeyModule_ReplySetArrayLength(ctx, 2 * pairs);
+    }
+  }
+
+ private:
+  const AggregateParameters &parameters_;
+  const Record &rec_;
+};
+
+}  // namespace
+
 void AggregateParameters::ReplyRecords(ValkeyModuleCtx *ctx, RecordSet &records,
-                                       size_t count) {
+                                       size_t count, size_t total_results) {
   // An FT.HYBRID reply, including a later FT.CURSOR READ of one, is written
   // emulating at least 1.3.0: FT.HYBRID is new in 1.3.0.
   std::optional<options::ScopedMinimumRelease> minimum;
   if (hybrid_) {
     minimum.emplace(vmsdk::ValkeyVersion(1, 3, 0));
   }
-  auto &parameters = *this;
-  ValkeyModule_ReplyWithArray(ctx, 1 + count);
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(count));
-
+  auto reply = ResultsReply::Create(ctx, ResultsReply::Layout::kRows,
+                                    ResultsReply::Columns{}, !hybrid_);
+  reply->Begin(total_results, count);
   for (size_t n = 0; n < count; ++n) {
     auto rec = records.pop_front();
-    ValkeyModule_ReplyWithArray(ctx, VALKEYMODULE_POSTPONED_ARRAY_LEN);
-
-    size_t array_count = 0;
-
-    CHECK(rec->fields_.size() <= parameters.record_info_by_index_.size());
-    for (size_t i = 0; i < rec->fields_.size(); ++i) {
-      if (parameters.suppressed_reply_column_ == i) {
-        continue;
-      }
-      if (ReplyWithValue(
-              ctx, parameters.index_schema->GetAttributeDataType().ToProto(),
-              parameters.record_info_by_index_[i].output_name_,
-              parameters.record_info_by_index_[i].data_type_, rec->fields_[i],
-              parameters.dialect)) {
-        array_count += 2;
-      }
-    }
-
-    for (const auto &[name, value] : rec->extra_fields_) {
-      if (ReplyWithValue(
-              ctx, parameters.index_schema->GetAttributeDataType().ToProto(),
-              name, indexes::IndexerType::kNone, value, parameters.dialect)) {
-        array_count += 2;
-      }
-    }
-
-    ValkeyModule_ReplySetArrayLength(ctx, array_count);
+    RecordFields fields(*this, *rec);
+    ResultsReply::Row row;
+    row.fields = &fields;
+    reply->AddRow(row);
   }
+  reply->End();
 }
 
 absl::Status RunAggregatePipeline(ValkeyModuleCtx *ctx,
@@ -1730,15 +1768,17 @@ absl::Status RunAggregatePipeline(ValkeyModuleCtx *ctx,
 
   // 4. Generate the response
   if (!parameters.cursor_options.has_value()) {
-    parameters.ReplyRecords(ctx, records, records.size());
+    parameters.ReplyRecords(ctx, records, records.size(), records.size());
     return absl::OkStatus();
   }
-  // WITHCURSOR: [[count, row...], cursor_id]
+  // WITHCURSOR: [rows, cursor_id]
   ValkeyModule_ReplyWithArray(ctx, 2);
+  const size_t total_results = records.size();
   parameters.ReplyRecords(
       ctx, records,
       std::min(static_cast<size_t>(parameters.cursor_options->count),
-               records.size()));
+               records.size()),
+      total_results);
   if (records.empty()) {
     ValkeyModule_ReplyWithLongLong(ctx, 0);
     return absl::OkStatus();

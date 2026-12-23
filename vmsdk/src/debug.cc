@@ -119,12 +119,12 @@ void PausePointList(ValkeyModuleCtx* ctx) {
   absl::MutexLock lock(&pause_point_lock);
   ValkeyModule_ReplyWithArray(ctx, 2 * pause_point_waiters.size());
   for (auto& [pausepoint, waiters] : pause_point_waiters) {
-    ValkeyModule_ReplyWithSimpleString(ctx, pausepoint.data());
+    vmsdk::ReplyWithSimpleString(ctx, pausepoint);
     ValkeyModule_ReplyWithArray(ctx, 6 * waiters.size());
     for (auto& w : waiters) {
       // ValkeyModule_ReplyWithArray(ctx, 6);
       ValkeyModule_ReplyWithSimpleString(ctx, "Location");
-      ValkeyModule_ReplyWithSimpleString(ctx, ToString(w.location_).data());
+      vmsdk::ReplyWithSimpleString(ctx, ToString(w.location_));
       ValkeyModule_ReplyWithSimpleString(ctx, "Threadid");
       ValkeyModule_ReplyWithLongLong(ctx, (long long)(uintptr_t)w.threadid_);
       ValkeyModule_ReplyWithSimpleString(ctx, "WaitSeconds");

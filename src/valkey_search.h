@@ -166,6 +166,7 @@ class ValkeySearch {
   std::unique_ptr<vmsdk::ThreadPool> reader_thread_pool_;
   std::unique_ptr<vmsdk::ThreadPool> writer_thread_pool_;
   std::unique_ptr<vmsdk::ThreadPool> utility_thread_pool_;
+  bool is_cluster_{false};
 
  private:
   absl::Status Startup(ValkeyModuleCtx *ctx);
@@ -182,7 +183,6 @@ class ValkeySearch {
 
   uint64_t inc_id_{0};
   ValkeyModuleCtx *ctx_{nullptr};
-  bool is_cluster_{false};
   std::atomic<bool> is_oom_{false};
   std::optional<vmsdk::StopWatch> writer_thread_pool_suspend_watch_;
 

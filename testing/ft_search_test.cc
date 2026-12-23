@@ -40,6 +40,7 @@
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/util.h"
 #include "src/indexes/vector_base.h"
+#include "src/indexes/vector_hnsw_algorithm.h"
 #include "src/metrics.h"
 #include "src/query/predicate.h"
 #include "src/query/search.h"

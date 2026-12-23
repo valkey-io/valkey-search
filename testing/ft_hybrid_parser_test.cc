@@ -26,6 +26,7 @@
 #include "src/commands/ft_search_parser.h"
 #include "src/indexes/numeric.h"
 #include "src/indexes/scoring/scorer.h"
+#include "src/indexes/vector_hnsw_algorithm.h"
 #include "src/query/multi_search.h"
 #include "testing/common.h"
 #include "vmsdk/src/command_parser.h"

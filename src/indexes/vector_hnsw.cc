@@ -35,6 +35,7 @@
 #include "src/indexes/index_base.h"
 #include "src/indexes/scoring/scorer.h"
 #include "src/indexes/vector_base.h"
+#include "src/indexes/vector_hnsw_algorithm.h"
 #include "src/indexes/vector_type.h"
 #include "src/metrics.h"
 #include "src/query/search.h"
@@ -203,11 +204,7 @@ int VectorHNSW<T>::RespondWithInfoImpl(ValkeyModuleCtx *ctx) const {
   ValkeyModule_ReplyWithArray(ctx, 8);
   ValkeyModule_ReplyWithSimpleString(ctx, "name");
   ValkeyModule_ReplyWithSimpleString(
-      ctx,
-      std::string(LookupKeyByValue(
-                      *kVectorAlgoByStr,
-                      data_model::VectorIndex::AlgorithmCase::kHnswAlgorithm))
-          .c_str());
+      ctx, std::string(HnswVectorAlgorithm().Name()).c_str());
   ValkeyModule_ReplyWithSimpleString(ctx, "m");
   absl::ReaderMutexLock lock(&resize_mutex_);
   ValkeyModule_ReplyWithLongLong(ctx, GetM());

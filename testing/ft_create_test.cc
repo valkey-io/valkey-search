@@ -15,6 +15,8 @@
 #include "src/commands/commands.h"
 #include "src/commands/ft_create_parser.h"
 #include "src/indexes/index_base.h"
+#include "src/indexes/vector_algorithm.h"
+#include "src/indexes/vector_hnsw_algorithm.h"
 #include "src/schema_manager.h"
 #include "src/valkey_search_options.h"
 #include "testing/common.h"

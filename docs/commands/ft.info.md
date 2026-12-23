@@ -111,6 +111,22 @@ The following field is always present:
 - `ef_construction` (integer) Number of candidate vectors examined while building the index. The default is 200, and the maximum is set by `search.max-vector-ef-construction`. Higher values increase the time needed to create indexes, but improve the recall ratio.
 - `ef_runtime` (integer) The configured field-level `EF_RUNTIME` value.
 
+#### SVS_VAMANA VECTOR Field Type Extension.
+
+For `SVS_VAMANA`, `capacity` is the field's `INITIAL_CAP` (10240 unless `FT.CREATE` set it); the index grows as needed.
+
+- `name` (string) `SVS_VAMANA`.
+- `graph_max_degree` (integer) The maximum number of outgoing edges for each node in the graph.
+- `construction_window_size` (integer) The number of candidates examined when inserting a vector.
+- `search_window_size` (integer) The number of candidates examined during a query, unless the query sets `EF_RUNTIME`.
+- `alpha` (double) The pruning parameter the graph is built with: the `ALPHA` given to `FT.CREATE`, or the default for the distance metric (1.2 for `L2`, 0.95 for `IP` and `COSINE`).
+- `compression` (string) How SVS stores the vectors: `SVS_COMPRESSION_NONE`, `SVS_COMPRESSION_FP16` or `SVS_COMPRESSION_SQ8`; for a compression this build doesn't know, its number.
+- `unavailable` (string) Why this build can't create the field's storage. Only present for such a field, which tracks its keys and fails the searches that need its storage (see [Behavior](../topics/search-svs-vamana.md#behavior) on the SVS_VAMANA page).
+- `training_threshold` (integer) The number of vectors the index holds uncompressed before it converts to `SQ8`. Only present for `SVS_COMPRESSION_SQ8`.
+- `compression_pending` (integer) `1` while the index is still uncompressed, `0` once it has converted. Only present for `SVS_COMPRESSION_SQ8`.
+- `memory_bytes` (integer) Bytes SVS holds for this field's graph, vector data and metadata. `0` before the first vector is added. SVS allocates in blocks sized by `INITIAL_CAP`, so the value grows in steps. `FT.INFO` doesn't wait for SVS: it reports the value from the last background refresh and requests another, so a change shows up a call later. While the index is being consolidated, converted or saved, the refresh is skipped and the earlier value stays.
+- `deleted_slots` (integer) Deleted vectors whose slots SVS still holds. Consolidation, which runs once they reach a quarter of the live vectors (at least 1024), and `SAVE` reclaim them; `BGSAVE` reclaims them only in the saved copy. SVS can't compact an index with no live vectors, so after every vector is deleted they stay counted until the next consolidation.
+
 ### Response when the PRIMARY option is specified.
 
 An array of key value pairs

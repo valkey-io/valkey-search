@@ -31,7 +31,7 @@ FT.CREATE <index-name>
                   NUMERIC
                 | TAG [SEPARATOR <sep>] [CASESENSITIVE]
                 | TEXT [NOSTEM] [WITHSUFFIXTRIE | NOSUFFIXTRIE] [WEIGHT <weight>]
-                | VECTOR [HNSW | FLAT] <attr_count> [<attribute_name> <attribute_value>]+
+                | VECTOR [HNSW | FLAT | SVS_VAMANA] <attr_count> [<attribute_name> <attribute_value>]+
             [SORTABLE [UNF]]
         )+
 ```
@@ -101,7 +101,7 @@ See [Text Field Format](../topics/search-data-formats.md#text-fields) for more d
 
 See [Numeric Field Format](../topics/search-data-formats.md#numeric-fields) for details and examples.
 
-`VECTOR`: A vector field contains a vector. Two vector indexing algorithms are currently supported: HNSW (Hierarchical Navigable Small World) and FLAT (brute force). Each algorithm has a set of additional attributes, some required and other optional.
+`VECTOR`: A vector field contains a vector. Three vector indexing algorithms are currently supported: HNSW (Hierarchical Navigable Small World), FLAT (brute force) and SVS_VAMANA (a Vamana graph index from Intel's Scalable Vector Search library). Each algorithm has a set of additional attributes, some required and other optional.
 
 - `FLAT:` This algorithm provides exact answers, but has runtime proportional to the number of indexed vectors and thus may not be appropriate for large data sets.
   - `DIM <number>` (required): Specifies the number of dimensions in a vector, from 1 to `search.max-vector-dimensions` (default 32768).
@@ -117,6 +117,17 @@ See [Numeric Field Format](../topics/search-data-formats.md#numeric-fields) for 
   - `EF_CONSTRUCTION <number>` (optional): controls the number of vectors examined during index construction. Higher values for this parameter will improve recall ratio at the expense of longer index creation times. The default value is 200. The maximum is set by `search.max-vector-ef-construction`.
   - `EF_RUNTIME <number>` (optional): Controls HNSW search effort. Higher values can improve recall at the expense of longer query times. The default is 10. The maximum is set by `search.max-vector-ef-runtime`. A query can override the field value.
   - `DISTANCE_METRIC [L2 | IP | COSINE]` (required): Specifies the distance algorithm.
+- `SVS_VAMANA:` A graph index from Intel's [Scalable Vector Search](https://github.com/intel/ScalableVectorSearch) (SVS) library. Like `HNSW` it provides approximate answers, and it can also store the vectors compressed. It requires an x86_64 or aarch64 Linux build; on other platforms `FT.CREATE` with `SVS_VAMANA` returns an error. See [SVS_VAMANA vector index](../topics/search-svs-vamana.md) for compression, tuning and behavior.
+  - `DIM <number>` (required): Specifies the number of dimensions in a vector.
+  - `TYPE [FLOAT32 | FLOAT16]` (required): Element data type. `BFLOAT16` is not supported.
+  - `DISTANCE_METRIC [L2 | IP | COSINE]` (required): Specifies the distance algorithm.
+  - `INITIAL_CAP <size>` (optional): Expected number of vectors, which sizes SVS's allocation blocks. The default is 10240; the index grows past it as needed. See [Tuning](../topics/search-svs-vamana.md#tuning).
+  - `GRAPH_MAX_DEGREE <number>` (optional): Maximum number of outgoing edges for each node in the graph. The range is 2 to 1024; the default is 64. See [Tuning](../topics/search-svs-vamana.md#tuning).
+  - `CONSTRUCTION_WINDOW_SIZE <number>` (optional): Number of candidates examined when inserting a vector. The range is `GRAPH_MAX_DEGREE` to 4096; the default is 128. See [Tuning](../topics/search-svs-vamana.md#tuning).
+  - `SEARCH_WINDOW_SIZE <number>` (optional): Number of candidates examined during a query. The range is 1 to 4096; the default is 10. A query can override it with `EF_RUNTIME`, within the same range. See [Tuning](../topics/search-svs-vamana.md#tuning).
+  - `ALPHA <number>` (optional): Pruning parameter for building the graph. The range is 1.0 to 2.0 for `L2` (default 1.2), and (0, 1.0] for `IP` and `COSINE` (default 0.95). See [Tuning](../topics/search-svs-vamana.md#tuning).
+  - `COMPRESSION [NONE | FP16 | SQ8]` (optional): Controls vector quantization. The default is `NONE`. See [Compression](../topics/search-svs-vamana.md#compression).
+  - `TRAINING_THRESHOLD <number>` (optional): Only for `COMPRESSION SQ8`. The range is 64 to 1000000; the default is 1024. See [SQ8 training and conversion](../topics/search-svs-vamana.md#sq8-training-and-conversion).
 
 See [Vector Field Format](../topics/search-data-formats.md#vector-fields) for more details and examples.
 
@@ -141,6 +152,18 @@ If an error occurs during the index creation, an error is returned.
 
 ```
 FT.CREATE my_index_name SCHEMA my_hash_field_key VECTOR HNSW 10 TYPE FLOAT32 DIM 20 DISTANCE_METRIC COSINE M 4 EF_CONSTRUCTION 100
+```
+
+Result:
+
+```
+OK
+```
+
+### SVS_VAMANA example:
+
+```
+FT.CREATE my_index_name SCHEMA my_hash_field_key VECTOR SVS_VAMANA 10 TYPE FLOAT32 DIM 20 DISTANCE_METRIC COSINE GRAPH_MAX_DEGREE 32 COMPRESSION FP16
 ```
 
 Result:

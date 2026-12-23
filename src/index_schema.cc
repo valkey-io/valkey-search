@@ -936,15 +936,17 @@ std::unique_ptr<vmsdk::StopWatch> CreateQueueDelayCapturer() {
   return ret;
 }
 
-// ProcessMultiQueue is used to flush pending mutations occurring in a
-// multi/exec transaction. This function is called lazily on the next FT.SEARCH
-// command.
+// ProcessMultiQueue applies the mutations queued by MULTI/EXEC or a script.
+// Readers call it through EnsureMultiQueueApplied.
 void IndexSchema::ProcessMultiQueue() {
   schedule_multi_exec_processing_ = false;
   auto &multi_mutations_keys = multi_mutations_keys_.Get();
   if (ABSL_PREDICT_TRUE(multi_mutations_keys.empty())) {
     return;
   }
+  absl::Cleanup applied = [this] {
+    has_queued_multi_mutations_.store(false, std::memory_order_release);
+  };
 
   // Track batch metrics
   Metrics::GetStats().ingest_last_batch_size = multi_mutations_keys.size();
@@ -987,9 +989,22 @@ void IndexSchema::ProcessMultiQueueInline() {
   }
 }
 
+void IndexSchema::EnsureMultiQueueAppliedFromEventLoop() {
+  // A slow script or an RDB load runs the event loop. Applying the queue there
+  // would apply part of an unfinished transaction or script.
+  constexpr int kScriptOrLoading =
+      VALKEYMODULE_CTX_FLAGS_LUA | VALKEYMODULE_CTX_FLAGS_LOADING;
+  if (!(ValkeyModule_GetContextFlags(
+            ValkeySearch::Instance().GetBackgroundCtx()) &
+        kScriptOrLoading)) {
+    EnsureMultiQueueApplied();
+  }
+}
+
 void IndexSchema::EnqueueMultiMutation(const Key &key) {
   auto &multi_mutations_keys = multi_mutations_keys_.Get();
   multi_mutations_keys.push_back(key);
+  has_queued_multi_mutations_.store(true, std::memory_order_release);
   VMSDK_LOG(DEBUG, nullptr) << "Enqueueing multi mutation for key: "
                             << vmsdk::config::RedactIfNeeded(key->Str())
                             << " Size is now " << multi_mutations_keys.size();

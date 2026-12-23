@@ -6,15 +6,18 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "gmock/gmock.h"
@@ -141,12 +144,29 @@ TEST_F(MultiExecTest, Basic) {
     absl::MutexLock lock(&mutex);
     EXPECT_TRUE(added_keys.empty());
   }
+  EXPECT_TRUE(index_schema->HasQueuedMultiMutations());
+  // The writers apply the queue; the flag must stay set until they are done.
+  std::atomic<int> cleared_during_apply{0};
+  EXPECT_CALL(*mock_index, AddRecord(testing::_, testing::_))
+      .Times(max_keys)
+      .WillRepeatedly([this, &cleared_during_apply](
+                          const InternedStringPtr &key, AttributeData &&) {
+        if (!index_schema->HasQueuedMultiMutations()) {
+          ++cleared_during_apply;
+        }
+        absl::MutexLock lock(&mutex);
+        added_keys.push_back(std::string(*key));
+        return indexes::RecordResult::kAdded;
+      })
+      .RetiresOnSaturation();
   WaitWorkerTasksAreCompleted(*mutations_thread_pool);
   absl::AnyInvocable<void()> *fn = (absl::AnyInvocable<void()> *)cb_data;
   (*fn)();
   delete fn;
   cb_data = nullptr;
   WaitWorkerTasksAreCompleted(*mutations_thread_pool);
+  EXPECT_EQ(cleared_during_apply.load(), 0);
+  EXPECT_FALSE(index_schema->HasQueuedMultiMutations());
   {
     absl::MutexLock lock(&mutex);
     EXPECT_THAT(expected_keys, testing::UnorderedElementsAreArray(added_keys));
@@ -214,6 +234,42 @@ TEST_F(MultiExecTest, SmallGroupAppliedBeforeFork) {
     EXPECT_NE(add_record_thread, std::this_thread::get_id());
   }
   EXPECT_TRUE(mutations_thread_pool->IsSuspended());
+  index_schema = nullptr;
+}
+
+TEST_F(MultiExecTest, SuspendedPoolDrainClearsQueuedFlag) {
+  // With the writer pool suspended, as during a fork, the queue drains on this
+  // thread, and the index no longer reports queued writes.
+  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_CTX_FLAGS_MULTI));
+  EXPECT_CALL(*kMockValkeyModule, EventLoopAddOneShot(testing::_, testing::_))
+      .Times(0);
+  const std::string key = key_prefix + "0";
+  auto key_valkey_str = vmsdk::MakeUniqueValkeyString(key);
+  index_schema->OnKeyspaceNotification(&fake_ctx_, VALKEYMODULE_NOTIFY_HASH,
+                                       "event", key_valkey_str.get());
+  EXPECT_TRUE(index_schema->HasQueuedMultiMutations());
+  // The inline drain applies the write on this thread; the flag must still be
+  // set while it does.
+  std::optional<bool> queued_during_apply;
+  EXPECT_CALL(*mock_index, AddRecord(testing::_, testing::_))
+      .WillOnce([this, &queued_during_apply](const InternedStringPtr &key,
+                                             AttributeData &&) {
+        queued_during_apply = index_schema->HasQueuedMultiMutations();
+        absl::MutexLock lock(&mutex);
+        added_keys.push_back(std::string(*key));
+        return indexes::RecordResult::kAdded;
+      });
+
+  VMSDK_EXPECT_OK(mutations_thread_pool->SuspendWorkers());
+  index_schema->ProcessMultiQueue();
+  EXPECT_EQ(queued_during_apply, std::optional<bool>(true));
+  EXPECT_FALSE(index_schema->HasQueuedMultiMutations());
+  {
+    absl::MutexLock lock(&mutex);
+    EXPECT_THAT(added_keys, testing::ElementsAre(key));
+  }
+  VMSDK_EXPECT_OK(mutations_thread_pool->ResumeWorkers());
   index_schema = nullptr;
 }
 
@@ -362,6 +418,49 @@ TEST_F(MultiExecTest, FtSearchMulti) {
     absl::MutexLock lock(&mutex);
     EXPECT_THAT(expected_keys, testing::UnorderedElementsAreArray(added_keys));
   }
+  for (auto cmd_arg : cmd_argv) {
+    TestValkeyModule_FreeString(&fake_ctx_, cmd_arg);
+  }
+  index_schema = nullptr;
+}
+
+// FT.INFO applies the writes queued by MULTI/EXEC before it reports, as a
+// query does.
+TEST_F(MultiExecTest, FtInfoMulti) {
+  EXPECT_CALL(*kMockValkeyModule, EventLoopAddOneShot(testing::_, testing::_))
+      .Times(0);
+  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_CTX_FLAGS_MULTI));
+  std::vector<std::string> expected_keys;
+  for (size_t i = 0; i < mutations_thread_pool->Size() - 1; ++i) {
+    expected_keys.push_back(key_prefix + std::to_string(i));
+    auto key_valkey_str = vmsdk::MakeUniqueValkeyString(expected_keys.back());
+    index_schema->OnKeyspaceNotification(&fake_ctx_, VALKEYMODULE_NOTIFY_HASH,
+                                         "event", key_valkey_str.get());
+  }
+  EXPECT_TRUE(index_schema->HasQueuedMultiMutations());
+  // num_records counts the keys the index holds when the reply is written.
+  EXPECT_CALL(*mock_index, GetTrackedKeyCount())
+      .WillRepeatedly([this]() -> uint64_t {
+        absl::MutexLock lock(&mutex);
+        return added_keys.size();
+      });
+
+  std::vector<std::string> argv = {"FT.INFO", "index_schema_name"};
+  std::vector<ValkeyModuleString *> cmd_argv;
+  for (const auto &val : argv) {
+    cmd_argv.push_back(
+        ValkeyModule_CreateString(&fake_ctx_, val.data(), val.size()));
+  }
+  VMSDK_EXPECT_OK(FTInfoCmd(&fake_ctx_, cmd_argv.data(), cmd_argv.size()));
+  EXPECT_THAT(fake_ctx_.reply_capture.GetReply(),
+              testing::HasSubstr(absl::StrCat(
+                  "+num_records\r\n:", expected_keys.size(), "\r\n")));
+  {
+    absl::MutexLock lock(&mutex);
+    EXPECT_THAT(expected_keys, testing::UnorderedElementsAreArray(added_keys));
+  }
+  EXPECT_FALSE(index_schema->HasQueuedMultiMutations());
   for (auto cmd_arg : cmd_argv) {
     TestValkeyModule_FreeString(&fake_ctx_, cmd_arg);
   }

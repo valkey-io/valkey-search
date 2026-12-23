@@ -33,3 +33,7 @@ race:replicationUnsetPrimary
 # (epoll_wait/sendmsg vs close). Limited to the DEBUG RESTART path; the window
 # ends when execve replaces the process.
 race:restartServer
+# The same DEBUG RESTART window can close the poller's epoll fd under it:
+# epoll_wait fails with EBADF, gRPC aborts, and valkey's crash handler logs
+# from the signal handler until execve replaces the process.
+signal:Epoll1Poller::DoEpollWait

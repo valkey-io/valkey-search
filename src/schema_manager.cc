@@ -871,7 +871,32 @@ void SchemaManager::OnReplicationLoadStart(ValkeyModuleCtx *ctx) {
   // set is very cheap.
   VMSDK_LOG(NOTICE, ctx) << "Staging indices during RDB load due to "
                             "replication, will apply on loading finished";
+  staged_db_to_index_schemas_ = absl::flat_hash_map<
+      uint32_t,
+      absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
   staging_indices_due_to_repl_load_ = true;
+}
+
+void SchemaManager::OnLoadingFailed(ValkeyModuleCtx *ctx) {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  if (staging_indices_due_to_repl_load_.Get()) {
+    // The live indexes still match the data the server kept.
+    VMSDK_LOG(WARNING, ctx) << "RDB loading failed, discarding staged indices";
+    staged_db_to_index_schemas_ = absl::flat_hash_map<
+        uint32_t,
+        absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
+    staging_indices_due_to_repl_load_ = false;
+    return;
+  }
+  // Without staging, the indexes loaded before the failure are live.
+  VMSDK_LOG(WARNING, ctx)
+      << "RDB loading failed, removing the indices it loaded";
+  auto status = RemoveAll();
+  if (!status.ok()) {
+    VMSDK_LOG(WARNING, ctx) << "Failed to remove indices after failed RDB "
+                               "loading: "
+                            << status.message();
+  }
 }
 
 void SchemaManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
@@ -1050,6 +1075,9 @@ void SchemaManager::OnLoadingCallback(ValkeyModuleCtx *ctx,
                                       [[maybe_unused]] void *data) {
   if (subevent == VALKEYMODULE_SUBEVENT_LOADING_ENDED) {
     SchemaManager::Instance().OnLoadingEnded(ctx);
+  }
+  if (subevent == VALKEYMODULE_SUBEVENT_LOADING_FAILED) {
+    SchemaManager::Instance().OnLoadingFailed(ctx);
   }
   if (subevent == VALKEYMODULE_SUBEVENT_LOADING_REPL_START) {
     SchemaManager::Instance().OnReplicationLoadStart(ctx);

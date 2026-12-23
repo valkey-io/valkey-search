@@ -871,10 +871,21 @@ void SchemaManager::OnReplicationLoadStart(ValkeyModuleCtx *ctx) {
   // set is very cheap.
   VMSDK_LOG(NOTICE, ctx) << "Staging indices during RDB load due to "
                             "replication, will apply on loading finished";
+  DiscardStagedIndexes();
+  staging_indices_due_to_repl_load_ = true;
+}
+
+void SchemaManager::DiscardStagedIndexes() {
+  // Mark each index on the main thread first: a mutation worker may hold the
+  // last reference, and the destructor cannot do this off the main thread.
+  for (const auto &[db_num, inner_map] : staged_db_to_index_schemas_.Get()) {
+    for (const auto &[name, schema] : inner_map) {
+      schema->MarkAsDestructing();
+    }
+  }
   staged_db_to_index_schemas_ = absl::flat_hash_map<
       uint32_t,
       absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
-  staging_indices_due_to_repl_load_ = true;
 }
 
 void SchemaManager::OnLoadingFailed(ValkeyModuleCtx *ctx) {
@@ -882,10 +893,15 @@ void SchemaManager::OnLoadingFailed(ValkeyModuleCtx *ctx) {
   if (staging_indices_due_to_repl_load_.Get()) {
     // The live indexes still match the data the server kept.
     VMSDK_LOG(WARNING, ctx) << "RDB loading failed, discarding staged indices";
-    staged_db_to_index_schemas_ = absl::flat_hash_map<
-        uint32_t,
-        absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
+    DiscardStagedIndexes();
     staging_indices_due_to_repl_load_ = false;
+    return;
+  }
+  if (coordinator_enabled_) {
+    // The loaded indexes are already in the cluster metadata, which owns the
+    // index definitions; removing them here would leave the two out of step.
+    VMSDK_LOG(WARNING, ctx) << "RDB loading failed, keeping the indices it "
+                               "loaded because they are in the metadata";
     return;
   }
   // Without staging, the indexes loaded before the failure are live.

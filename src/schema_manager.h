@@ -185,6 +185,8 @@ class SchemaManager {
       int db_num, absl::string_view name) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(db_to_index_schemas_mutex_);
   vmsdk::MainThreadAccessGuard<bool> staging_indices_due_to_repl_load_ = false;
+  // Marks the staged indexes as destructing, then drops them.
+  void DiscardStagedIndexes();
 
   bool coordinator_enabled_;
 };

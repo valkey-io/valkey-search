@@ -9,8 +9,12 @@
 
 #include <cstddef>
 #include <cstdlib>
+#include <memory>
+#include <string>
+#include <utility>
 
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -26,6 +30,7 @@
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/status/status_macros.h"
 #include "vmsdk/src/type_conversions.h"
+#include "vmsdk/src/utils.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search {
@@ -180,12 +185,37 @@ absl::Status PerformRDBLoad(ValkeyModuleCtx *ctx, SafeRDB *rdb, int encver) {
     Metrics::GetStats().rdb_restore_in_progress = false;
   };
 
-  // Begin RDBSection iteration
+  // Load coordinator metadata after the index sections so collision handling
+  // sees which indexes were restored from this snapshot.
+  auto metadata_callback = kRegisteredRDBSectionCallbacks.find(
+      data_model::RDB_SECTION_GLOBAL_METADATA);
+  const bool defer_metadata =
+      metadata_callback != kRegisteredRDBSectionCallbacks.end() &&
+      metadata_callback->second.prepare_metadata;
+  RDBMetadataLoad load_metadata;
+  absl::flat_hash_set<std::string> restored_db0_names;
   RDBSectionIter it(rdb, rdb_section_count);
+  absl::Cleanup abandon_on_error = [&it] { it.Abandon(); };
   while (it.HasNext()) {
     VMSDK_ASSIGN_OR_RETURN(auto section, it.Next());
 
+    if (defer_metadata &&
+        section->type() == data_model::RDB_SECTION_GLOBAL_METADATA) {
+      if (load_metadata || section->supplemental_count() != 0) {
+        return absl::InvalidArgumentError("Invalid RDB metadata section");
+      }
+      VMSDK_ASSIGN_OR_RETURN(
+          load_metadata,
+          metadata_callback->second.prepare_metadata(std::move(section)));
+      continue;
+    }
     if (kRegisteredRDBSectionCallbacks.contains(section->type())) {
+      const auto &schema = section->index_schema_contents();
+      if (defer_metadata &&
+          section->type() == data_model::RDB_SECTION_INDEX_SCHEMA &&
+          schema.db_num() == 0 && vmsdk::ParseDbTag(schema.name())) {
+        restored_db0_names.insert(schema.name());
+      }
       auto &load_callback =
           kRegisteredRDBSectionCallbacks.at(section->type()).load;
       VMSDK_RETURN_IF_ERROR(load_callback(ctx, std::move(section),
@@ -204,6 +234,10 @@ absl::Status PerformRDBLoad(ValkeyModuleCtx *ctx, SafeRDB *rdb, int encver) {
         }
       }
     }
+  }
+
+  if (load_metadata) {
+    VMSDK_RETURN_IF_ERROR(std::move(load_metadata)(restored_db0_names));
   }
 
   // Restore progress counters are cleared by clear_restore_progress above.

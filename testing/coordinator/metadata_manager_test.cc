@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -28,6 +29,7 @@
 #include "src/coordinator/client_pool.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/util.h"
+#include "src/schema_manager.h"
 #include "src/version.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
@@ -134,8 +136,9 @@ TEST_P(EntryOperationTest, TestEntryOperations) {
           return type_to_register.status_to_return;
         },
         [](auto) { return 1; },
-        [](absl::string_view, const google::protobuf::Any&) {
-          return absl::OkStatus();
+        [](absl::string_view, const google::protobuf::Any&)
+            -> absl::StatusOr<std::optional<std::string>> {
+          return std::nullopt;
         },
         type_to_register.encoding_version);
   }
@@ -578,13 +581,12 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
     }
   }
 
-  FakeSafeRDB fake_rdb;
   auto section = std::make_unique<data_model::RDBSection>();
   section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   section->mutable_global_metadata_contents()->CopyFrom(existing_metadata);
   section->set_supplemental_count(0);
-  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
-      &fake_ctx_, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->LoadMetadata(&fake_ctx_, std::move(section)));
 
   test_metadata_manager_->OnLoadingEnded(&fake_ctx_);
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
@@ -608,8 +610,9 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
           return type_to_register.status_to_return;
         },
         [](auto) { return kModuleVersion; },
-        [](absl::string_view, const google::protobuf::Any&) {
-          return absl::OkStatus();
+        [](absl::string_view, const google::protobuf::Any&)
+            -> absl::StatusOr<std::optional<std::string>> {
+          return std::nullopt;
         },
         type_to_register.encoding_version);
   }
@@ -1654,13 +1657,12 @@ void MetadataManagerReconciliationTest::ExpectQueuedReconciliationSkipped(
       MetadataManager::ComputeTopLevelFingerprint(
           proposed_metadata.type_namespace_map()));
 
-  FakeSafeRDB fake_rdb;
   auto section = std::make_unique<data_model::RDBSection>();
   section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   section->mutable_global_metadata_contents()->CopyFrom(existing_metadata);
   section->set_supplemental_count(0);
-  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
-      &fake_ctx_, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->LoadMetadata(&fake_ctx_, std::move(section)));
   test_metadata_manager_->OnLoadingEnded(&fake_ctx_);
 
   bool callback_called = false;
@@ -1674,8 +1676,9 @@ void MetadataManagerReconciliationTest::ExpectQueuedReconciliationSkipped(
         return absl::OkStatus();
       },
       [](auto) { return kModuleVersion; },
-      [](absl::string_view, const google::protobuf::Any&) {
-        return absl::OkStatus();
+      [](absl::string_view, const google::protobuf::Any&)
+          -> absl::StatusOr<std::optional<std::string>> {
+        return std::nullopt;
       },
       vmsdk::ValkeyVersion{0, 0, 1});
 
@@ -1740,6 +1743,133 @@ void MetadataManagerReconciliationTest::ExpectQueuedReconciliationSkipped(
   EXPECT_FALSE(callback_called);
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
       *test_metadata_manager_->GetGlobalMetadata(), existing_metadata));
+}
+
+TEST_F(MetadataManagerReconciliationTest,
+       RepairsLegacyPeerKeysBeforeForwarding) {
+  test_metadata_manager_->RegisterType(
+      kSchemaManagerMetadataTypeName,
+      [](const google::protobuf::Any&) -> absl::StatusOr<uint64_t> {
+        return 1234;
+      },
+      [](const ObjName& name, const google::protobuf::Any* content, uint64_t,
+         uint32_t) {
+        EXPECT_EQ(name.GetDbNum(), content ? 0u : 2u);
+        EXPECT_EQ(name.GetName(), content ? "{1}idx" : "other");
+        return absl::OkStatus();
+      },
+      [](auto) { return kModuleVersion; }, SchemaManager::NormalizeMetadataId);
+
+  GetGlobalMetadataResponse response;
+  auto* metadata = response.mutable_metadata();
+  auto* entries =
+      (*metadata->mutable_type_namespace_map())[kSchemaManagerMetadataTypeName]
+          .mutable_entries();
+  data_model::IndexSchema schema;
+  schema.set_name("{1}idx");
+  schema.set_db_num(0);
+  auto& legacy = (*entries)["{1}idx"];
+  legacy.mutable_content()->PackFrom(schema);
+  legacy.set_encoding_version(kModuleVersion);
+  legacy.set_version(1);
+  metadata->mutable_version_header()->set_top_level_version(1);
+  metadata->mutable_version_header()->set_top_level_fingerprint(
+      MetadataManager::ComputeTopLevelFingerprint(
+          metadata->type_namespace_map()));
+
+  std::string sender_id(VALKEYMODULE_NODE_ID_LEN, 'a');
+  EXPECT_CALL(
+      *kMockValkeyModule,
+      GetClusterNodeInfo(testing::_, testing::StrEq(sender_id), testing::_,
+                         testing::_, testing::_, testing::_))
+      .Times(4)
+      .WillRepeatedly(
+          [](ValkeyModuleCtx*, const char*, char* ip, char*, int* port, int*) {
+            strcpy(ip, "127.0.0.1");
+            *port = 1234;
+            return VALKEYMODULE_OK;
+          });
+  auto client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::StrEq("127.0.0.1:21528")))
+      .Times(4)
+      .WillRepeatedly(testing::Return(client));
+  EXPECT_CALL(*client, GetGlobalMetadata(testing::_))
+      .Times(4)
+      .WillRepeatedly([&](GetGlobalMetadataCallback callback) {
+        auto reply = response;
+        callback(grpc::Status::OK, reply);
+      });
+  auto* reply = reinterpret_cast<ValkeyModuleCallReply*>(0x1234);
+  ON_CALL(*kMockValkeyModule, CallReplyType(reply))
+      .WillByDefault(testing::Return(VALKEYMODULE_REPLY_STRING));
+  EXPECT_CALL(*kMockValkeyModule,
+              Call(testing::_, testing::StrEq("FT.INTERNAL_UPDATE"),
+                   testing::StrEq("!Kcbb"), testing::StrEq("{0}{1}idx"),
+                   testing::_, testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(reply));
+
+  auto header = metadata->version_header().SerializeAsString();
+  test_metadata_manager_->HandleClusterMessage(
+      &fake_ctx_, sender_id.c_str(), kMetadataBroadcastClusterMessageReceiverId,
+      reinterpret_cast<const unsigned char*>(header.data()), header.size());
+
+  auto stored = test_metadata_manager_->GetGlobalMetadata();
+  const auto& stored_entries =
+      stored->type_namespace_map().at(kSchemaManagerMetadataTypeName).entries();
+  EXPECT_FALSE(stored_entries.contains("{1}idx"));
+  EXPECT_TRUE(stored_entries.contains("{0}{1}idx"));
+  EXPECT_EQ(stored->version_header().top_level_version(), 2);
+
+  // A newer revision on the legacy key does not prove a shared history.
+  legacy.set_version(9);
+  legacy.set_fingerprint(123);
+  metadata->mutable_version_header()->set_top_level_version(10);
+  metadata->mutable_version_header()->set_top_level_fingerprint(
+      MetadataManager::ComputeTopLevelFingerprint(
+          metadata->type_namespace_map()));
+  header = metadata->version_header().SerializeAsString();
+  test_metadata_manager_->HandleClusterMessage(
+      &fake_ctx_, sender_id.c_str(), kMetadataBroadcastClusterMessageReceiverId,
+      reinterpret_cast<const unsigned char*>(header.data()), header.size());
+  auto after_conflict = test_metadata_manager_->GetGlobalMetadata();
+  const auto& retained = after_conflict->type_namespace_map()
+                             .at(kSchemaManagerMetadataTypeName)
+                             .entries();
+  EXPECT_EQ(retained.at("{0}{1}idx").version(), 1);
+  EXPECT_EQ(after_conflict->version_header().top_level_fingerprint(),
+            stored->version_header().top_level_fingerprint());
+
+  // A delete marker elsewhere in the old map can name a different index
+  // when decoded by the receiver.
+  (*entries)["{2}other"].set_version(11);
+  metadata->mutable_version_header()->set_top_level_version(12);
+  header = metadata->version_header().SerializeAsString();
+  test_metadata_manager_->HandleClusterMessage(
+      &fake_ctx_, sender_id.c_str(), kMetadataBroadcastClusterMessageReceiverId,
+      reinterpret_cast<const unsigned char*>(header.data()), header.size());
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
+      *after_conflict, *test_metadata_manager_->GetGlobalMetadata()));
+  auto* target = (*entries)["{2}other"].mutable_deleted_index();
+  target->set_db_num(2);
+  target->set_index_name("other");
+  metadata->mutable_version_header()->set_top_level_version(13);
+  header = metadata->version_header().SerializeAsString();
+  EXPECT_CALL(*kMockValkeyModule,
+              Call(testing::_, testing::StrEq("FT.INTERNAL_UPDATE"),
+                   testing::StrEq("!Kcbb"), testing::StrEq("{2}other"),
+                   testing::_, testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(reply));
+  test_metadata_manager_->HandleClusterMessage(
+      &fake_ctx_, sender_id.c_str(), kMetadataBroadcastClusterMessageReceiverId,
+      reinterpret_cast<const unsigned char*>(header.data()), header.size());
+  auto identified = test_metadata_manager_->GetGlobalMetadata();
+  EXPECT_EQ(identified->type_namespace_map()
+                .at(kSchemaManagerMetadataTypeName)
+                .entries()
+                .at("{2}other")
+                .deleted_index()
+                .db_num(),
+            2u);
 }
 
 TEST_F(MetadataManagerReconciliationTest,
@@ -1810,13 +1940,12 @@ TEST_F(MetadataManagerTest, TestBroadcastMetadata) {
       MetadataManager::ComputeTopLevelFingerprint(
           existing_metadata.type_namespace_map()));
 
-  FakeSafeRDB fake_rdb;
   auto section = std::make_unique<data_model::RDBSection>();
   section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   section->mutable_global_metadata_contents()->CopyFrom(existing_metadata);
   section->set_supplemental_count(0);
-  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
-      fake_ctx, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->LoadMetadata(fake_ctx, std::move(section)));
 
   test_metadata_manager_->OnLoadingEnded(fake_ctx);
 
@@ -1837,7 +1966,6 @@ TEST_F(MetadataManagerTest, TestBroadcastMetadata) {
 }
 
 TEST_F(MetadataManagerTest, TestLoadMetadataDuringReplicationStagesChanges) {
-  FakeSafeRDB fake_rdb;
   GlobalMetadata new_metadata;
 
   test_metadata_manager_->OnReplicationLoadStart(fake_ctx);
@@ -1851,8 +1979,8 @@ TEST_F(MetadataManagerTest, TestLoadMetadataDuringReplicationStagesChanges) {
   section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   section->mutable_global_metadata_contents()->CopyFrom(new_metadata);
   section->set_supplemental_count(0);
-  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
-      fake_ctx, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->LoadMetadata(fake_ctx, std::move(section)));
 
   // Should still be empty
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
@@ -1865,7 +1993,6 @@ TEST_F(MetadataManagerTest, TestLoadMetadataDuringReplicationStagesChanges) {
 }
 
 TEST_F(MetadataManagerTest, TestLoadMetadataNoReplicationDoesNotStageChanges) {
-  FakeSafeRDB fake_rdb;
   GlobalMetadata new_metadata;
   ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(kV1Metadata,
                                                             &new_metadata));
@@ -1876,8 +2003,8 @@ TEST_F(MetadataManagerTest, TestLoadMetadataNoReplicationDoesNotStageChanges) {
   section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   section->mutable_global_metadata_contents()->CopyFrom(new_metadata);
   section->set_supplemental_count(0);
-  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
-      fake_ctx, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->LoadMetadata(fake_ctx, std::move(section)));
 
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
       *test_metadata_manager_->GetGlobalMetadata(), new_metadata));
@@ -1889,7 +2016,6 @@ TEST_F(MetadataManagerTest, TestLoadMetadataNoReplicationDoesNotStageChanges) {
 }
 
 TEST_F(MetadataManagerTest, TestLoadRecomputesFingerprint) {
-  FakeSafeRDB fake_rdb;
   GlobalMetadata new_metadata;
   ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(kV1Metadata,
                                                             &new_metadata));
@@ -1900,8 +2026,8 @@ TEST_F(MetadataManagerTest, TestLoadRecomputesFingerprint) {
   section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   section->mutable_global_metadata_contents()->CopyFrom(new_metadata);
   section->set_supplemental_count(0);
-  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
-      fake_ctx, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->LoadMetadata(fake_ctx, std::move(section)));
 
   // Should still be empty
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
@@ -1920,8 +2046,6 @@ TEST_F(MetadataManagerTest, TestLoadRecomputesFingerprint) {
 }
 
 TEST_F(MetadataManagerTest, TestLoadWithExistingState) {
-  FakeSafeRDB fake_rdb;
-
   // Load the existing metadata with two entries.
   GlobalMetadata existing_metadata;
   ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
@@ -1937,8 +2061,8 @@ TEST_F(MetadataManagerTest, TestLoadWithExistingState) {
   section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   section->mutable_global_metadata_contents()->CopyFrom(existing_metadata);
   section->set_supplemental_count(0);
-  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
-      fake_ctx, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->LoadMetadata(fake_ctx, std::move(section)));
   test_metadata_manager_->OnLoadingEnded(fake_ctx);
 
   // We set the new metadata to replace one entry, and add a new one.
@@ -1970,8 +2094,8 @@ TEST_F(MetadataManagerTest, TestLoadWithExistingState) {
   new_section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   new_section->mutable_global_metadata_contents()->CopyFrom(new_metadata);
   new_section->set_supplemental_count(0);
-  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
-      fake_ctx, std::move(new_section), SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->LoadMetadata(fake_ctx, std::move(new_section)));
   test_metadata_manager_->OnLoadingEnded(fake_ctx);
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
       *test_metadata_manager_->GetGlobalMetadata(), expected_metadata));
@@ -1993,8 +2117,8 @@ TEST_F(MetadataManagerTest, TestSave) {
   section->set_supplemental_count(0);
   data_model::RDBSection expected_section;
   expected_section.CopyFrom(*section);
-  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
-      fake_ctx, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->LoadMetadata(fake_ctx, std::move(section)));
   test_metadata_manager_->OnLoadingEnded(fake_ctx);
 
   EXPECT_CALL(
@@ -2234,14 +2358,13 @@ TEST_F(MetadataManagerTimestampTest, TestTimestampPersistsAcrossLoadMetadata) {
             15000);
 
   // Load metadata (which calls ReconcileMetadata internally)
-  FakeSafeRDB fake_rdb;
   auto section = std::make_unique<data_model::RDBSection>();
   section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   section->mutable_global_metadata_contents()->CopyFrom(proposed_metadata);
   section->set_supplemental_count(0);
 
-  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
-      fake_ctx, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->LoadMetadata(fake_ctx, std::move(section)));
 
   // Timestamp should be updated to current time
   EXPECT_EQ(test_metadata_manager_->GetMilliSecondsSinceLastHealthyMetadata(),
@@ -2291,9 +2414,13 @@ class MetadataManagerValidateTest : public MetadataManagerTest {
           return absl::OkStatus();
         },
         [](auto) { return kModuleVersion; },
-        [this](absl::string_view id, const google::protobuf::Any&) {
+        [this](absl::string_view id, const google::protobuf::Any&)
+            -> absl::StatusOr<std::optional<std::string>> {
           validated_.emplace_back(id);
-          return validate_status_;
+          if (!validate_status_.ok()) {
+            return validate_status_;
+          }
+          return std::nullopt;
         });
   }
 
@@ -2305,15 +2432,13 @@ class MetadataManagerValidateTest : public MetadataManagerTest {
   }
 
   absl::Status Load(absl::string_view id, const GlobalMetadataEntry& entry) {
-    FakeSafeRDB fake_rdb;
     auto section = std::make_unique<data_model::RDBSection>();
     section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
     (*(*section->mutable_global_metadata_contents()
             ->mutable_type_namespace_map())["my_type"]
           .mutable_entries())[std::string(id)] = entry;
     section->set_supplemental_count(0);
-    return test_metadata_manager_->LoadMetadata(
-        fake_ctx, std::move(section), SupplementalContentIter(&fake_rdb, 0));
+    return test_metadata_manager_->LoadMetadata(fake_ctx, std::move(section));
   }
 
   absl::Status validate_status_ = absl::OkStatus();
@@ -2413,6 +2538,210 @@ TEST_F(MetadataManagerTest, DecodeReadsOnlyDigitsUpToIntMaxAsDbNumber) {
   }
 }
 
+TEST_F(MetadataManagerTest, ReplicaAppliesDeleteWithOptionalIndexIdentity) {
+  ON_CALL(*kMockValkeyModule, GetContextFlags(fake_ctx))
+      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_SLAVE));
+  std::vector<CallbackResult> calls;
+  test_metadata_manager_->RegisterType(
+      kSchemaManagerMetadataTypeName, {},
+      [&](const ObjName& name, const google::protobuf::Any* content, uint64_t,
+          uint32_t revision) {
+        EXPECT_EQ(revision, 1u);
+        calls.push_back({"index", name.GetDbNum(), std::string(name.GetName()),
+                         content != nullptr});
+        return absl::OkStatus();
+      },
+      {}, {});
+
+  // Captured revision-1 drops. Optional field 6 contains db_num (1) and
+  // index_name (2). DB 0 is the protobuf default and has no wire bytes.
+  struct Example {
+    const char* key;
+    const char* wire;
+    uint32_t db;
+    const char* name;
+  };
+  for (const Example& e : {
+           Example{"{0}{1}idx", "\x08\x01", 0, "{1}idx"},
+           Example{"{0}{1}idx", "\x08\x01\x32\x08\x12\x06{1}idx", 0, "{1}idx"},
+           Example{"{1}idx", "\x08\x01", 1, "idx"},
+           Example{"{1}idx", "\x08\x01\x32\x07\x08\x01\x12\x03idx", 1, "idx"},
+       }) {
+    SCOPED_TRACE(e.key);
+    GlobalMetadataEntry entry;
+    ASSERT_TRUE(entry.ParseFromString(e.wire));
+    GlobalMetadataVersionHeader header;
+    calls.clear();
+    VMSDK_EXPECT_OK(test_metadata_manager_->CreateEntryOnReplica(
+        fake_ctx, kSchemaManagerMetadataTypeName, e.key, &entry, &header));
+    const CallbackResult expected{"index", e.db, e.name, false};
+    EXPECT_THAT(calls, testing::ElementsAre(expected));
+    auto metadata = test_metadata_manager_->GetGlobalMetadata();
+    EXPECT_EQ(metadata->type_namespace_map()
+                  .at(kSchemaManagerMetadataTypeName)
+                  .entries()
+                  .at(e.key)
+                  .SerializeAsString(),
+              e.wire);
+  }
+}
+
+TEST_F(MetadataManagerTest, ExplicitDeleteAtCorrectedLegacyKey) {
+  test_metadata_manager_->RegisterType(kSchemaManagerMetadataTypeName, {}, {},
+                                       {}, SchemaManager::NormalizeMetadataId);
+  data_model::RDBSection backup;
+  backup.set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
+  auto* entries =
+      (*backup.mutable_global_metadata_contents()
+            ->mutable_type_namespace_map())[kSchemaManagerMetadataTypeName]
+          .mutable_entries();
+  data_model::IndexSchema schema;
+  schema.set_name("{1}idx");
+  (*entries)["{1}idx"].mutable_content()->PackFrom(schema);
+  auto& marker = (*entries)["{0}{1}idx"];
+  marker.set_version(1);
+  marker.mutable_deleted_index()->set_index_name("{1}idx");
+
+  // An index section for the same name contradicts the explicit delete.
+  EXPECT_EQ(test_metadata_manager_
+                ->LoadMetadata(fake_ctx,
+                               std::make_unique<data_model::RDBSection>(backup),
+                               {"{1}idx"})
+                .code(),
+            absl::StatusCode::kFailedPrecondition);
+  EXPECT_TRUE(test_metadata_manager_->GetGlobalMetadata()
+                  ->type_namespace_map()
+                  .empty());
+
+  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
+      fake_ctx, std::make_unique<data_model::RDBSection>(backup)));
+  auto restored = test_metadata_manager_->GetGlobalMetadata();
+  const auto& stored = restored->type_namespace_map()
+                           .at(kSchemaManagerMetadataTypeName)
+                           .entries();
+  ASSERT_EQ(stored.size(), 1);
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
+      stored.at("{0}{1}idx"), marker));
+}
+
+TEST_F(MetadataManagerTest, SavesNamedDeleteOnlyWhenAnotherIndexNeedsMetadata) {
+  const ObjName index(0, "{1}idx");
+  GlobalMetadata created;
+  auto& live =
+      (*(*created.mutable_type_namespace_map())[kSchemaManagerMetadataTypeName]
+            .mutable_entries())[index.Encode()];
+  data_model::IndexSchema schema;
+  schema.set_name(index.GetName());
+  live.mutable_content()->PackFrom(schema);
+  VMSDK_EXPECT_OK(test_metadata_manager_->ReconcileMetadata(
+      created, "create", /*trigger_callbacks=*/false));
+  VMSDK_EXPECT_OK(test_metadata_manager_->DeleteEntry(
+      kSchemaManagerMetadataTypeName, index));
+
+  FakeSafeRDB empty;
+  VMSDK_EXPECT_OK(test_metadata_manager_->SaveMetadata(
+      fake_ctx, &empty, VALKEYMODULE_AUX_AFTER_RDB));
+  EXPECT_TRUE(empty.buffer_.str().empty());
+
+  GlobalMetadata sibling;
+  schema.set_name("products");
+  (*(*sibling.mutable_type_namespace_map())[kSchemaManagerMetadataTypeName]
+        .mutable_entries())["products"]
+      .mutable_content()
+      ->PackFrom(schema);
+  VMSDK_EXPECT_OK(test_metadata_manager_->ReconcileMetadata(
+      sibling, "create products", /*trigger_callbacks=*/false));
+
+  FakeSafeRDB rdb;
+  VMSDK_EXPECT_OK(test_metadata_manager_->SaveMetadata(
+      fake_ctx, &rdb, VALKEYMODULE_AUX_AFTER_RDB));
+  ASSERT_GT(rdb.buffer_.str().size(), 0u);
+  auto bytes = rdb.LoadString();
+  ASSERT_TRUE(bytes.ok());
+  auto section = std::make_unique<data_model::RDBSection>();
+  ASSERT_TRUE(
+      section->ParseFromString(std::string(vmsdk::ToStringView(bytes->get()))));
+  MockMetadataManager restarted(fake_ctx, *mock_client_pool_);
+  VMSDK_EXPECT_OK(restarted.LoadMetadata(fake_ctx, std::move(section)));
+  VMSDK_EXPECT_OK(restarted.ReconcileMetadata(created, "stale peer", false));
+  auto metadata = restarted.GetGlobalMetadata();
+  const auto& marker = metadata->type_namespace_map()
+                           .at(kSchemaManagerMetadataTypeName)
+                           .entries()
+                           .at("{0}{1}idx");
+  EXPECT_EQ(marker.version(), 1u);
+  EXPECT_FALSE(marker.has_content());
+  ASSERT_TRUE(marker.has_deleted_index());
+  EXPECT_EQ(marker.deleted_index().db_num(), 0u);
+  EXPECT_EQ(marker.deleted_index().index_name(), "{1}idx");
+
+  live.set_version(2);
+  VMSDK_EXPECT_OK(restarted.ReconcileMetadata(created, "recreated", false));
+  EXPECT_TRUE(
+      restarted.GetEntryContent(kSchemaManagerMetadataTypeName, index).ok());
+}
+
+TEST_F(MetadataManagerTest, EqualPeerRevisionKeepsDeleteIdentity) {
+  GlobalMetadata bare;
+  auto& entry =
+      (*(*bare.mutable_type_namespace_map())[kSchemaManagerMetadataTypeName]
+            .mutable_entries())["{1}idx"];
+  entry.set_version(1);
+  GlobalMetadata typed = bare;
+  auto* target =
+      (*(*typed.mutable_type_namespace_map())[kSchemaManagerMetadataTypeName]
+            .mutable_entries())["{1}idx"]
+          .mutable_deleted_index();
+  target->set_db_num(1);
+  target->set_index_name("idx");
+  VMSDK_EXPECT_OK(
+      test_metadata_manager_->ReconcileMetadata(bare, "first drop", false));
+  EXPECT_CALL(*kMockValkeyModule,
+              Call(testing::_, testing::StrEq("FT.INTERNAL_UPDATE"), testing::_,
+                   testing::_, testing::_, testing::_, testing::_, testing::_))
+      .Times(0);
+  for (const auto* repeat : {&typed, &bare}) {
+    VMSDK_EXPECT_OK(
+        test_metadata_manager_->ReconcileMetadata(*repeat, "same drop"));
+    auto result = test_metadata_manager_->GetGlobalMetadata();
+    const auto& stored = result->type_namespace_map()
+                             .at(kSchemaManagerMetadataTypeName)
+                             .entries()
+                             .at("{1}idx");
+    EXPECT_EQ(stored.deleted_index().db_num(), 1u);
+    EXPECT_EQ(stored.deleted_index().index_name(), "idx");
+  }
+}
+
+TEST_F(MetadataManagerTest, RejectsInconsistentDeleteBeforeReplicaOrRdbApply) {
+  GlobalMetadataEntry marker;
+  marker.mutable_deleted_index()->set_index_name("{1}idx");
+  GlobalMetadataVersionHeader header;
+  const auto verify_rejected = [&](absl::string_view type, const char* key) {
+    EXPECT_EQ(test_metadata_manager_
+                  ->CreateEntryOnReplica(fake_ctx, type, key, &marker, &header)
+                  .code(),
+              absl::StatusCode::kInvalidArgument);
+    auto section = std::make_unique<data_model::RDBSection>();
+    section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
+    auto* entries = (*section->mutable_global_metadata_contents()
+                          ->mutable_type_namespace_map())[type]
+                        .mutable_entries();
+    (*entries)["products"].set_version(1);
+    (*entries)[key] = marker;
+    EXPECT_EQ(test_metadata_manager_->LoadMetadata(fake_ctx, std::move(section))
+                  .code(),
+              absl::StatusCode::kInvalidArgument);
+    EXPECT_TRUE(test_metadata_manager_->GetGlobalMetadata()
+                    ->type_namespace_map()
+                    .empty());
+  };
+  verify_rejected(kSchemaManagerMetadataTypeName, "{1}idx");
+  verify_rejected("other", "{0}{1}idx");
+  marker.mutable_content()->PackFrom(data_model::IndexSchema{});
+  verify_rejected(kSchemaManagerMetadataTypeName, "{0}{1}idx");
+}
+
 TEST_F(MetadataManagerTest, CreateEntryOnReplicaTriggersCallbackDuringLoading) {
   ValkeyModuleCtx* fake_ctx = reinterpret_cast<ValkeyModuleCtx*>(0xBADF00D0);
   ON_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(testing::_))
@@ -2446,8 +2775,9 @@ TEST_F(MetadataManagerTest, CreateEntryOnReplicaTriggersCallbackDuringLoading) {
       [](const google::protobuf::Any&) {
         return vmsdk::ValkeyVersion(0, 0, 1);
       },
-      [](absl::string_view, const google::protobuf::Any&) {
-        return absl::OkStatus();
+      [](absl::string_view, const google::protobuf::Any&)
+          -> absl::StatusOr<std::optional<std::string>> {
+        return std::nullopt;
       });
 
   const std::string encoded_id = ObjName(0, "cme_idx").Encode();

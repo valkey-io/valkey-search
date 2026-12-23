@@ -300,12 +300,19 @@ message GlobalMetadataEntryMap {
   map<string, GlobalMetadataEntry> entries = 1;
 }
 
+message DeletedIndex {
+  uint32 db_num = 1;
+  bytes index_name = 2;
+}
+
 message GlobalMetadataEntry {
   uint32 version = 1;
   uint64 fingerprint = 2;
   uint32 encoding_version = 3;
   optional google.protobuf.Any content = 4;
   uint32 min_version = 5;
+  // Index tombstones keep content absent for readers that use the map key.
+  DeletedIndex deleted_index = 6;
 }
 
 message GetGlobalMetadataRequest {}

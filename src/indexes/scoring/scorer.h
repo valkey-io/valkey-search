@@ -20,8 +20,7 @@
 
 namespace valkey_search::indexes::scoring {
 
-// std::isinf/std::isnan are unreliable under -ffast-math (which this code is
-// built with); detect ±inf and NaN by IEEE 754 bit pattern instead.
+// Detect ±inf and NaN by IEEE 754 bit pattern.
 bool IsInf(float f);
 bool IsNaN(float f);
 
@@ -32,8 +31,7 @@ inline bool IsNaN(double d) {
   return (bits & kExponentMask) == kExponentMask && (bits & kMantissaMask) != 0;
 }
 
-// Sign and zero by bit as well: under -ffast-math `x == 0` can hold for NaN and
-// std::signbit can miss the sign of -nan and -0.
+// Sign and zero by bit as well.
 inline bool IsZero(float f) { return (std::bit_cast<uint32_t>(f) << 1) == 0; }
 inline bool IsZero(double d) { return (std::bit_cast<uint64_t>(d) << 1) == 0; }
 
@@ -48,10 +46,8 @@ inline bool IsNegativeNonZero(double d) {
   return (bits >> 63) != 0 && !IsZero(d);
 }
 
-// Produces a +inf whose bit pattern survives -ffast-math. A source-level
-// std::numeric_limits<float>::infinity() may be folded to a finite value under
-// -ffinite-math-only; assembling the bits by memcpy is immune to that. Used as
-// the on-the-wire "no VR distance" marker; the coordinator compares its bits.
+// Produces +inf by assembling its bits. Used as the on-the-wire "no VR
+// distance" marker; the coordinator compares its bits.
 float PositiveInf();
 
 enum class ScorerType {

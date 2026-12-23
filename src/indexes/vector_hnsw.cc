@@ -457,8 +457,7 @@ class RangeStopCondition : public hnswlib::BaseSearchStopCondition<float> {
 
  private:
   // Compares the count, not a distance against a sentinel: a stored vector
-  // with an infinite component is at +inf, beyond FLT_MAX, and -ffast-math
-  // may fold comparisons with an infinite constant.
+  // with an infinite component is at +inf, beyond FLT_MAX.
   bool EfFull() const { return nearest_.size() >= ef_; }
 
   const float shell_;

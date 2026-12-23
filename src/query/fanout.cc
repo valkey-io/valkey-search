@@ -224,8 +224,7 @@ struct SearchPartitionResultsTracker {
       // is transmitted as a +inf distance, so reconstruct has_vr_distance from
       // the bit pattern rather than adding a proto field. Only +inf is the
       // marker, since no radius includes a +inf distance; an IP distance of
-      // -inf is a VR distance and is kept. Compare the bits: -ffast-math makes
-      // float comparisons with infinity unreliable.
+      // -inf is a VR distance and is kept. Compare the bits.
       neighbor.has_vr_distance =
           std::bit_cast<uint32_t>(neighbor_entry->distance()) !=
           std::bit_cast<uint32_t>(indexes::scoring::PositiveInf());

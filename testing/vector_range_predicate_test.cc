@@ -101,8 +101,7 @@ TEST_F(VectorRangePredicateTest, ConstructionWithEpsilonOnly) {
   EXPECT_FLOAT_EQ(pred.GetSearchEpsilon(), 0.1f);
 }
 
-// Infinities and NaNs are built from bits: -ffast-math may fold the
-// std::numeric_limits ones.
+// Infinities and NaNs are built from bits.
 constexpr double kInf = std::bit_cast<double>(uint64_t{0x7FF0000000000000});
 constexpr double kNaN = std::bit_cast<double>(uint64_t{0x7FF8000000000000});
 constexpr double kNegNaN = std::bit_cast<double>(uint64_t{0xFFF8000000000000});

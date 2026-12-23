@@ -3141,9 +3141,8 @@ TEST_F(ScoreTextQueryTestBase, TextLessIndexScoresZeroNotNan) {
 
 // A scorer that hands back NaN, to drive the scoring boundary directly. Scorer
 // is a public virtual seam, so a NaN there is reachable regardless of what
-// BM25STD itself can produce. std::isnan/std::nanf are unusable under
-// -ffast-math, so build the NaN from its bit pattern and classify it with the
-// codebase's own bit-pattern check.
+// BM25STD itself can produce. Build the NaN from its bit pattern and classify
+// it with the codebase's own bit-pattern check.
 class NaNScorer : public indexes::scoring::Scorer {
  public:
   static float MakeNaN() {

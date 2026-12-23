@@ -479,8 +479,7 @@ TEST_F(SearchConverterTest, VectorRangeOutOfRangeEpsilonSearchesExactly) {
     }
   }
   const std::vector<float> query = {0.0f, 0.0f};
-  // Infinity and NaN are built from bits: -ffast-math may fold the
-  // std::numeric_limits ones.
+  // Infinity and NaN are built from bits.
   for (const double epsilon :
        {std::bit_cast<double>(uint64_t{0x7FF0000000000000}),
         std::bit_cast<double>(uint64_t{0x7FF8000000000000}), 1e40}) {

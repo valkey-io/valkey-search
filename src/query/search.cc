@@ -1375,7 +1375,6 @@ absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
 }
 
 // Final guard before a score reaches Neighbor.score.
-// IsNaN (not std::isnan) because the build uses -ffast-math.
 float SanitizeScore(float score) {
   return indexes::scoring::IsNaN(score) ? 0.0f : score;
 }
@@ -2675,8 +2674,7 @@ absl::Status PostParseVectorRangeParameters(
                   << "Error resolving vector range radius parameter: ");
           double radius;
           // SimpleAtod accepts "nan", which no distance is within and which
-          // the filter parser already rejects as a literal radius. IsNaN
-          // reads the bits, since the build uses -ffast-math.
+          // the filter parser already rejects as a literal radius.
           if (!absl::SimpleAtod(std::string(radius_string), &radius) ||
               indexes::scoring::IsNaN(static_cast<float>(radius))) {
             return absl::InvalidArgumentError(

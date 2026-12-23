@@ -5,6 +5,7 @@
  *
  */
 
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -2281,6 +2282,45 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<MultiBytePunctuationCase>& info) {
       return info.param.test_name;
     });
+
+// Stored infinities are valid NUMERIC values, so the full range matches them.
+class FilterInfinityTest : public ValkeySearchTest {};
+
+TEST_F(FilterInfinityTest, FullRangeMatchesStoredInfinities) {
+  auto index_schema = CreateIndexSchema("index_schema_name").value();
+  EXPECT_CALL(*index_schema, GetIdentifier(::testing::_))
+      .Times(::testing::AnyNumber());
+  data_model::NumericIndex numeric_index_proto;
+  auto numeric_index =
+      std::make_shared<IndexTeser<indexes::Numeric, data_model::NumericIndex>>(
+          numeric_index_proto);
+  VMSDK_EXPECT_OK(numeric_index->AddRecord("key_inf", "inf"));
+  VMSDK_EXPECT_OK(numeric_index->AddRecord("key_neg_inf", "-inf"));
+  VMSDK_EXPECT_OK(numeric_index->AddRecord("key_one", "1"));
+  VMSDK_EXPECT_OK(index_schema->AddIndex("n", "n", numeric_index));
+
+  TextParsingOptions options{};
+  FilterParser parser(*index_schema, "@n:[-inf +inf]", options);
+  auto parse_results = parser.Parse();
+  VMSDK_EXPECT_OK(parse_results);
+  const auto& root = *parse_results.value().root_predicate;
+
+  const auto* numeric = dynamic_cast<const query::NumericPredicate*>(&root);
+  ASSERT_NE(numeric, nullptr);
+  EXPECT_EQ(numeric->GetStart(), -std::numeric_limits<double>::infinity());
+  EXPECT_EQ(numeric->GetEnd(), std::numeric_limits<double>::infinity());
+
+  query::QueryContext query_ctx(
+      *index_schema,
+      indexes::scoring::GetScorer(indexes::scoring::ScorerType::kBm25Std));
+  indexes::PrefilterEvaluator evaluator(
+      query_ctx, parse_results.value().query_operations, *index_schema,
+      /*source_resolves_text=*/false);
+  for (const char* key : {"key_inf", "key_neg_inf", "key_one"}) {
+    EXPECT_TRUE(evaluator.Evaluate(root, StringInternStore::Intern(key)))
+        << key;
+  }
+}
 
 // The query string is the user-input boundary, so malformed UTF-8 must
 // be tolerated rather than rejected (preserves 1.2 behavior).

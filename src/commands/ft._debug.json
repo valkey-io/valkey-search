@@ -3,8 +3,7 @@
     "acl_categories": [
       "ADMIN",
       "SLOW",
-      "DANGEROUS",
-      "SEARCH"
+      "DANGEROUS"
     ],
     "arity": -2,
     "arguments": [
@@ -117,6 +116,11 @@
             "name": "SHOW_METADATA",
             "type": "pure-token",
             "token": "SHOW_METADATA"
+          },
+          {
+            "name": "BROADCAST_METADATA",
+            "type": "pure-token",
+            "token": "BROADCAST_METADATA"
           },
           {
             "name": "SHOW_INDEXSCHEMAS",

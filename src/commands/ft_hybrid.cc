@@ -466,22 +466,10 @@ void RevalidateArmsBeforeFusion(MultiSearchParameters &params) {
         continue;
       }
       if (can_recompute_distance) {
-        auto record = records.find(*vector_identifier[i]);
-        if (record == records.end()) {
-          drop[j] = 1;
-          ++dropped;
-          continue;
-        }
-        auto distance = vector_index->RecomputeDistance(
-            vmsdk::ToStringView(record->second.value.get()), arm->query);
+        auto distance = vector_index->RecomputeDistance(attribute_data_type,
+                                                        records, arm->query);
         if (!distance.ok()) {
-          // The field is there but cannot be turned into a distance -- the
-          // mutation wrote a vector of the wrong length, so it no longer
-          // matches the index dimensions. Drop it, exactly as the branch
-          // directly above drops a document whose vector field went missing:
-          // both mean "no current distance for this document", and keeping the
-          // neighbor would rank it on a distance to the vector the search saw
-          // rather than the one the database now holds.
+          // Missing or unusable current vector: no current distance.
           drop[j] = 1;
           ++dropped;
           continue;
@@ -691,8 +679,8 @@ int ReplyMulti(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return ValkeyModule_ReplyWithError(
         ctx, params->search_result.status.message().data());
   }
-  if (!params->enable_partial_results && params->cancellation_token &&
-      params->cancellation_token->IsCancelled()) {
+  if (!params->enable_partial_results &&
+      params->cancellation_token.IsCancelled()) {
     ++Metrics::GetStats().query_failed_requests_cnt;
     return ValkeyModule_ReplyWithError(
         ctx, "Search operation cancelled due to timeout");

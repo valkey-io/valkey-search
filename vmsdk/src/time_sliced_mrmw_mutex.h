@@ -67,6 +67,10 @@ class ABSL_LOCKABLE TimeSlicedMRMWMutex {
   void Unlock(bool may_prolong, bool ignore_time_quota) ABSL_UNLOCK_FUNCTION();
   void IncMayProlongCount() ABSL_LOCKS_EXCLUDED(mutex_);
 
+  // True in write mode, or while writers wait (new readers may then block).
+  // A point-in-time answer for scheduling decisions; stale once it returns.
+  bool InWritePhase() const ABSL_LOCKS_EXCLUDED(mutex_);
+
  private:
   void Lock(Mode target_mode, bool& may_prolong, bool ignore_time_quota)
       ABSL_LOCKS_EXCLUDED(mutex_);

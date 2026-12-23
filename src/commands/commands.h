@@ -57,7 +57,7 @@ const absl::flat_hash_set<absl::string_view> kCreateCmdPermissions{
 const absl::flat_hash_set<absl::string_view> kDropIndexCmdPermissions{
     kSearchCategory, kWriteCategory, kFastCategory};
 const absl::flat_hash_set<absl::string_view> kInternalUpdateCmdPermissions{
-    kAdminCategory, kSearchCategory, kWriteCategory, kFastCategory};
+    kAdminCategory, kDangerousCategory};
 const absl::flat_hash_set<absl::string_view> kSearchCmdPermissions{
     kSearchCategory, kReadCategory, kSlowCategory};
 const absl::flat_hash_set<absl::string_view> kInfoCmdPermissions{
@@ -67,7 +67,7 @@ const absl::flat_hash_set<absl::string_view> kListCmdPermissions{
 const absl::flat_hash_set<absl::string_view> kCursorCmdPermissions{
     kSearchCategory, kReadCategory, kSlowCategory};
 const absl::flat_hash_set<absl::string_view> kDebugCmdPermissions{
-    kSearchCategory, kSlowCategory, kAdminCategory, kDangerousCategory};
+    kSlowCategory, kAdminCategory, kDangerousCategory};
 
 inline absl::flat_hash_set<absl::string_view> PrefixACLPermissions(
     const absl::flat_hash_set<absl::string_view> &cmd_permissions,
@@ -124,8 +124,10 @@ absl::Status ExecuteCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
 //
 // Common stuff for FT.SEARCH and FT.AGGREGATE command
 //
-struct QueryCommand : public query::SearchParameters {
-  QueryCommand(int db_num) : query::SearchParameters(0, nullptr, db_num) {}
+struct QueryCommand : public query::SearchParameters,
+                      public query::BoundedContentCapable {
+  QueryCommand(int db_num)
+      : query::SearchParameters(0, cancel::Token(), db_num) {}
   //
   // Start of command. Thin wrapper around ExecuteCommand<QueryCommand> kept
   // for source-compat with FTSearchCmd / FTAggregateCmd call sites.
@@ -181,6 +183,16 @@ struct QueryCommand : public query::SearchParameters {
   // Releases the state that may only be released on the main thread.
   //
   void ReleaseMainThreadState();
+
+  // ----- BoundedContentCapable, for the commands that opt in -----
+
+  // The reply serializes results up to the end of the LIMIT window; the ones
+  // the offset skips must be valid too, to take up their places.
+  size_t ContentNeededEnd(const query::SearchResult &result) const override;
+  // Fans the command out again the way ExecuteCommand does, with content
+  // bounding disabled.
+  void RestartWithFullContent(
+      std::unique_ptr<query::SearchParameters> self) const override;
 
   std::optional<vmsdk::BlockedClient> blocked_client;
   // Set by WITHCURSOR.

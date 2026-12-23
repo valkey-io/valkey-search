@@ -9,7 +9,7 @@ latency and high QPS, capable of handling billions of vectors with over 99% reca
 support for hybrid / pure non vector workloads including Numeric, Tag, and Full-text searches.
 
 Valkey-Search allows users to create indexes and perform searches, incorporating complex filters.
-Users can index data using either **[Valkey Hash](hashes.md)** or **[Valkey-JSON](valkey-json.md)** data types.
+Users can index data using either **[Valkey Hash](https://valkey.io/topics/hashes/)** or **[Valkey-JSON](https://valkey.io/topics/valkey-json/)** data types.
 The vector queries support Approximate Nearest Neighbor (ANN) search with HNSW and exact matching using K-Nearest Neighbors (KNN).
 
 ## Use-Cases Where **Valkey-Search** Shines
@@ -65,6 +65,8 @@ Thus on reload a backfilling index must restart the backfill at the beginning. H
 ## Query Operations
 
 Query commands operate by blocking the client and sending the query to the background threads to locate a set of keys. Then the client is unblocked and control resumes on the main thread which can access the database to generate the final result. If a key is modified by another client while a query is in progress then that key may or may not be included in the query result. In no case will a key be returned which does not satisfy the query expression.
+
+When content processing revalidates a modified key for a KNN query, it recomputes the distance from the key's current vector. If that vector is missing or unusable, the key is removed from the result. This also applies when `RETURN` omits the vector field. Removing a key can leave fewer than K results because the search runs only once.
 
 By default, queries rank the matching keys by a relevance score. KNN queries without a text or tag filter rank keys by vector distance instead, and a `SORTBY` clause overrides both orders. See [Search - Scoring](search-scoring.md) for how scores are computed.
 

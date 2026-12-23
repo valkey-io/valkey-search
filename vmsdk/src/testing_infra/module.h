@@ -197,6 +197,7 @@ class MockValkeyModule {
   MOCK_METHOD(int, GetClusterInfo, (void *cli));
   MOCK_METHOD(const char *, GetMyShardID, ());
   MOCK_METHOD(int, GetContextFlags, (ValkeyModuleCtx * ctx));
+  MOCK_METHOD(int, AvoidReplicaTraffic, ());
   MOCK_METHOD(uint64_t, LoadUnsigned, (ValkeyModuleIO * io));
   MOCK_METHOD(int64_t, LoadSigned, (ValkeyModuleIO * io));
   MOCK_METHOD(double, LoadDouble, (ValkeyModuleIO * io));
@@ -484,8 +485,8 @@ class ReplyCapture {
 
 struct RegisteredKey {
   std::string key;
-  void *data;
-  ValkeyModuleType *module_type;
+  void *data{nullptr};
+  ValkeyModuleType *module_type{nullptr};
   bool operator==(const RegisteredKey &other) const {
     return key == other.key && data == other.data &&
            module_type == other.module_type;
@@ -1166,6 +1167,10 @@ inline int TestValkeyModule_GetContextFlags(ValkeyModuleCtx *ctx) {
   return kMockValkeyModule->GetContextFlags(ctx);
 }
 
+inline int TestValkeyModule_AvoidReplicaTraffic() {
+  return kMockValkeyModule->AvoidReplicaTraffic();
+}
+
 inline void TestValkeyModule_Yield(ValkeyModuleCtx *ctx, int flags,
                                    const char *busy_reply) {
   // No-op: in tests there is no server to yield to.
@@ -1709,6 +1714,7 @@ inline void TestValkeyModule_Init() {
   ValkeyModule_GetClusterInfo = &TestValkeyModule_GetClusterInfo;
   ValkeyModule_GetMyShardID = &TestValkeyModule_GetMyShardID;
   ValkeyModule_GetContextFlags = &TestValkeyModule_GetContextFlags;
+  ValkeyModule_AvoidReplicaTraffic = &TestValkeyModule_AvoidReplicaTraffic;
   ValkeyModule_Yield = &TestValkeyModule_Yield;
   ValkeyModule_LoadUnsigned = &TestValkeyModule_LoadUnsigned;
   ValkeyModule_LoadSigned = &TestValkeyModule_LoadSigned;
@@ -1839,7 +1845,8 @@ inline void TestValkeyModule_Init() {
         return ok_reply.get();
       });
   ON_CALL(*kMockValkeyModule, Milliseconds()).WillByDefault([]() -> long long {
-    static long long fake_time = 0;
+    // Atomic because tests may read the clock from several threads.
+    static std::atomic<long long> fake_time{0};
     return ++fake_time;
   });
   static absl::once_flag flag;

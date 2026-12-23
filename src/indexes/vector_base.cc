@@ -619,6 +619,15 @@ uint32_t VectorBase::GetMutationWeight() const {
   return options::GetMutationWeightVector().GetValue();
 }
 
+void VectorBase::MigrateSome(size_t n) {
+  absl::MutexLock lock(&key_to_metadata_mutex_);
+  if (tracked_metadata_by_key_.NeedsMigration()) {
+    tracked_metadata_by_key_.MigrateSome(n);
+  } else {
+    key_by_internal_id_.MigrateSome(n);
+  }
+}
+
 absl::StatusOr<std::pair<float, hnswlib::labeltype>>
 VectorBase::ComputeDistanceFromRecord(const InternedStringPtr &key,
                                       absl::string_view query,
@@ -659,9 +668,30 @@ absl::StatusOr<float> VectorBase::RecomputeDistance(
   return ComputeDistance(query, vector_record, query_magnitude);
 }
 
+absl::StatusOr<float> VectorBase::RecomputeDistance(
+    const AttributeDataType &data_type, const RecordsMap &records,
+    absl::string_view query) const {
+  auto it = records.find(attribute_identifier_);
+  if (it == records.end() || !it->second.value) {
+    return absl::NotFoundError("Missing vector attribute");
+  }
+  if (!data_type.AttributesProvidedAsString()) {
+    return RecomputeDistance(vmsdk::ToStringView(it->second.value.get()),
+                             query);
+  }
+  auto record = NormalizeStringAttribute(
+      vmsdk::RetainUniqueValkeyString(it->second.value.get()));
+  if (!record) {
+    return absl::InvalidArgumentError("Invalid vector array");
+  }
+  return RecomputeDistance(vmsdk::ToStringView(record.get()), query);
+}
+
 absl::StatusOr<float> VectorBase::RecomputeRangeDistance(
-    absl::string_view record, absl::string_view query) const {
-  VMSDK_ASSIGN_OR_RETURN(float distance, RecomputeDistance(record, query));
+    const AttributeDataType &data_type, const RecordsMap &records,
+    absl::string_view query) const {
+  VMSDK_ASSIGN_OR_RETURN(float distance,
+                         RecomputeDistance(data_type, records, query));
   return ClampCosineDistance(distance);
 }
 
@@ -761,7 +791,7 @@ RangeResult VectorBase::SearchRangeExhaustive(
   std::vector<Neighbor> &neighbors = result.neighbors;
   neighbors.reserve(std::min(kRangeReserve, max_results));
   for (const auto &[key, metadata] : tracked_metadata_by_key_) {
-    if (cancellation_token->IsCancelled()) {
+    if (cancellation_token.IsCancelled()) {
       break;
     }
     if (filter && !(*filter)(metadata.internal_id)) {

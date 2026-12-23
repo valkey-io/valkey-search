@@ -73,6 +73,7 @@ class Metrics {
     std::atomic<uint64_t> ft_internal_update_call_failures_cnt{0};
     std::atomic<uint64_t> process_internal_update_callback_failures_cnt{0};
     std::atomic<uint64_t> ft_internal_update_skipped_entries_cnt{0};
+    std::atomic<uint64_t> metadata_validation_failures_cnt{0};
     vmsdk::LatencySampler hnsw_vector_index_search_latency{
         absl::ToInt64Nanoseconds(absl::Nanoseconds(1)),
         absl::ToInt64Nanoseconds(absl::Seconds(1)), LATENCY_PRECISION};
@@ -95,6 +96,10 @@ class Metrics {
         0};
     std::atomic<uint64_t> coordinator_bytes_out{0};
     std::atomic<uint64_t> coordinator_bytes_in{0};
+    // Bounded content fan-out (query/fanout_content_bounding.h).
+    std::atomic<uint64_t> bounded_content_queries{0};
+    std::atomic<uint64_t> bounded_content_restarts{0};
+    std::atomic<uint64_t> bounded_content_restart_timeouts{0};
 
     // Global ingestion stats (counts across all indexes)
     std::atomic<uint64_t> ingest_hash_keys{0};

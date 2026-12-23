@@ -659,30 +659,22 @@ TEST_P(OnSwapDBCallbackTest, OnSwapDBCallback) {
   ValkeyModuleSwapDbInfo swap_db_info;
   swap_db_info.dbnum_first = test_case.swap_dbnum_first;
   swap_db_info.dbnum_second = test_case.swap_dbnum_second;
-  ValkeyModuleEvent eid;
+  ValkeyModuleEvent eid{};
   int32_t expected_dbnum = -1;
   if (test_case.index_schema_db_num == test_case.swap_dbnum_first) {
     expected_dbnum = test_case.swap_dbnum_second;
   } else if (test_case.index_schema_db_num == test_case.swap_dbnum_second) {
     expected_dbnum = test_case.swap_dbnum_first;
   }
-  if (test_case.is_backfill_in_progress) {
-    if (expected_dbnum == -1) {
-      EXPECT_CALL(
-          *kMockValkeyModule,
-          SelectDb(test_index_schema->backfill_job_.Get()->scan_ctx.get(),
-                   test_case.index_schema_db_num))
-          .Times(0);
-    } else {
-      EXPECT_CALL(
-          *kMockValkeyModule,
-          SelectDb(test_index_schema->backfill_job_.Get()->scan_ctx.get(),
-                   expected_dbnum))
-          .WillOnce(testing::Return(1));
-    }
-  } else {
+  if (!test_case.is_backfill_in_progress) {
     SchemaManager::Instance().OnServerCronCallback(nullptr, eid, 0, nullptr);
     EXPECT_FALSE(SchemaManager::Instance().IsIndexingInProgress());
+  }
+  if (test_case.is_backfill_in_progress && expected_dbnum != -1) {
+    EXPECT_CALL(*kMockValkeyModule, SelectDb(&fake_ctx_, expected_dbnum))
+        .WillOnce(testing::Return(VALKEYMODULE_OK));
+  } else {
+    EXPECT_CALL(*kMockValkeyModule, SelectDb(testing::_, testing::_)).Times(0);
   }
   if (test_case.index_schema_db_num == test_case.swap_dbnum_first ||
       test_case.index_schema_db_num == test_case.swap_dbnum_second) {
@@ -692,9 +684,9 @@ TEST_P(OnSwapDBCallbackTest, OnSwapDBCallback) {
   }
   SchemaManager::Instance().OnSwapDB(&swap_db_info);
 
-  EXPECT_EQ(test_index_schema->db_num_, expected_dbnum != -1
-                                            ? expected_dbnum
-                                            : test_case.index_schema_db_num);
+  EXPECT_EQ(test_index_schema->GetDBNum(), expected_dbnum != -1
+                                               ? expected_dbnum
+                                               : test_case.index_schema_db_num);
 }
 
 TEST_F(SchemaManagerTest, ReplicaRejectsEntryWhoseIdDoesNotMatchItsSchema) {

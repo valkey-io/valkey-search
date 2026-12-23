@@ -10,11 +10,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/no_destructor.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
@@ -54,6 +56,9 @@ constexpr float kMetadataBroadcastJitterRatio = 0.5;
 CONTROLLED_BOOLEAN(PauseHandleClusterMessage, false);
 // Makes every metadata entry that would be validated fail validation.
 CONTROLLED_BOOLEAN(ForceMetadataValidationFailure, false);
+// Lets a test tell a peer caught up by a consistency check apart from one
+// caught up by the periodic broadcast.
+CONTROLLED_BOOLEAN(SkipPeriodicMetadataBroadcast, false);
 
 void DelayedClusterMessageTimerCallback(ValkeyModuleCtx *ctx, void *data) {
   auto *params = static_cast<
@@ -425,6 +430,39 @@ void MetadataManager::HandleClusterMessage(ValkeyModuleCtx *ctx,
 void MetadataManager::HandleBroadcastedMetadata(
     ValkeyModuleCtx *ctx, const char *sender_id,
     std::unique_ptr<GlobalMetadataVersionHeader> header) {
+  // sender_id isn't NULL terminated, so we copy to a std::string to make sure
+  // it is properly NULL terminated
+  FetchIfNewer(ctx, std::string(sender_id, VALKEYMODULE_NODE_ID_LEN), *header,
+               /*skip_if_fetched=*/false);
+}
+
+void MetadataManager::AddSenderVersion(InfoIndexPartitionRequest &request) {
+  const char *my_id = ValkeyModule_GetMyClusterID();
+  if (my_id == nullptr) {
+    return;
+  }
+  request.set_sender_node_id(std::string(my_id, VALKEYMODULE_NODE_ID_LEN));
+  *request.mutable_sender_version_header() = metadata_.Get().version_header();
+}
+
+void MetadataManager::HandleSenderVersion(
+    const InfoIndexPartitionRequest &request) {
+  // Tests that hold back broadcasts expect this node to stay stale too.
+  if (!request.has_sender_version_header() ||
+      request.sender_node_id().size() != VALKEYMODULE_NODE_ID_LEN ||
+      PauseHandleClusterMessage.GetValue()) {
+    return;
+  }
+  // The check resends the same header every round; FetchIfNewer decides when
+  // to fetch it again.
+  FetchIfNewer(detached_ctx_.get(), request.sender_node_id(),
+               request.sender_version_header(), /*skip_if_fetched=*/true);
+}
+
+void MetadataManager::FetchIfNewer(ValkeyModuleCtx *ctx,
+                                   const std::string &sender_id,
+                                   const GlobalMetadataVersionHeader &header,
+                                   bool skip_if_fetched) {
   if (is_loading_.Get()) {
     VMSDK_LOG_EVERY_N_SEC(WARNING, ctx, 10)
         << "Ignoring incoming metadata message due to loading...";
@@ -436,12 +474,11 @@ void MetadataManager::HandleBroadcastedMetadata(
     return;  // This is a replica, ignore the broadcast
   }
 
-  if (header->top_level_min_version() > kModuleVersion.ToInt()) {
+  if (header.top_level_min_version() > kModuleVersion.ToInt()) {
     VMSDK_LOG_EVERY_N_SEC(WARNING, ctx, 10)
-        << "Ignoring incoming metadata message from "
-        << std::string(sender_id, VALKEYMODULE_NODE_ID_LEN)
+        << "Ignoring incoming metadata message from " << sender_id
         << " due to minimum version requirement of "
-        << header->top_level_min_version() << ", current version is "
+        << header.top_level_min_version() << ", current version is "
         << kModuleVersion.ToString();
     return;
   }
@@ -449,60 +486,122 @@ void MetadataManager::HandleBroadcastedMetadata(
   auto top_level_version = metadata.version_header().top_level_version();
   auto top_level_fingerprint =
       metadata.version_header().top_level_fingerprint();
-  if (header->top_level_version() < top_level_version) {
+  if (header.top_level_version() < top_level_version) {
     return;
   }
-  std::string sender_id_str(sender_id, VALKEYMODULE_NODE_ID_LEN);
-  if (header->top_level_version() == top_level_version) {
-    if (header->top_level_fingerprint() == top_level_fingerprint) {
+  std::optional<std::string> sender_address;
+  auto resolve_sender_address = [&]() {
+    if (sender_address) {
+      return true;
+    }
+    char node_ip[VALKEYMODULE_NODE_ID_LEN];
+    int node_port;
+    if (ValkeyModule_GetClusterNodeInfo(ctx, sender_id.c_str(), node_ip,
+                                        nullptr, &node_port,
+                                        nullptr) != VALKEYMODULE_OK) {
+      VMSDK_LOG_EVERY_N_SEC(WARNING, ctx, 1)
+          << "Failed to get cluster node info for node " << sender_id
+          << " with version " << header.top_level_version() << ", fingerprint "
+          << header.top_level_fingerprint();
+      return false;
+    }
+    sender_address =
+        FormatAddressWithPort(node_ip, GetCoordinatorPort(node_port));
+    return true;
+  };
+  auto &sender_fetches = sender_fetches_.Get();
+  auto fetch_it = sender_fetches.find(sender_id);
+  SenderFetch fetch{.version = header.top_level_version(),
+                    .fingerprint = header.top_level_fingerprint()};
+  if (fetch_it != sender_fetches.end()) {
+    const SenderFetch &last = fetch_it->second;
+    if (last.in_flight && last.SameHeader(fetch)) {
+      if (!resolve_sender_address() || *sender_address == last.address) {
+        return;
+      }
+    } else if (skip_if_fetched && last.version > fetch.version) {
+      // A slow check round can carry a header older than one already
+      // fetched.
+      return;
+    } else if (skip_if_fetched && last.SameHeader(fetch)) {
+      // A check resends its header every round. Fetch it again only after a
+      // pause that kept it from being applied, or a few failures in a row.
+      if (last.deferred) {
+        if (ValkeyModule_AvoidReplicaTraffic()) {
+          return;
+        }
+      } else if (last.failures == 0 ||
+                 last.failures >= kMaxCheckFetchFailures) {
+        return;
+      }
+      fetch.failures = last.failures;
+    }
+  }
+  if (header.top_level_version() == top_level_version) {
+    if (header.top_level_fingerprint() == top_level_fingerprint) {
       return;
     }
     VMSDK_LOG_EVERY_N_SEC(WARNING, ctx, 1)
-        << "Got conflicting contents from " << sender_id_str << " for version "
+        << "Got conflicting contents from " << sender_id << " for version "
         << top_level_version
         << ": have "
            "fingerprint "
         << top_level_fingerprint << ", got fingerprint "
-        << header->top_level_fingerprint()
+        << header.top_level_fingerprint()
         << ". Retrieving full "
            "GlobalMetadata.";
   } else {
     VMSDK_LOG_EVERY_N_SEC(NOTICE, ctx, 1)
-        << "Got newer version from " << sender_id_str << ": have "
-        << top_level_version << ", got " << header->top_level_version()
+        << "Got newer version from " << sender_id << ": have "
+        << top_level_version << ", got " << header.top_level_version()
         << ". Retrieving full GlobalMetadata.";
   }
-  // sender_id isn't NULL terminated, so we copy to a std::string to make sure
-  // it is properly NULL terminated
-  char node_ip[VALKEYMODULE_NODE_ID_LEN];
-  int node_port;
-  if (ValkeyModule_GetClusterNodeInfo(ctx, sender_id_str.c_str(), node_ip,
-                                      nullptr, &node_port,
-                                      nullptr) != VALKEYMODULE_OK) {
-    VMSDK_LOG_EVERY_N_SEC(WARNING, ctx, 1)
-        << "Failed to get cluster node info for node " << sender_id
-        << " broadcasting "
-           "version "
-        << header->top_level_version() << ", fingerprint "
-        << header->top_level_fingerprint();
+  if (!resolve_sender_address()) {
     return;
   }
-  std::string address =
-      FormatAddressWithPort(node_ip, GetCoordinatorPort(node_port));
+  std::string address = *sender_address;
+  // Recorded before the fetch starts, so a callback that runs early still
+  // finds it.
+  fetch.in_flight = true;
+  fetch.attempt = ++last_fetch_attempt_.Get();
+  fetch.address = address;
+  sender_fetches[sender_id] = fetch;
   auto client = client_pool_.GetClient(address);
   // Capturing "this" should be okay since SchemaManager is program-scoped.
-  client->GetGlobalMetadata(
-      [address, this](grpc::Status s, GetGlobalMetadataResponse &response) {
-        if (!s.ok()) {
-          VMSDK_LOG_EVERY_N_SEC(WARNING, detached_ctx_.get(), 1)
-              << "Failed to get GlobalMetadata from " << address
-              << ", Error code: " << s.error_code();
-          return;
+  client->GetGlobalMetadata([address, this, sender_id, attempt = fetch.attempt](
+                                grpc::Status s,
+                                GetGlobalMetadataResponse &response) mutable {
+    if (!s.ok()) {
+      VMSDK_LOG_EVERY_N_SEC(WARNING, detached_ctx_.get(), 1)
+          << "Failed to get GlobalMetadata from " << address
+          << ", Error code: " << s.error_code();
+      vmsdk::RunByMain([this, sender_id, attempt]() {
+        auto &sender_fetches = sender_fetches_.Get();
+        auto it = sender_fetches.find(sender_id);
+        if (it != sender_fetches.end() && it->second.attempt == attempt) {
+          it->second.in_flight = false;
+          ++it->second.failures;
         }
-        vmsdk::RunByMain([ctx = detached_ctx_.get(),
-                          schema = std::unique_ptr<GlobalMetadata>(
-                              response.release_metadata()),
-                          address = std::move(address)] {
+      });
+      return;
+    }
+    vmsdk::RunByMain(
+        [this, ctx = detached_ctx_.get(),
+         schema = std::unique_ptr<GlobalMetadata>(response.release_metadata()),
+         address = std::move(address), sender_id = std::move(sender_id),
+         attempt]() mutable {
+          // Kept even if applying fails below, so a check that resends this
+          // header doesn't fetch it again every round.
+          bool deferred = false;
+          absl::Cleanup done = [this, &sender_id, attempt, &deferred] {
+            auto &sender_fetches = sender_fetches_.Get();
+            auto it = sender_fetches.find(sender_id);
+            if (it != sender_fetches.end() && it->second.attempt == attempt) {
+              it->second.in_flight = false;
+              it->second.failures = 0;
+              it->second.deferred = deferred;
+            }
+          };
           // The node may have been demoted after accepting the broadcast but
           // before the asynchronous metadata fetch completed. Recheck the
           // role on the main thread immediately before applying the update.
@@ -515,11 +614,13 @@ void MetadataManager::HandleBroadcastedMetadata(
           // Reconciliation replicates FT.INTERNAL_UPDATE, which the server
           // refuses or asserts on while writes are paused (CLIENT PAUSE,
           // SHUTDOWN waiting for replicas, failover, slot migration). The
-          // version is not stored, so the next metadata broadcast retries.
+          // version is not stored; the next broadcast, or a check round
+          // after the pause, retries.
           if (ValkeyModule_AvoidReplicaTraffic()) {
             VMSDK_LOG_EVERY_N_SEC(NOTICE, ctx, 1)
                 << "Deferring metadata reconciliation because writes are "
                    "paused";
+            deferred = true;
             return;
           }
           VMSDK_LOG_EVERY_N_SEC(DEBUG, ctx, 1)
@@ -543,7 +644,7 @@ void MetadataManager::HandleBroadcastedMetadata(
               << "Successfully reconciled schemas! New GlobalMetadata: "
               << metadata_manager.GetGlobalMetadata()->DebugString();
         });
-      });
+  });
 }
 
 absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
@@ -774,6 +875,9 @@ void MetadataManagerSendMetadataBroadcast(ValkeyModuleCtx *ctx, void *data) {
                            GetIntervalWithJitter(kMetadataBroadcastIntervalMs,
                                                  kMetadataBroadcastJitterRatio),
                            &MetadataManagerSendMetadataBroadcast, nullptr);
+  if (SkipPeriodicMetadataBroadcast.GetValue()) {
+    return;
+  }
   MetadataManager::Instance().BroadcastMetadata(ctx);
 }
 
@@ -797,6 +901,9 @@ void MetadataManager::OnServerCronCallback(
 }
 
 void MetadataManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
+  // Loading replaces this node's metadata, so a header fetched before may be
+  // needed again.
+  sender_fetches_.Get().clear();
   // Only on loading ended do we apply the staged changes.
   if (staging_metadata_due_to_repl_load_.Get()) {
     VMSDK_LOG(NOTICE, ctx)

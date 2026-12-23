@@ -9,6 +9,7 @@
 #include "absl/strings/string_view.h"
 #include "src/acl.h"
 #include "src/commands/commands.h"
+#include "src/coordinator/metadata_manager.h"
 #include "src/query/fanout_operation_base.h"
 #include "src/schema_manager.h"
 #include "src/valkey_search.h"
@@ -35,7 +36,17 @@ class DropConsistencyCheckFanoutOperation
             vmsdk::cluster_map::FanoutTargetMode::kAll>(false, false),
         db_num_(db_num),
         index_name_(index_name),
-        timeout_ms_(timeout_ms){};
+        timeout_ms_(timeout_ms) {
+    request_.set_db_num(db_num_);
+    request_.set_index_name(index_name_);
+    *request_.mutable_index_fingerprint_version() =
+        expected_fingerprint_version_;
+    // Built once here, on the main thread: retry rounds can run on gRPC
+    // threads, where the metadata can't be read.
+    if (coordinator::MetadataManager::IsInitialized()) {
+      coordinator::MetadataManager::Instance().AddSenderVersion(request_);
+    }
+  };
 
   std::vector<vmsdk::cluster_map::NodeInfo> GetTargets() const override {
     return ValkeySearch::Instance().GetClusterMap()->GetTargets(
@@ -46,11 +57,7 @@ class DropConsistencyCheckFanoutOperation
 
   coordinator::InfoIndexPartitionRequest GenerateRequest(
       const vmsdk::cluster_map::NodeInfo &) override {
-    coordinator::InfoIndexPartitionRequest req;
-    req.set_db_num(db_num_);
-    req.set_index_name(index_name_);
-    *req.mutable_index_fingerprint_version() = expected_fingerprint_version_;
-    return req;
+    return request_;
   }
 
   void OnResponse(
@@ -102,6 +109,7 @@ class DropConsistencyCheckFanoutOperation
   std::string index_name_;
   unsigned timeout_ms_;
   coordinator::IndexFingerprintVersion expected_fingerprint_version_;
+  coordinator::InfoIndexPartitionRequest request_;
 };
 
 absl::Status FTDropIndexCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,

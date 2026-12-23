@@ -125,6 +125,39 @@ class ValkeyServerUnderTest:
             return False
 
 
+_PATH_CONF_KEYS = {
+    "dir",
+    "cluster-config-file",
+    "logfile",
+    "dbfilename",
+    "appendfilename",
+    "appenddirname",
+    "unixsocket",
+    "aclfile",
+    "pidfile",
+}
+
+
+def _quote_valkey_conf_arg(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+# Raise the core-dump soft limit only in the launched child, never in the
+# pytest worker. Fall back to the hard limit when it is finite. The executable
+# and config path are passed as separate arguments, not interpolated.
+_CORE_DUMP_LAUNCHER = (
+    'ulimit -c unlimited 2>/dev/null || ulimit -c "$(ulimit -H -c)" 2>/dev/null;'
+    ' exec "$0" "$@"'
+)
+
+
 def start_valkey_process(
     valkey_server_path: str,
     port: int,
@@ -137,7 +170,7 @@ def start_valkey_process(
     conf_path = os.path.join(directory, f"valkey_{port}.conf")
     with open(conf_path, "w") as f:
         f.write(f"port {port}\n")
-        f.write(f"dir {directory}\n")
+        f.write(f"dir {_quote_valkey_conf_arg(directory)}\n")
         if password:
             f.write(f"requirepass {password}\n")
         if "save" not in args:
@@ -147,8 +180,13 @@ def start_valkey_process(
             # final RDB on graceful shutdown/restart (e.g. DEBUG RESTART).
             f.write("save 99999999 1\n")
         for k, v in args.items():
-            f.write(f"{k} {v}\n")
-        f.write(f"loadmodule {os.environ['VALKEY_JSON_PATH']}\n")
+            formatted_v = (
+                _quote_valkey_conf_arg(str(v)) if k in _PATH_CONF_KEYS else v
+            )
+            f.write(f"{k} {formatted_v}\n")
+        f.write(
+            f"loadmodule {_quote_valkey_conf_arg(os.environ['VALKEY_JSON_PATH'])}\n"
+        )
         for k, v in modules.items():
             mod_args = v
             # Under sanitizers (ASan/TSan), cap reader and writer thread pools to 4 to avoid
@@ -166,13 +204,17 @@ def start_valkey_process(
                     and "search.writer-threads" not in args
                 ):
                     mod_args = f"{mod_args} --writer-threads 4".strip()
-            f.write(f"loadmodule {k} {mod_args}\n")
+            mod_line = f"loadmodule {_quote_valkey_conf_arg(k)}"
+            if mod_args:
+                mod_line += f" {mod_args}"
+            f.write(mod_line + "\n")
 
-    command = f"ulimit -c unlimited && exec {valkey_server_path} {conf_path}"
     logging.info("Starting valkey process with config: %s", conf_path)
 
     process = subprocess.Popen(
-        command, shell=True, stdout=stdout_file, stderr=stdout_file
+        ["/bin/sh", "-c", _CORE_DUMP_LAUNCHER, valkey_server_path, conf_path],
+        stdout=stdout_file,
+        stderr=stdout_file,
     )
 
     connected = False

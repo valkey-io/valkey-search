@@ -38,11 +38,6 @@ namespace coordinator {
 class ObjName;
 }
 
-namespace options {
-/// Return the dev flag that skips validation of index schema metadata.
-vmsdk::config::Boolean &GetSkipIndexSchemaValidation();
-}  // namespace options
-
 constexpr absl::string_view kSchemaManagerMetadataTypeName{"vs_index_schema"};
 // Enum for attribute metrics
 enum class AttributeType : std::uint8_t { ALL, TEXT, TAG, NUMERIC, VECTOR };

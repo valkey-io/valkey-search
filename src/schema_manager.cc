@@ -48,6 +48,7 @@
 #include "src/rdb_serialization.h"
 #include "src/utils/proto_validation.h"
 #include "src/valkey_search.h"
+#include "src/valkey_search_options.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/managed_pointers.h"
@@ -95,17 +96,6 @@ static auto backfill_batch_size =
 
 vmsdk::config::Number &GetBackfillBatchSize() {
   return dynamic_cast<vmsdk::config::Number &>(*backfill_batch_size);
-}
-
-/// Register the "--skip-index-schema-validation" dev flag. Accepts index
-/// schema metadata from outside the module without validating it.
-static auto skip_index_schema_validation =
-    vmsdk::config::BooleanBuilder("skip-index-schema-validation", false)
-        .Dev()
-        .Build();
-
-vmsdk::config::Boolean &GetSkipIndexSchemaValidation() {
-  return dynamic_cast<vmsdk::config::Boolean &>(*skip_index_schema_validation);
 }
 
 }  // namespace options

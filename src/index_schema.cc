@@ -105,6 +105,10 @@ static auto config_rdb_validate_on_write =
 // is copied during the load, which can roughly double peak vector memory.
 static auto config_rdb_write_v3 =
     vmsdk::config::BooleanBuilder("rdb-write-v3", true).Dev().Build();
+static auto config_skip_index_schema_validation =
+    vmsdk::config::BooleanBuilder("skip-index-schema-validation", false)
+        .Dev()
+        .Build();
 
 namespace options {
 const vmsdk::config::Boolean &GetRdbWriteV2() {
@@ -113,6 +117,11 @@ const vmsdk::config::Boolean &GetRdbWriteV2() {
 
 const vmsdk::config::Boolean &GetRdbReadV2() {
   return dynamic_cast<const vmsdk::config::Boolean &>(*config_rdb_read_v2);
+}
+
+vmsdk::config::Boolean &GetSkipIndexSchemaValidation() {
+  return dynamic_cast<vmsdk::config::Boolean &>(
+      *config_skip_index_schema_validation);
 }
 }  // namespace options
 
@@ -2037,6 +2046,10 @@ namespace {
 // before 1.3 ran alongside writer threads.
 absl::Status VerifySavedAttribute(const data_model::IndexSchema &schema,
                                   const data_model::Attribute &saved) {
+  // SchemaManager logs the bypass once for the schema.
+  if (options::GetSkipIndexSchemaValidation().GetValue()) {
+    return absl::OkStatus();
+  }
   auto it = absl::c_find_if(schema.attributes(), [&](const auto &attribute) {
     return attribute.alias() == saved.alias();
   });

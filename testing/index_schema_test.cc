@@ -1384,7 +1384,7 @@ TEST_F(IndexSchemaRDBTest, LoadRejectsSavedAttributeThatDiffersFromSchema) {
     VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb));
   };
   // Save everything before the expectation below, which the saves would miss.
-  constexpr int kLoads = 4;
+  constexpr int kLoads = 5;
   FakeSafeRDB rdbs[kLoads];
   for (auto &rdb : rdbs) {
     save(rdb);
@@ -1439,6 +1439,17 @@ TEST_F(IndexSchemaRDBTest, LoadRejectsSavedAttributeThatDiffersFromSchema) {
   status = load([](auto &schema) { schema.clear_attributes(); });
   EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
   EXPECT_THAT(status.message(), testing::HasSubstr("Attribute.alias"));
+
+  // The fixture turns on debug mode, which setting a dev config needs.
+  auto &skip = options::GetSkipIndexSchemaValidation();
+  VMSDK_EXPECT_OK(skip.SetValue(true));
+  VMSDK_EXPECT_OK(load([&](auto &schema) {
+    attribute(schema, "tag_attribute")
+        .mutable_index()
+        ->mutable_tag_index()
+        ->set_separator(";");
+  }));
+  VMSDK_EXPECT_OK(skip.SetValue(false));
 }
 
 TEST_F(IndexSchemaRDBTest, SaveAndLoadSingleSlotNumber) {

@@ -92,22 +92,18 @@ class ThreadPool {
     void MarkJoinable() { joinable_flag.store(true); }
 
     absl::StatusOr<double> GetThreadCPUPercentage() {
-      if (!thread_monitor_) {
-        return absl::UnavailableError("Thread monitor not initialized");
-      }
-      return thread_monitor_->GetThreadCPUPercentage();
+      return thread_monitor_.GetThreadCPUPercentage();
     }
 
-    void InitThreadMonitor() {
-      thread_monitor_ = std::make_unique<ThreadMonitor>(thread_id);
-    }
+    /// Called by the worker itself; does not allocate.
+    void InitThreadMonitor() { thread_monitor_.Init(); }
 
     /// Written by the worker itself, not by pthread_create; see
     /// RunWorkerThread in thread_pool.cc.
     pthread_t thread_id = 0;
     std::atomic_bool shutdown_flag = false;
     std::atomic_bool joinable_flag = false;
-    std::unique_ptr<vmsdk::ThreadMonitor> thread_monitor_;
+    vmsdk::ThreadMonitor thread_monitor_;
     /// Set at thread creation; used for hung-thread diagnostics in JoinWorkers.
     std::string name;
   };
@@ -205,6 +201,23 @@ class ThreadPool {
   FRIEND_TEST(ThreadPoolTest, RepeatedResizeWhileSuspended);
   FRIEND_TEST(ThreadPoolTest, ResizeDownWithQueuedTasks);
 };
+
+// Schedules `task` on `pool`; returns it (not destroyed) if refused.
+template <typename Task>
+std::optional<Task> ScheduleOrReturn(ThreadPool& pool, Task task,
+                                     ThreadPool::Priority priority) {
+  auto holder = std::make_shared<std::optional<Task>>(std::move(task));
+  if (pool.Schedule(
+          [holder]() {
+            Task task = std::move(**holder);
+            holder->reset();
+            task();
+          },
+          priority)) {
+    return std::nullopt;
+  }
+  return std::move(*holder);
+}
 
 }  // namespace vmsdk
 #endif  // VMSDK_SRC_THREAD_POOL_H_

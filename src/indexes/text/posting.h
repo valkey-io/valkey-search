@@ -124,7 +124,8 @@ struct Postings {
   // Defrag this contents of this object. Returns the updated "this" pointer.
   Postings* Defrag();
 
-  // Get a Key iterator.
+  // Get a Key iterator. It points into this object's key map, so this
+  // Postings must stay alive and unmodified while the iterator is in use.
   KeyIterator GetKeyIterator() const;
 
   // The Key Iterator
@@ -162,7 +163,8 @@ struct Postings {
     friend struct Postings;
 
     // Iterator state - pointer to key_to_positions map
-    const absl::btree_map<Key, PostingValue, InternedStringPtrLess>* key_map_;
+    const absl::btree_map<Key, PostingValue, InternedStringPtrLess>* key_map_ =
+        nullptr;
     absl::btree_map<Key, PostingValue, InternedStringPtrLess>::const_iterator
         current_;
     absl::btree_map<Key, PostingValue, InternedStringPtrLess>::const_iterator

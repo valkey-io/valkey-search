@@ -28,6 +28,9 @@ jobs:
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: write
 
     steps:
     # Checkout the code from the repository
@@ -72,6 +75,13 @@ jobs:
       with:
         path: .ccache
         key: ccache-integration-plain-${{ runner.arch }}-${{ github.sha }}
+
+    - name: Prune superseded ccache
+      if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: ci/prune_ccache.sh ccache-integration-plain-${{ runner.arch }}-
 
     - name: Update Test Results Permissions
       if: always()

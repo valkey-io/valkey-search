@@ -36,6 +36,7 @@
 #include "src/valkey_search_options.h"
 #include "third_party/hnswlib/hnswlib.h"
 #include "vmsdk/src/managed_pointers.h"
+#include "vmsdk/src/sharded_atomic.h"
 #include "vmsdk/src/thread_pool.h"
 
 namespace valkey_search::query {
@@ -58,6 +59,24 @@ struct SortByParameter {
   std::string field;
   SortOrder order{SortOrder::kAscending};
 };
+
+// HASH files the SORTBY value under the hash field, since the alias may be
+// another attribute's field; JSON under the alias, as a whole record shows it.
+// Gotcha: a JSON path without `$` equal to the alias then shows it in RETURN.
+struct SortByKey {
+  SortByKey(const IndexSchema &schema, absl::string_view sortby_alias);
+
+  std::string lookup_key;
+
+  RecordsMap::const_iterator Find(const RecordsMap &contents) const {
+    return contents.find(lookup_key);
+  }
+};
+
+// Copies a row's SORTBY value from the alias to lookup_key, for rows from a
+// shard that predates sortby_keyed_by_lookup_key.
+void RefileAliasSortByValue(RecordsMap &contents, absl::string_view lookup_key,
+                            absl::string_view alias);
 
 constexpr int64_t kTimeoutMS{50000};
 constexpr size_t kMaxTimeoutMs{60000};
@@ -121,6 +140,31 @@ inline std::ostream &operator<<(std::ostream &os, const ReturnAttribute &r) {
 struct SearchParameters;
 struct SerializationRange;
 
+// The two orders results are ranked in: by relevance, highest score first, or
+// by distance, nearest first. Ties go by key ascending, so a sort by either is
+// total and deterministic. (The cluster merge's KNN cut is a heap that keeps
+// the first of equally distant results to arrive, so an exact tie at a
+// shard's content limit can cost a bounded query its restart -- never its
+// result.) Function objects, so sorts inline them.
+struct RanksBeforeByRelevance {
+  bool operator()(const indexes::Neighbor &a,
+                  const indexes::Neighbor &b) const {
+    if (a.score != b.score) {
+      return a.score > b.score;
+    }
+    return a.external_id->Str() < b.external_id->Str();
+  }
+};
+struct RanksBeforeByDistance {
+  bool operator()(const indexes::Neighbor &a,
+                  const indexes::Neighbor &b) const {
+    if (a.distance != b.distance) {
+      return a.distance < b.distance;
+    }
+    return a.external_id->Str() < b.external_id->Str();
+  }
+};
+
 //
 // The output of the query pipeline
 //
@@ -146,6 +190,10 @@ struct SearchResult {
   SerializationRange GetSerializationRange(
       const SearchParameters &parameters,
       std::optional<size_t> override_size = std::nullopt) const;
+  // Drops the neighbors before the LIMIT offset, as construction does when
+  // asked to trim it; for a result kept whole to be inspected first. No-op
+  // once applied.
+  void ApplyOffset(const SearchParameters &parameters);
 
   SearchResult();
 
@@ -220,6 +268,23 @@ class SearchParametersInFlightGuard {
 };
 }  // namespace detail
 
+// Implemented by a command whose cluster fan-out may bound per-shard content
+// (valkey-search#1324): each shard then sends content for only its first E_i
+// results, and the command is re-run once with full content when the merged
+// results it needs are not all covered (query/fanout_content_bounding.h).
+class BoundedContentCapable {
+ public:
+  virtual ~BoundedContentCapable() = default;
+  // How many of `result`'s merged, ranked neighbors, from the first, must
+  // carry content for the reply.
+  virtual size_t ContentNeededEnd(const SearchResult &result) const = 0;
+  // Re-runs `self`'s fan-out, on the main thread, with full content from
+  // every shard, the current cluster topology and the time left, and
+  // completes it as usual. Never bounds content again.
+  virtual void RestartWithFullContent(
+      std::unique_ptr<SearchParameters> self) const = 0;
+};
+
 struct SearchParameters {
   mutable cancel::Token cancellation_token;
   virtual ~SearchParameters() = default;
@@ -241,6 +306,35 @@ struct SearchParameters {
   std::optional<absl::flat_hash_set<std::string>> inkeys;
   uint64_t timeout_ms{0};
   bool no_content{false};
+  // True when the caller asked for the whole record, alongside whatever
+  // `return_attributes` names:
+  //
+  //   all_content  return_attributes   fetched
+  //   -----------  -----------------   -------------------------------------
+  //   false        empty               nothing   (NOCONTENT, RETURN 0, LOAD 0)
+  //   false        list                just that list
+  //   true         empty               the whole record   (LOAD *)
+  //   true         list                the whole record *and* that list
+  //
+  // The last row is why this is a flag rather than "the list is empty". The
+  // two key types spell a whole-record fetch differently: a HASH fetch asks
+  // for no identifier in particular and the scan keeps every field, while a
+  // JSON fetch must name the root `$` explicitly. So on JSON the root can sit
+  // in the identifier list next to the named paths a pipeline stage needs,
+  // and both are fetched together; on HASH the named list is redundant.
+  //
+  // FT.AGGREGATE sets this from `LOAD *`. FT.SEARCH derives it in
+  // PostParseQueryString, where a bare search means the whole record.
+  bool all_content{false};
+  // Set on deserialized fanout requests when the originating command's
+  // derived parameters require content processing despite no_content.
+  bool force_content_processing{false};
+  // False when the coordinator predates accepts_sortby_lookup_key.
+  bool sortby_by_lookup_key{true};
+  // Bounded content fan-out, shard side: when set, results are still ranked
+  // and returned up to the limit, but content is resolved only for the first
+  // `content_limit` of them. See query/fanout_content_bounding.h.
+  std::optional<uint64_t> content_limit;
   FilterParseResults filter_parse_results;
   // True when the filter tree contains a (single) VectorRangePredicate. In the
   // single-VR model the matched distance is carried in Neighbor::distance;
@@ -254,13 +348,17 @@ struct SearchParameters {
   indexes::scoring::ScorerType scorer{static_cast<indexes::scoring::ScorerType>(
       options::GetDefaultScorer().GetValue())};
   coordinator::IndexFingerprintVersion index_fingerprint_version;
-  uint64_t slot_fingerprint;
+  uint64_t slot_fingerprint{0};
   SearchResult search_result;
+  // CPU time metric charged by ResolveContent; null for local searches.
+  vmsdk::ShardedAtomic<uint64_t> *content_resolution_cpu_time_usec{nullptr};
   struct ParseTimeVariables {
     // Members of this struct are only valid during the parsing of
     // VectorSearchParameters on the mainthread. They get cleared
     // at the end of the parse to ensure no dangling pointers.
     absl::string_view query_string;
+    // The filter (non-vector) portion of query_string.
+    absl::string_view filter_expression;
     absl::string_view score_as_string;
     absl::string_view query_vector_string;
     absl::string_view k_string;
@@ -276,6 +374,7 @@ struct SearchParameters {
         params;
     void ClearAtEndOfParse() {
       query_string = absl::string_view();
+      filter_expression = absl::string_view();
       score_as_string = absl::string_view();
       query_vector_string = absl::string_view();
       k_string = absl::string_view();
@@ -302,15 +401,26 @@ struct SearchParameters {
     return sortby_parameter.has_value() || inkeys.has_value();
   }
 
+  // Non-null for a command whose cluster fan-out may bound per-shard content.
+  // Opt-in: commands that post-process the full candidate set keep the
+  // default.
+  virtual const BoundedContentCapable *bounded_content() const {
+    return nullptr;
+  }
+
   // True when the search needs no post-search processing: a NOCONTENT reply
   // where nothing (e.g. SORTBY) requires loading and reordering the full result
   // set first. When true, the query can complete on the background thread and
   // skip content loading.
   virtual bool NoProcessingRequired() const {
-    return no_content && !sortby_parameter.has_value();
+    return !force_content_processing && no_content &&
+           !sortby_parameter.has_value();
   }
 
   virtual absl::Status PreParseQueryString();
+  // Parses filter_expression into filter_parse_results; may run again once a
+  // command has read VERBATIM / INORDER / SLOP.
+  absl::Status ParseFilter();
   virtual absl::Status PostParseQueryString();
   // Virtual so specialized parameter types (e.g. FT.HYBRID's fused-result
   // resolver) can force a particular content-processing mode.
@@ -326,6 +436,8 @@ struct SearchParameters {
   // Note form the parameter, that ownership is specifically passed back to the
   // caller. Paranoid implementations of these functions could start with
   // the code: CHECK(this == self.get());
+  //
+  // Before handing `self` to another thread, release main-only state.
   //
   virtual void QueryCompleteBackground(
       std::unique_ptr<SearchParameters> self) = 0;
@@ -345,7 +457,9 @@ struct SearchParameters {
 
   SearchParameters() = default;
   SearchParameters(uint64_t timeout_ms, cancel::Token token, uint32_t db_num)
-      : timeout_ms(timeout_ms), cancellation_token(token), db_num_(db_num) {}
+      : timeout_ms(timeout_ms),
+        cancellation_token(std::move(token)),
+        db_num_(db_num) {}
 
   SearchParameters(SearchParameters &&) = default;
 
@@ -400,7 +514,9 @@ class Predicate;
 size_t EvaluateFilterAsPrimary(
     const SearchParameters &parameters, const Predicate *predicate,
     std::queue<std::unique_ptr<indexes::EntriesFetcherBase>> &entries_fetchers,
-    bool negate, float or_weight_multiplier = 1.0f);
+    bool negate, float or_weight_multiplier = 1.0f, bool *truncated = nullptr,
+    size_t range_probe_limit = SIZE_MAX)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex());
 
 // Defined in the header to support testing
 absl::StatusOr<std::vector<indexes::Neighbor>> PerformVectorSearch(
@@ -409,10 +525,12 @@ absl::StatusOr<std::vector<indexes::Neighbor>> PerformVectorSearch(
 
 // Vector Range query (no KNN): returns the keys matching the filter, with the
 // VR distance in Neighbor::distance, in key order. A query that is only the VR
-// predicate is answered by VectorBase::SearchRange; a compound one evaluates
-// the full predicate tree per fetched key.
+// predicate and has no INKEYS delegates to VectorBase::SearchRange. INKEYS is
+// evaluated directly as the complete candidate set; other compound queries
+// evaluate the full predicate tree per fetched key.
 absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
-    const SearchParameters &parameters, QueryContext &query_ctx);
+    const SearchParameters &parameters, QueryContext &query_ctx)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex());
 
 std::priority_queue<std::pair<float, hnswlib::labeltype>>
 CalcBestMatchingPrefilteredKeys(
@@ -420,6 +538,10 @@ CalcBestMatchingPrefilteredKeys(
     std::queue<std::unique_ptr<indexes::EntriesFetcherBase>> &entries_fetchers,
     indexes::VectorBase *vector_index, size_t qualified_entries,
     QueryContext &query_ctx);
+
+// Returns the single VECTOR_RANGE predicate in `parameters`, or nullptr.
+const VectorRangePredicate *GetVectorRangePredicate(
+    const SearchParameters &parameters);
 
 // Returns the distance score field name for the single VR predicate in the
 // query: the $yield_distance_as (or AS) name if set, otherwise "" (empty).
@@ -429,6 +551,12 @@ CalcBestMatchingPrefilteredKeys(
 // returns "" when the query has no VR predicate.
 std::string GetVrScoreFieldName(const SearchParameters &parameters);
 
+// The name to re-file an older shard's SORTBY values under, or nullopt. A whole
+// hash, or a RETURN of the sort field, already has the field, and an
+// alias-named entry there is a real field.
+std::optional<std::string> OldShardSortByRefileKey(
+    const SearchParameters &parameters);
+
 // Count the number of VectorRangePredicate nodes in the predicate tree. Used
 // at parse time to reject unsupported multi-VR queries (single-VR only).
 // Returns 0 when predicate is null.
@@ -437,12 +565,12 @@ size_t CountVectorRangePredicates(const Predicate *predicate);
 // Check if no results should be returned based on limit parameters
 bool ShouldReturnNoResults(const SearchParameters &parameters);
 
-// Increments the developer-visible "nonvector_results_fetched_limited_count"
-// INFO counter. The counter object is file-static to search.cc; this accessor
-// lets other translation units (e.g. the HNSW range search) report the same
-// "fetch hit the max-candidates cap" signal against the one shared counter,
-// rather than registering a duplicate field.
-void RecordNonVectorResultsFetchedLimited();
+// INFO counters, for behavioral tests: the non-vector fetch-cap counter, the
+// VECTOR_RANGE truncation counter, and the HNSW range exact-scan counter for
+// `fallback` (0 for kNone).
+int64_t GetNonVectorResultsFetchedLimitedCount();
+int64_t GetVectorRangeResultsFetchedLimitedCount();
+int64_t GetVectorRangeFallbackCount(indexes::RangeFallback fallback);
 
 // Scans for the vector filter delimiter `=>` that is followed by `[` (after
 // optional whitespace). Returns the position of `=>` or npos if not found.

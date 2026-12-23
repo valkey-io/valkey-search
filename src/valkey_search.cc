@@ -35,6 +35,7 @@
 #include "src/utils/string_interning.h"
 #include "src/valkey_search_options.h"
 #include "src/vector_registry.h"
+#include "vmsdk/src/huge_page_allocation.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/latency_sampler.h"
 #include "vmsdk/src/log.h"
@@ -421,6 +422,12 @@ static vmsdk::info_field::Integer vector_registry_pending_unshare_cnt(
       return VectorRegistry::Instance().GetPendingUnsharesCount();
     }));
 
+static vmsdk::info_field::Integer vector_registry_unshare_stalled_batches(
+    "vector_registry", "vector_registry_unshare_stalled_batches",
+    vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
+      return VectorRegistry::Instance().GetStats().unshare_stalled_batches;
+    }));
+
 static vmsdk::info_field::Integer vector_registry_active_allocations(
     "vector_registry", "vector_registry_active_allocations",
     vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
@@ -433,10 +440,75 @@ static vmsdk::info_field::Integer vector_registry_chunk_count(
       return FixedSizeAllocator::GlobalChunkCount();
     }));
 
+// Deprecated: the vector externalizer was replaced by the VectorRegistry in
+// 1.3.0 (see the vector_registry_* fields). These fields are kept, always
+// reporting 0, so INFO consumers written against 1.2.x keep working. They are
+// hidden once search.emulate-release is 2.0.0 or later, where breaking changes
+// are allowed.
+static vmsdk::info_field::Integer vector_externing_entry_count(
+    "vector_externing", "vector_externing_entry_count",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
+static vmsdk::info_field::Integer vector_externing_hash_extern_errors(
+    "vector_externing", "vector_externing_hash_extern_errors",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
+static vmsdk::info_field::Integer vector_externing_generated_value_cnt(
+    "vector_externing", "vector_externing_generated_value_cnt",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
+static vmsdk::info_field::Integer vector_externing_num_lru_entries(
+    "vector_externing", "vector_externing_num_lru_entries",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
+static vmsdk::info_field::Integer vector_externing_lru_promote_cnt(
+    "vector_externing", "vector_externing_lru_promote_cnt",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
+static vmsdk::info_field::Integer vector_externing_deferred_entry_cnt(
+    "vector_externing", "vector_externing_deferred_entry_cnt",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
 static vmsdk::info_field::Integer ft_internal_update_process_failures_cnt(
     "coordinator", "ft_internal_update_process_failures_cnt",
     vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
       return Metrics::GetStats().ft_internal_update_process_failures_cnt;
+    }));
+
+static vmsdk::info_field::Integer metadata_validation_failures_cnt(
+    "coordinator", "metadata_validation_failures_cnt",
+    vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
+      return Metrics::GetStats().metadata_validation_failures_cnt;
     }));
 
 static vmsdk::info_field::Integer process_internal_update_callback_failures_cnt(
@@ -576,6 +648,22 @@ static vmsdk::info_field::Float coordinator_threads_cpu_time_sec(
         }));
 
 static vmsdk::info_field::Integer
+    coordinator_server_search_index_partition_cpu_time_usec(
+        "coordinator",
+        "coordinator_server_search_index_partition_cpu_time_usec",
+        vmsdk::info_field::IntegerBuilder()
+            .App()
+            .Units(vmsdk::info_field::Units::kMicroSeconds)
+            .Computed([]() -> long long {
+              return Metrics::GetStats()
+                  .coordinator_server_search_index_partition_cpu_time_usec
+                  .GetTotal();
+            })
+            .VisibleIf([]() -> bool {
+              return ValkeySearch::Instance().UsingCoordinator();
+            }));
+
+static vmsdk::info_field::Integer
     coordinator_server_get_global_metadata_success_count(
         "coordinator", "coordinator_server_get_global_metadata_success_count",
         vmsdk::info_field::IntegerBuilder()
@@ -700,6 +788,42 @@ static vmsdk::info_field::Integer coordinator_bytes_in(
         .App()
         .Computed([]() -> long long {
           return Metrics::GetStats().coordinator_bytes_in;
+        })
+        .VisibleIf([]() -> bool {
+          return ValkeySearch::Instance().UsingCoordinator();
+        }));
+
+// Fan-outs that took the bounded content path.
+static vmsdk::info_field::Integer bounded_content_queries(
+    "coordinator", "bounded_content_queries",
+    vmsdk::info_field::IntegerBuilder()
+        .Dev()
+        .Computed([]() -> long long {
+          return Metrics::GetStats().bounded_content_queries;
+        })
+        .VisibleIf([]() -> bool {
+          return ValkeySearch::Instance().UsingCoordinator();
+        }));
+
+// Bounded content fan-outs re-run with full content.
+static vmsdk::info_field::Integer bounded_content_restarts(
+    "coordinator", "bounded_content_restarts",
+    vmsdk::info_field::IntegerBuilder()
+        .Dev()
+        .Computed([]() -> long long {
+          return Metrics::GetStats().bounded_content_restarts;
+        })
+        .VisibleIf([]() -> bool {
+          return ValkeySearch::Instance().UsingCoordinator();
+        }));
+
+// Bounded content fan-outs that needed a restart but were out of time.
+static vmsdk::info_field::Integer bounded_content_restart_timeouts(
+    "coordinator", "bounded_content_restart_timeouts",
+    vmsdk::info_field::IntegerBuilder()
+        .Dev()
+        .Computed([]() -> long long {
+          return Metrics::GetStats().bounded_content_restart_timeouts;
         })
         .VisibleIf([]() -> bool {
           return ValkeySearch::Instance().UsingCoordinator();
@@ -1043,6 +1167,9 @@ void ValkeySearch::Info(ValkeyModuleInfoCtx *ctx, bool for_crash_report) const {
 // happening. For more details see:
 // https://pubs.opengroup.org/onlinepubs/009695399/functions/pthread_atfork.html
 void ValkeySearch::AtForkPrepare() {
+  // Apply queued multi/exec mutations while the writer pool can still run them,
+  // so the child does not copy an index that is missing them (#1651).
+  SchemaManager::AtFork();
   // Sanity: fork can occur (by example: calling to "popen") before the thread
   // pool is initialized
   if (writer_thread_pool_ == nullptr || reader_thread_pool_ == nullptr ||
@@ -1270,6 +1397,7 @@ absl::Status ValkeySearch::OnLoad(ValkeyModuleCtx *ctx,
 
   // Apply command line arguments and initialize the module
   VMSDK_RETURN_IF_ERROR(LoadAndParseArgv(ctx, argv, argc));
+  vmsdk::InitHugePageAllocation(ctx);
   VectorRegistry::Construct(ctx_);
   VMSDK_RETURN_IF_ERROR(Startup(ctx));
 

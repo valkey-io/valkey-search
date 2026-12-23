@@ -15,6 +15,7 @@
 #include <thread>  // NOLINT(build/c++11)
 #include <vector>
 
+#include "absl/base/call_once.h"
 #include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
@@ -141,6 +142,40 @@ TEST_P(ThreadPoolTest, GracefulMarkForStop) {
   VMSDK_EXPECT_OK(thread_pool.MarkForStop(ThreadPool::StopMode::kGraceful));
   VMSDK_EXPECT_OK(thread_pool.MarkForStop(ThreadPool::StopMode::kAbrupt));
   EXPECT_FALSE(thread_pool.MarkForStop(ThreadPool::StopMode::kGraceful).ok());
+}
+
+TEST_P(ThreadPoolTest, ScheduleOrReturn) {
+  auto priority = GetParam();
+  ThreadPool thread_pool("test-pool", 1);
+  thread_pool.StartWorkers();
+
+  // Accepted: the task runs on the pool.
+  absl::Notification ran;
+  auto refused = ScheduleOrReturn(
+      thread_pool,
+      [owned = std::make_unique<int>(7), &ran]() {
+        EXPECT_EQ(*owned, 7);
+        ran.Notify();
+      },
+      priority);
+  EXPECT_FALSE(refused.has_value());
+  ran.WaitForNotification();
+
+  // Refused: the task comes back intact and unrun.
+  VMSDK_EXPECT_OK(thread_pool.MarkForStop(ThreadPool::StopMode::kGraceful));
+  bool ran_after_stop = false;
+  auto returned = ScheduleOrReturn(
+      thread_pool,
+      [owned = std::make_unique<int>(8), &ran_after_stop]() {
+        EXPECT_EQ(*owned, 8);
+        ran_after_stop = true;
+      },
+      priority);
+  ASSERT_TRUE(returned.has_value());
+  EXPECT_FALSE(ran_after_stop);
+  (*returned)();
+  EXPECT_TRUE(ran_after_stop);
+  thread_pool.JoinWorkers();
 }
 
 TEST_P(ThreadPoolTest, SuspendAndResumeLongTask) {
@@ -437,6 +472,8 @@ TEST_F(ThreadPoolTest, ConcurrentResizeAndSuspendResume) {
 
 namespace {
 constexpr size_t kThreadCount = 2;
+// Each task spins until `atomic_flag` is set, sleeping every `modulo`
+// iterations. `modulo == 0` means never sleep.
 std::shared_ptr<absl::BlockingCounter> ScheduleTasks(
     ThreadPool& thread_pool, std::atomic_bool& atomic_flag, size_t modulo) {
   std::shared_ptr<absl::BlockingCounter> blocking_counter =
@@ -448,7 +485,7 @@ std::shared_ptr<absl::BlockingCounter> ScheduleTasks(
           uint64_t counter = 0;
           while (!atomic_flag) {
             counter++;
-            if (counter % modulo == 0) {
+            if (modulo != 0 && counter % modulo == 0) {
               absl::SleepFor(absl::Microseconds(1));
             }
           }
@@ -458,9 +495,16 @@ std::shared_ptr<absl::BlockingCounter> ScheduleTasks(
   }
   return blocking_counter;
 }
+
+// GetThreadCPUPercentage may only be called on the main thread, as INFO is.
+void TrackMainThreadOnce() {
+  static absl::once_flag flag;
+  absl::call_once(flag, []() { vmsdk::TrackCurrentAsMainThread(); });
+}
 }  // namespace
 
 TEST_F(ThreadPoolTest, TestCPUUsage) {
+  TrackMainThreadOnce();
   const size_t thread_count{2};
   ThreadPool thread_pool("test-pool", thread_count);
   std::atomic_bool atomic_flag{true};
@@ -477,9 +521,8 @@ TEST_F(ThreadPoolTest, TestCPUUsage) {
   EXPECT_LT(thread_pool.GetAvgCPUPercentage().value(), 1.0);
 
   atomic_flag.store(false);
-  // Increasing modulo means we will be sleeping less in the task, so CPU
-  // expected to rise
-  modulo = 1000;
+  // Sleep on every iteration, so the threads are mostly idle
+  modulo = 1;
   blocking_counter = ScheduleTasks(thread_pool, atomic_flag, modulo);
   absl::SleepFor(absl::Milliseconds(100));
   double first_sample = thread_pool.GetAvgCPUPercentage().value();
@@ -490,8 +533,11 @@ TEST_F(ThreadPoolTest, TestCPUUsage) {
 
   // Occupy again the threads with new tasks
   atomic_flag.store(false);
-  // Decrease the amount of time the threads will sleep by increasing modulo
-  modulo = 10000;
+  // Spin without sleeping. Comparing two partially-sleeping workloads was
+  // flaky: a "1us" sleep really lasts tens of microseconds, and under CPU
+  // contention (sanitizers, parallel ctest) both samples collapse to the
+  // threads' CPU share and can land in either order.
+  modulo = 0;
   blocking_counter = ScheduleTasks(thread_pool, atomic_flag, modulo);
   absl::SleepFor(absl::Milliseconds(100));
   // Threads are expected now to work harder, so current CPU will be higher
@@ -501,6 +547,25 @@ TEST_F(ThreadPoolTest, TestCPUUsage) {
   atomic_flag.store(true);
   blocking_counter->Wait();
   thread_pool.JoinWorkers();
+}
+
+// A worker initializes its monitor while the main thread (INFO) polls it.
+// Meaningful under TSAN, which reports any unsynchronized access.
+TEST_F(ThreadPoolTest, ThreadMonitorInitRacesWithCPUUsage) {
+  TrackMainThreadOnce();
+  for (int round = 0; round < 100; ++round) {
+    ThreadPool::Thread thread;
+    absl::Notification done;
+    std::thread worker([&thread, &done]() {
+      thread.thread_id = pthread_self();
+      thread.InitThreadMonitor();
+      done.WaitForNotification();
+    });
+    while (!thread.GetThreadCPUPercentage().ok()) {
+    }
+    done.Notify();
+    worker.join();
+  }
 }
 
 // ============================================================================

@@ -7,12 +7,14 @@
 
 #include "src/query/response_generator.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -117,6 +119,10 @@ TEST_P(ResponseGeneratorTest, ProcessNeighborsForReply) {
              vmsdk::MakeUniqueValkeyString(return_attribute.identifier),
          .alias = vmsdk::MakeUniqueValkeyString(return_attribute.alias)});
   }
+  // A case that names no return attributes is a whole-record request. That
+  // used to be inferred from the empty list; it is now stated positively, so
+  // the fixture has to say so too.
+  parameters.all_content = params.return_attributes.empty();
   parameters.filter_parse_results.filter_identifiers =
       params.filter_identifiers;
   int filter_evaluate_cnt = -1;
@@ -304,6 +310,135 @@ TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyContentLimits) {
   // Verify that the metric was incremented correctly
   // Should be incremented by 2: once for large content, once for many fields
   EXPECT_EQ(Metrics::GetStats().query_result_record_dropped_cnt, 2);
+}
+
+// Bounded content fan-out: with a head limit, only the head is fetched and
+// revalidated, a head result whose fetch fails is still removed, and the tail
+// is left in order without content -- never fetched, never removed.
+TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyHeadLimit) {
+  ValkeyModuleCtx fake_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetExpire(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_NO_EXPIRE));
+
+  std::vector<indexes::Neighbor> neighbors;
+  for (const char *key : {"head_ok", "head_gone", "tail_1", "tail_2"}) {
+    neighbors.push_back(indexes::Neighbor(StringInternStore::Intern(key), 0));
+  }
+
+  UnitTestSearchParameters parameters;
+  parameters.return_attributes.push_back(
+      {.identifier = vmsdk::MakeUniqueValkeyString("content"),
+       .alias = vmsdk::MakeUniqueValkeyString("content_alias")});
+  parameters.attribute_alias = "test_attribute";
+
+  MockAttributeDataType data_type;
+  EXPECT_CALL(data_type, ToProto()).WillRepeatedly([]() {
+    return data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH;
+  });
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("head_ok"), testing::_))
+      .WillOnce([](auto &&...) -> absl::StatusOr<RecordsMap> {
+        RecordsMap content;
+        content.emplace(
+            "content", RecordsMapValue(vmsdk::MakeUniqueValkeyString("content"),
+                                       vmsdk::MakeUniqueValkeyString("v")));
+        return content;
+      });
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("head_gone"), testing::_))
+      .WillOnce([](auto &&...) -> absl::StatusOr<RecordsMap> {
+        return absl::NotFoundError("gone");
+      });
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("tail_1"), testing::_))
+      .Times(0);
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("tail_2"), testing::_))
+      .Times(0);
+
+  ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                           parameters.attribute_alias, /*head_limit=*/2);
+
+  ASSERT_EQ(neighbors.size(), 3);
+  EXPECT_EQ(std::string(*neighbors[0].external_id), "head_ok");
+  ASSERT_TRUE(neighbors[0].attribute_contents.has_value());
+  EXPECT_EQ(ToStringMap(*neighbors[0].attribute_contents)["content"], "v");
+  EXPECT_EQ(std::string(*neighbors[1].external_id), "tail_1");
+  EXPECT_FALSE(neighbors[1].attribute_contents.has_value());
+  EXPECT_EQ(std::string(*neighbors[2].external_id), "tail_2");
+  EXPECT_FALSE(neighbors[2].attribute_contents.has_value());
+}
+
+// The head that gets content is what the coordinator keeps: a KNN query's
+// nearest, even when its search returned them ordered by relevance, as a
+// tag=>[KNN] query does; any other query's most relevant.
+TEST_F(ResponseGeneratorTest, RankHeadFirstPutsWhatTheCoordinatorKeepsFirst) {
+  // In relevance order, as a filtered KNN returns them; distance disagrees.
+  auto neighbors = [] {
+    std::vector<indexes::Neighbor> out;
+    for (auto [key, distance, score] :
+         std::vector<std::tuple<const char *, float, float>>{
+             {"far", 9, 5}, {"near", 1, 4}, {"mid", 5, 3}, {"nearest", 0, 2}}) {
+      out.push_back(
+          indexes::Neighbor(StringInternStore::Intern(key), distance));
+      out.back().score = score;
+    }
+    return out;
+  };
+  auto head_of = [](const std::vector<indexes::Neighbor> &ranked, size_t n) {
+    std::vector<std::string> keys;
+    for (size_t i = 0; i < n; ++i) {
+      keys.push_back(std::string(*ranked[i].external_id));
+    }
+    return keys;
+  };
+
+  UnitTestSearchParameters knn;
+  knn.attribute_alias = "vec";
+  auto ranked = neighbors();
+  RankHeadFirst(ranked, knn, 2);
+  EXPECT_THAT(head_of(ranked, 2), testing::ElementsAre("nearest", "near"));
+  EXPECT_EQ(ranked.size(), 4u);  // The tail stays, without content.
+
+  UnitTestSearchParameters text;
+  ranked = neighbors();
+  std::reverse(ranked.begin(), ranked.end());
+  RankHeadFirst(ranked, text, 2);
+  EXPECT_THAT(head_of(ranked, 2), testing::ElementsAre("far", "near"));
+}
+
+// A result past the head whose document changed since the search, or left the
+// index, joins the head, to be refreshed or dropped there as in the
+// single-round reply; an unchanged one stays behind, in order.
+TEST_F(ResponseGeneratorTest, MoveChangedIntoHeadTakesEveryChangedResult) {
+  UnitTestSearchParameters parameters;
+  parameters.index_schema = CreateIndexSchema("index").value();
+  std::vector<indexes::Neighbor> neighbors;
+  for (const char *key : {"head", "same_1", "rewritten", "same_2", "gone"}) {
+    neighbors.push_back(indexes::Neighbor(StringInternStore::Intern(key), 0));
+    neighbors.back().sequence_number = 0;
+  }
+  for (const char *key : {"head", "same_1", "same_2"}) {
+    parameters.index_schema->SetDbMutationSequenceNumber(
+        StringInternStore::Intern(key), 0);
+  }
+  parameters.index_schema->SetDbMutationSequenceNumber(
+      StringInternStore::Intern("rewritten"), 1);
+  // "gone" has no sequence number: the index no longer tracks it.
+
+  EXPECT_EQ(MoveChangedIntoHead(neighbors, parameters, /*head=*/1), 3u);
+  std::vector<std::string> keys;
+  for (const auto &neighbor : neighbors) {
+    keys.push_back(std::string(*neighbor.external_id));
+  }
+  EXPECT_THAT(keys, testing::ElementsAre("head", "rewritten", "gone", "same_1",
+                                         "same_2"));
+  // Nothing changed past the head: the head stays as it is.
+  EXPECT_EQ(MoveChangedIntoHead(neighbors, parameters, /*head=*/3), 3u);
 }
 
 // --- Score recompute on the main-thread content-fetch path ---
@@ -1353,10 +1488,12 @@ TEST_P(ResponseGeneratorDbParamTest, ProcessNeighborsForReplyNoContent) {
   MockAttributeDataType data_type;
   EXPECT_CALL(data_type, ToProto()).WillRepeatedly(testing::Return(type));
 
+  // Nothing is asked for, on either key type. A JSON fetch used to ask for the
+  // `$` root here regardless, because a whole-record request was spelled as an
+  // empty return list and NOCONTENT produced the same empty list. Now that the
+  // whole-record request is its own flag, NOCONTENT no longer reads the
+  // document off the key.
   absl::flat_hash_set<absl::string_view> expected_identifiers;
-  if (type == data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_JSON) {
-    expected_identifiers.insert(kJsonRootElementQuery);
-  }
 
   {
     testing::InSequence s;
@@ -1390,6 +1527,52 @@ INSTANTIATE_TEST_SUITE_P(
                  ? "Hash"
                  : "Json";
     });
+
+// An older coordinator reads a HASH sort value under the alias.
+TEST_F(ResponseGeneratorTest, SortByValueFiledForTheCoordinatorVersion) {
+  ValkeyModuleCtx fake_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetExpire(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_NO_EXPIRE));
+  auto index_schema = CreateIndexSchema("index").value();
+  EXPECT_CALL(*index_schema, GetIdentifier(testing::_))
+      .WillRepeatedly(
+          [](absl::string_view alias) -> absl::StatusOr<std::string> {
+            return alias == "s" ? std::string("a") : std::string(alias);
+          });
+  MockAttributeDataType data_type;
+  EXPECT_CALL(data_type, ToProto()).WillRepeatedly([]() {
+    return data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH;
+  });
+  // ToRecordsMap keys view the input map, so it must outlive the replies.
+  const std::unordered_map<std::string, std::string> fetched{{"a", "7"},
+                                                             {"n", "1"}};
+  EXPECT_CALL(data_type, FetchAllAttributes(testing::_, testing::_, testing::_,
+                                            testing::_, testing::_))
+      .WillRepeatedly(
+          [&fetched](ValkeyModuleCtx *, const std::optional<std::string> &,
+                     ValkeyModuleKey *, absl::string_view,
+                     const absl::flat_hash_set<absl::string_view> &)
+              -> absl::StatusOr<RecordsMap> { return ToRecordsMap(fetched); });
+
+  for (bool new_coordinator : {true, false}) {
+    UnitTestSearchParameters parameters;
+    parameters.index_schema = index_schema;
+    parameters.sortby_parameter = query::SortByParameter{.field = "s"};
+    parameters.sortby_by_lookup_key = new_coordinator;
+    parameters.return_attributes.push_back(
+        {.identifier = vmsdk::MakeUniqueValkeyString("n"),
+         .alias = vmsdk::MakeUniqueValkeyString("n")});
+    std::vector<indexes::Neighbor> neighbors;
+    neighbors.push_back(indexes::Neighbor(StringInternStore::Intern("k1"), 0));
+    ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                             std::nullopt);
+    ASSERT_EQ(neighbors.size(), 1);
+    std::unordered_map<std::string, std::string> expected{{"n", "1"}};
+    expected.emplace(new_coordinator ? "a" : "s", "7");
+    EXPECT_EQ(ToStringMap(neighbors[0].attribute_contents.value()), expected)
+        << "new_coordinator=" << new_coordinator;
+  }
+}
 
 }  // namespace
 

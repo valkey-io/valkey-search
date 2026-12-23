@@ -87,6 +87,44 @@ class TestVSSBasic(ValkeySearchTestCaseBase):
             assert (isinstance(bytes_value, str) and bytes_value.endswith("iB")) or  \
                    (((os.environ.get('SAN_BUILD'), 'no') != 'no') and bytes_value == 0)
 
+    def test_deprecated_vector_externing_fields_report_zero(self):
+        # Removed in 1.3.0 with the VectorRegistry; kept for compatibility
+        # with 1.2.x INFO consumers. They always report 0.
+        client: Valkey = self.server.get_new_client()
+        info_data = client.info("SEARCH")
+        for field in [
+            "search_vector_externing_entry_count",
+            "search_vector_externing_hash_extern_errors",
+            "search_vector_externing_generated_value_cnt",
+            "search_vector_externing_num_lru_entries",
+            "search_vector_externing_lru_promote_cnt",
+            "search_vector_externing_deferred_entry_cnt",
+        ]:
+            assert field in info_data, f"{field} missing from INFO SEARCH"
+            assert int(info_data[field]) == 0
+
+
+class TestDeprecatedVectorExterningHidden(ValkeySearchTestCaseDebugMode):
+    def test_deprecated_vector_externing_fields_hidden_in_2_0(self):
+        # Debug mode lets emulate-release go above the module version.
+        client: Valkey = self.server.get_new_client()
+        fields = [
+            "search_vector_externing_entry_count",
+            "search_vector_externing_hash_extern_errors",
+            "search_vector_externing_generated_value_cnt",
+            "search_vector_externing_num_lru_entries",
+            "search_vector_externing_lru_promote_cnt",
+            "search_vector_externing_deferred_entry_cnt",
+        ]
+        assert client.execute_command("CONFIG SET search.emulate-release 1.3.0") == b"OK"
+        info_data = client.info("SEARCH")
+        for field in fields:
+            assert field in info_data
+        assert client.execute_command("CONFIG SET search.emulate-release 2.0.0") == b"OK"
+        info_data = client.info("SEARCH")
+        for field in fields:
+            assert field not in info_data, f"{field} should be hidden"
+
 
 class TestAppMetrics(ValkeySearchTestCaseDebugMode):
     """
@@ -104,17 +142,10 @@ class TestAppMetrics(ValkeySearchTestCaseDebugMode):
         # Expected baseline: 71 APP metrics as of current implementation
         # This list should be updated intentionally when metrics are added/removed
         expected_metrics = {
-            # Counts uses of the legacy (incompatible) invalid-data handling
-            # while search.emulate-release is below the fix version. See
+            # label=count list of legacy compatibility branches taken while
+            # search.emulate-release is below their fix version. See
             # COMPATIBILITY.md.
-            "compatibility-invalid_data_drops_key",
-            # Count English MINSTEMSIZE checks and fuzzy terms that use 1.2's
-            # byte lengths while search.emulate-release is below 1.3.0.
-            "compatibility-min_stem_size_code_points",
-            "compatibility-fuzzy_code_point_distance",
-            # Counts non-UTF-8 TAG values indexed while search.emulate-release
-            # is below 1.3.0.
-            "compatibility-tag_rejects_non_utf8",
+            "compatibility_usage",
             "coordinator_bytes_in",
             "coordinator_bytes_out",
             "coordinator_client_get_global_metadata_failure_count",
@@ -133,6 +164,7 @@ class TestAppMetrics(ValkeySearchTestCaseDebugMode):
             "coordinator_server_search_index_partition_failure_count",
             "coordinator_server_search_index_partition_failure_latency_usec",
             "coordinator_server_search_index_partition_success_count",
+            "coordinator_server_search_index_partition_cpu_time_usec",
             "coordinator_server_search_index_partition_success_latency_usec",
             "coordinator_threads_cpu_time_sec",
             "hnsw_add_exceptions_count",
@@ -159,6 +191,7 @@ class TestAppMetrics(ValkeySearchTestCaseDebugMode):
             "result_record_dropped_count",
             "successful_requests_count",
             "vector_requests_count",
+            "vector_range_results_fetched_limited_count",
             "rdb_load_failure_cnt",
             "rdb_load_success_cnt",
             "rdb_save_failure_cnt",
@@ -178,6 +211,13 @@ class TestAppMetrics(ValkeySearchTestCaseDebugMode):
             "vector_registry_shared_externally_cnt",
             "vector_registry_shared_externally_errors",
             "vector_registry_sharing_active",
+            # Deprecated in 1.3.0, always 0. Kept for 1.2.x compatibility.
+            "vector_externing_deferred_entry_cnt",
+            "vector_externing_entry_count",
+            "vector_externing_generated_value_cnt",
+            "vector_externing_hash_extern_errors",
+            "vector_externing_lru_promote_cnt",
+            "vector_externing_num_lru_entries",
         }
         # Verify no metrics are missing
         missing = expected_metrics - actual_metrics_set

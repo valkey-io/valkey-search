@@ -23,6 +23,32 @@ class TestFTDebugSafety(ValkeySearchTestCaseBase):
             client.execute_command("FT._DEBUG", "TEXTINFO", "idx", *subcommand)
         assert client.ping()
 
+    @pytest.mark.parametrize("args,expected", [
+        (["PREFIX", "app"], [b"apple", b"apply"]),
+        (["PREFIX", "app", "WITHKEYS"],
+         [[b"apple", b"doc:1"], [b"apply", b"doc:2"]]),
+        # Each key is followed by (position, field mask) pairs.
+        (["PREFIX", "app", "WITHKEYS", "WITHPOSITIONS"],
+         [[b"apple", [b"doc:1", 0, 1, 2, 1]], [b"apply", [b"doc:2", 0, 1]]]),
+        (["PREFIX", "zzz"], []),
+        # The suffix tree stores words reversed and is looked up as is.
+        (["SUFFIX", "gni"], [b"gninnur"]),
+        (["SUFFIX", "gni", "WITHKEYS", "WITHPOSITIONS"],
+         [[b"gninnur", [b"doc:1", 1, 1]]]),
+        (["STEM", "run"], [[b"run", [b"running"]]]),
+        (["LEXER", "Hello, the Running WORLD"],
+         [b"hello", b"running", b"world"]),
+    ])
+    def test_textinfo_replies(self, args, expected):
+        client: Valkey = self.server.get_new_client()
+        client.execute_command(
+            "FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:",
+            "SCHEMA", "body", "TEXT", "WITHSUFFIXTRIE")
+        client.hset("doc:1", "body", "apple running apple")
+        client.hset("doc:2", "body", "apply")
+        assert client.execute_command(
+            "FT._DEBUG", "TEXTINFO", "idx", *args) == expected
+
     def test_show_metadata_without_coordinator_errors(self):
         client: Valkey = self.server.get_new_client()
         with pytest.raises(ResponseError, match="Coordinator is not enabled"):

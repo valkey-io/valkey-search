@@ -98,6 +98,7 @@ absl::Status FTInternalUpdateCmd(ValkeyModuleCtx *ctx,
 absl::Status FTCursorCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
                          int argc);
 absl::Status ShowCursorsCmd(ValkeyModuleCtx *ctx);
+absl::Status TextInfoCmd(ValkeyModuleCtx *ctx, vmsdk::ArgsIterator &itr);
 
 // Generic dispatch entry shared by FT.SEARCH, FT.AGGREGATE, FT.HYBRID. The
 // `Cmd` type must satisfy the duck-typed contract documented in commands.cc:

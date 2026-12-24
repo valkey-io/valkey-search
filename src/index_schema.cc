@@ -1591,11 +1591,11 @@ void IndexSchema::RespondWithInfo(ValkeyModuleCtx *ctx) const {
 
 std::string IndexSchema::GetIndexInfoLine() const {
   std::string fields;
-  uint64_t total_mem = 0;
+  uint64_t total_size = 0;
   for (const auto &entry : GetSortedAttributes()) {
     const Attribute &attr = entry.get().second;
-    const uint64_t mem = attributes_indexed_data_size_[attr.GetPosition()];
-    total_mem += mem;
+    const uint64_t size = attributes_indexed_data_size_[attr.GetPosition()];
+    total_size += size;
     const indexes::IndexBase *index = attr.GetIndex().get();
     switch (index->GetIndexerType()) {
       case indexes::IndexerType::kHNSW:
@@ -1634,14 +1634,14 @@ std::string IndexSchema::GetIndexInfoLine() const {
         absl::StrAppend(&fields, " UNKNOWN[");
         break;
     }
-    absl::StrAppend(&fields, "mem:", mem, "]");
+    absl::StrAppend(&fields, "user_indexed_memory:", size, "]");
   }
   return absl::StrCat("db:", db_num_,
                       " name:", vmsdk::config::RedactIfNeeded(name_),
                       " fingerprint:", fingerprint_, " version:", version_,
                       " type:", attribute_data_type_->ToString(),
                       " prefixes:", subscribed_key_prefixes_.size(),
-                      " mem:", total_mem, fields);
+                      " user_indexed_memory:", total_size, fields);
 }
 
 std::unique_ptr<data_model::IndexSchema> IndexSchema::ToProto() const {

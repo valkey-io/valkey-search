@@ -70,16 +70,17 @@ class TestFTDebugIndexInfo(ValkeySearchTestCaseDebugMode):
         assert b"zqpfx" not in text
         assert b"*redacted*" not in text
 
-    def test_memory_counts_indexed_data(self):
+    def test_user_indexed_memory_counts_data(self):
         create_tag_index(self.client, "zqidx", "zqpfx:", "zqfld")
 
-        def index_mem():
+        def index_user_indexed_memory():
             line = index_info(self.client)[1]
-            return int(re.search(rb" prefixes:\d+ mem:(\d+) ", line).group(1))
+            return int(re.search(
+                rb" prefixes:\d+ user_indexed_memory:(\d+) ", line).group(1))
 
-        assert index_mem() == 0
+        assert index_user_indexed_memory() == 0
         self.client.hset("zqpfx:1", "zqfld", "a")
-        assert index_mem() > 0
+        assert index_user_indexed_memory() > 0
 
     def make_sort_fixture(self):
         # Creation order differs from sorted order; uppercase and repeated

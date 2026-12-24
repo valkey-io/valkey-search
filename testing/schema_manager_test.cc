@@ -1124,20 +1124,23 @@ TEST_F(IndexInfoTest, IndexInfoLine) {
   }
   const std::string db_and_name = "db:0 name:";
   const std::string rest = absl::StrCat(
-      " fingerprint:3188309866174672087 version:7 type:HASH prefixes:2 mem:140",
-      " VECTOR[HNSW m:16 efc:200 efr:10 dim:3 metric:COSINE mem:36]",
-      " VECTOR[FLAT blocksize:1024 dim:4 metric:L2 mem:48]",
-      " TEXT[weight:2.5 stem:false suffixtrie:true mem:5]");
+      " fingerprint:3188309866174672087 version:7 type:HASH prefixes:2 "
+      "user_indexed_memory:140",
+      " VECTOR[HNSW m:16 efc:200 efr:10 dim:3 metric:COSINE "
+      "user_indexed_memory:36]",
+      " VECTOR[FLAT blocksize:1024 dim:4 metric:L2 user_indexed_memory:48]",
+      " TEXT[weight:2.5 stem:false suffixtrie:true user_indexed_memory:5]");
 
-  EXPECT_EQ(schema->GetIndexInfoLine(),
-            absl::StrCat(db_and_name, "*redacted*", rest,
-                         " TAG[sep:*redacted* casesens:true mem:42]",
-                         " NUMERIC[mem:9]"));
-  SetHideUserData(false);
   EXPECT_EQ(
       schema->GetIndexInfoLine(),
-      absl::StrCat(db_and_name, "idx", rest, " TAG[sep:| casesens:true mem:42]",
-                   " NUMERIC[mem:9]"));
+      absl::StrCat(db_and_name, "*redacted*", rest,
+                   " TAG[sep:*redacted* casesens:true user_indexed_memory:42]",
+                   " NUMERIC[user_indexed_memory:9]"));
+  SetHideUserData(false);
+  EXPECT_EQ(schema->GetIndexInfoLine(),
+            absl::StrCat(db_and_name, "idx", rest,
+                         " TAG[sep:| casesens:true user_indexed_memory:42]",
+                         " NUMERIC[user_indexed_memory:9]"));
 }
 
 TEST_F(IndexInfoTest, OrderAndRange) {

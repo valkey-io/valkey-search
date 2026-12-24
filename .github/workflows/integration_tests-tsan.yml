@@ -32,6 +32,10 @@ jobs:
     # Checkout the code from the repository
     - name: Checkout Code
       uses: actions/checkout@v3
+      with:
+        # The build and tests run PR code with this workspace mounted, and
+        # nothing here needs git credentials after checkout.
+        persist-credentials: false
 
     # Set up Docker to build and run the container
     - name: Set up Docker

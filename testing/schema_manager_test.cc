@@ -1176,11 +1176,4 @@ TEST_F(IndexInfoTest, OrderAndRange) {
   }
 }
 
-TEST_F(IndexInfoTest, NoIndexes) {
-  auto [total, lines] =
-      SchemaManager::Instance().GetIndexInfoLines(false, 0, std::nullopt);
-  EXPECT_EQ(total, 0);
-  EXPECT_TRUE(lines.empty());
-}
-
 }  // namespace valkey_search

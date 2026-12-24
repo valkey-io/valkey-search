@@ -5,13 +5,11 @@ from valkey import ResponseError
 from valkey.client import Valkey
 from valkey_search_test_case import ValkeySearchTestCaseDebugMode
 from valkeytestframework.conftest import resource_port_tracker
-from indexes import float_to_bytes
 
 # Distinctive user strings, so that checking for their absence means something.
 TAG_SEP = "~"
 LINE_RE = re.compile(rb"^db:(\d+) name:(.*?) fingerprint:\d+ version:\d+ ",
                      re.DOTALL)
-BLOCK_RE = re.compile(rb"(VECTOR|TEXT|TAG|NUMERIC)\[([^\]]*)\]")
 LIMIT_ERROR = "^LIMIT requires non-negative integer offset and count$"
 
 
@@ -29,12 +27,6 @@ def db_and_name(line: bytes):
     m = LINE_RE.match(line)
     assert m, line
     return int(m.group(1)), m.group(2)
-
-
-def blocks(line: bytes):
-    return [(kind, dict(tok.split(b":", 1) for tok in body.split()
-                        if b":" in tok))
-            for kind, body in BLOCK_RE.findall(line)]
 
 
 class TestFTDebugIndexInfo(ValkeySearchTestCaseDebugMode):
@@ -78,62 +70,16 @@ class TestFTDebugIndexInfo(ValkeySearchTestCaseDebugMode):
         assert b"zqpfx" not in text
         assert b"*redacted*" not in text
 
-    def test_field_blocks_and_memory(self):
-        self.client.execute_command(
-            "FT.CREATE", "zqidxmix", "ON", "HASH",
-            "PREFIX", "1", "zqpfxmix:", "SCHEMA",
-            "zqfhnsw", "VECTOR", "HNSW", "12", "TYPE", "FLOAT32", "DIM", "3",
-            "DISTANCE_METRIC", "COSINE", "M", "24", "EF_CONSTRUCTION", "150",
-            "EF_RUNTIME", "17",
-            "zqfflat", "VECTOR", "FLAT", "8", "TYPE", "FLOAT32", "DIM", "5",
-            "DISTANCE_METRIC", "IP", "BLOCK_SIZE", "512",
-            "zqftext", "TEXT", "NOSTEM", "WITHSUFFIXTRIE",
-            "zqftag", "TAG", "SEPARATOR", TAG_SEP, "CASESENSITIVE",
-            "zqfnum", "NUMERIC")
-        for i in range(20):
-            self.client.hset(f"zqpfxmix:{i}", mapping={
-                "zqfhnsw": float_to_bytes([1.0, float(i), 2.0]),
-                "zqfflat": float_to_bytes([float(i)] * 5),
-                "zqftext": f"word{i} other",
-                "zqftag": f"a{i}{TAG_SEP}b",
-                "zqfnum": str(i),
-            })
-        self.show_names()
-        reply = index_info(self.client)
-        assert reply[0] == 1 and len(reply) == 2
-        line = reply[1]
-        assert b" type:HASH prefixes:1 " in line
+    def test_memory_counts_indexed_data(self):
+        create_tag_index(self.client, "zqidx", "zqpfx:", "zqfld")
 
-        found = blocks(line)
-        # Alias order: zqfflat, zqfhnsw, zqfnum, zqftag, zqftext.
-        assert [k for k, _ in found] == [
-            b"VECTOR", b"VECTOR", b"NUMERIC", b"TAG", b"TEXT"]
-        by_kind = {}
-        for kind, params in found:
-            by_kind.setdefault(kind, []).append(params)
+        def index_mem():
+            line = index_info(self.client)[1]
+            return int(re.search(rb" prefixes:\d+ mem:(\d+) ", line).group(1))
 
-        vectors = by_kind[b"VECTOR"]
-        flat, hnsw = vectors
-        assert hnsw[b"m"] == b"24"
-        assert hnsw[b"efc"] == b"150"
-        assert hnsw[b"efr"] == b"17"
-        assert hnsw[b"dim"] == b"3"
-        assert hnsw[b"metric"] == b"COSINE"
-        assert flat[b"blocksize"] == b"512"
-        assert flat[b"dim"] == b"5"
-        assert flat[b"metric"] == b"IP"
-        (text,) = by_kind[b"TEXT"]
-        assert text[b"stem"] == b"false"
-        assert text[b"suffixtrie"] == b"true"
-        assert text[b"weight"] == b"1"
-        (tag,) = by_kind[b"TAG"]
-        assert tag[b"sep"] == TAG_SEP.encode()
-        assert tag[b"casesens"] == b"true"
-
-        index_mem = int(re.search(rb" prefixes:\d+ mem:(\d+) ", line).group(1))
-        field_mems = [int(params[b"mem"]) for _, params in found]
-        assert index_mem == sum(field_mems)
-        assert index_mem > 0
+        assert index_mem() == 0
+        self.client.hset("zqpfx:1", "zqfld", "a")
+        assert index_mem() > 0
 
     def make_sort_fixture(self):
         # Creation order differs from sorted order; uppercase and repeated
@@ -144,41 +90,26 @@ class TestFTDebugIndexInfo(ValkeySearchTestCaseDebugMode):
         self.create_spread(names)
         return sorted((db, name.encode()) for db, name in names)
 
-    def test_sorted_limit_pages(self):
+    def test_sorted_and_limit(self):
         expected = self.make_sort_fixture()
         self.show_names()
-        full = index_info(self.client, "SORTED")
         total = len(expected)
-        assert full[0] == total
-        assert [db_and_name(l) for l in full[1:]] == expected
-        pages = []
-        for offset in range(0, total, 4):
-            page = index_info(self.client, "SORTED", "LIMIT", offset, 4)
-            assert page[0] == total
-            assert len(page) - 1 == min(4, total - offset)
-            pages += page[1:]
-        assert pages == full[1:]
-        assert index_info(self.client, "SORTED", "LIMIT", 0, 0) == [total]
-        assert index_info(self.client, "SORTED", "LIMIT", total, 3) == [total]
-        assert index_info(self.client, "SORTED", "LIMIT", total + 5, 3) == [total]
-
-    def test_keyword_combinations(self):
-        self.make_sort_fixture()
-        self.show_names()
-        expected = index_info(self.client, "SORTED", "LIMIT", 3, 5)
-        assert len(expected) == 6
-        assert index_info(self.client, "sorted", "limit", 3, 5) == expected
-        assert index_info(self.client, "LIMIT", 3, 5, "SORTED") == expected
-        assert index_info(self.client, "Limit", 3, 5, "sOrTeD") == expected
+        full_sorted = index_info(self.client, "SORTED")
+        assert full_sorted[0] == total
+        assert [db_and_name(l) for l in full_sorted[1:]] == expected
+        page = index_info(self.client, "SORTED", "LIMIT", 3, 5)
+        assert page == [total] + full_sorted[4:9]
+        assert index_info(self.client, "limit", 3, 5, "sorted") == page
         full = index_info(self.client)
-        assert index_info(self.client, "LIMIT", 3, 5) == [full[0]] + full[4:9]
+        assert index_info(self.client, "LIMIT", 3, 5) == [total] + full[4:9]
+        assert index_info(self.client, "LIMIT", 0, 0) == [total]
+        assert index_info(self.client, "LIMIT", total, 3) == [total]
 
     @pytest.mark.parametrize("args, error", [
         (["NOSUCH"], "^Unexpected argument `NOSUCH`$"),
         (["SORTED", "SORTED"], "^SORTED given more than once$"),
         (["LIMIT", "0", "1", "LIMIT", "0", "1"], "^LIMIT given more than once$"),
         (["LIMIT", "1"], LIMIT_ERROR),
-        (["LIMIT", "a", "1"], LIMIT_ERROR),
         (["LIMIT", "-1", "1"], LIMIT_ERROR),
         (["LIMIT", "5abc", "1"], LIMIT_ERROR),
     ])

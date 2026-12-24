@@ -79,11 +79,9 @@ namespace options {
 /// Return the maximum number of prefixes allowed per index.
 vmsdk::config::Number& GetMaxPrefixes();
 
-/// Return the maximum length of a tag field.
-vmsdk::config::Number& GetMaxTagFieldLen();
-
-/// Return the maximum length of a numeric field.
-vmsdk::config::Number& GetMaxNumericFieldLen();
+/// Return the maximum length of an index name, an attribute identifier or an
+/// attribute alias.
+vmsdk::config::Number& GetMaxNameLength();
 
 /// Return the maximum number of attributes allowed per index.
 vmsdk::config::Number& GetMaxAttributes();
@@ -136,6 +134,9 @@ struct FlatParameters : public FTCreateVectorParameters {
 absl::Status VerifyPrefixHashTag(
     absl::string_view prefix, std::optional<absl::string_view> index_hash_tag);
 absl::Status VerifyPunctuation(absl::string_view punctuation);
+// Checks name against max-name-length. kind names what it is, e.g. "An index
+// name"; the error does not include the name itself.
+absl::Status VerifyNameLength(absl::string_view name, absl::string_view kind);
 
 absl::StatusOr<data_model::IndexSchema> ParseFTCreateArgs(
     ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);

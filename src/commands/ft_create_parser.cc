@@ -71,6 +71,7 @@ constexpr int kDefaultDimensionsCountLimit{32768};
 constexpr int kDefaultPrefixesCountLimit{8};
 constexpr int kDefaultTagFieldLenLimit{256};
 constexpr int kDefaultNumericFieldLenLimit{128};
+constexpr int kDefaultNameLenLimit{1024 * 1024};
 constexpr size_t kMaxAttributesCount{10000};
 constexpr int kMaxDimensionsCount{64000};
 constexpr int kMaxInitialCap{10000000};
@@ -81,12 +82,14 @@ constexpr int kMaxEfRuntime{1000000};
 constexpr int kMaxPrefixesCount{16};
 constexpr int kMaxTagFieldLen{10000};
 constexpr int kMaxNumericFieldLen{256};
+constexpr int kMaxNameLen{100 * 1024 * 1024};
 constexpr int kTimeoutMs{50000};
 
 constexpr absl::string_view kMaxPrefixesConfig{"max-prefixes"};
 constexpr absl::string_view kMaxTagFieldLenConfig{"max-tag-field-length"};
 constexpr absl::string_view kMaxNumericFieldLenConfig{
     "max-numeric-field-length"};
+constexpr absl::string_view kMaxNameLenConfig{"max-name-length"};
 constexpr absl::string_view kMaxAttributesConfig{"max-attributes"};
 constexpr absl::string_view kMaxVectorAttributesConfig{"max-vector-attributes"};
 constexpr absl::string_view kMaxDimensionsConfig{"max-vector-dimensions"};
@@ -120,8 +123,8 @@ static auto max_prefixes =
             CHECK_RANGE(1, kMaxPrefixesCount, kMaxPrefixesConfig))
         .Build();
 
-/// Register the "--max-tag-field-length" flag. Controls the max length of a tag
-/// field.
+/// Register the "--max-tag-field-length" flag. Deprecated and has no effect:
+/// max-name-length superseded it. Kept so that config files setting it load.
 static auto max_tag_field_len =
     vmsdk::config::NumberBuilder(kMaxTagFieldLenConfig,     // name
                                  kDefaultTagFieldLenLimit,  // default size
@@ -131,8 +134,9 @@ static auto max_tag_field_len =
             CHECK_RANGE(1, kMaxTagFieldLen, kMaxTagFieldLenConfig))
         .Build();
 
-/// Register the "--max-numeric-field-length" flag. Controls the max length of a
-/// numeric field.
+/// Register the "--max-numeric-field-length" flag. Deprecated and has no
+/// effect: max-name-length superseded it. Kept so that config files setting it
+/// load.
 static auto max_numeric_field_len =
     vmsdk::config::NumberBuilder(kMaxNumericFieldLenConfig,     // name
                                  kDefaultNumericFieldLenLimit,  // default size
@@ -140,6 +144,16 @@ static auto max_numeric_field_len =
                                  kMaxNumericFieldLen)           // max size
         .WithValidationCallback(
             CHECK_RANGE(1, kMaxNumericFieldLen, kMaxNumericFieldLenConfig))
+        .Build();
+
+/// Register the "--max-name-length" flag. Controls the max length of an index
+/// name and of each attribute's identifier and alias.
+static auto max_name_len =
+    vmsdk::config::NumberBuilder(kMaxNameLenConfig,     // name
+                                 kDefaultNameLenLimit,  // default size
+                                 1,                     // min size
+                                 kMaxNameLen)           // max size
+        .WithValidationCallback(CHECK_RANGE(1, kMaxNameLen, kMaxNameLenConfig))
         .Build();
 
 /// Register the "--max-attributes" flag. Controls the max number of attributes
@@ -438,14 +452,7 @@ absl::Status ParseVector(vmsdk::ArgsIterator &itr,
   return absl::OkStatus();
 }
 absl::Status ParseNumeric(vmsdk::ArgsIterator &itr,
-                          data_model::Index &index_proto,
-                          absl::string_view attribute_identifier) {
-  const auto max_numeric_identifier_len =
-      options::GetMaxNumericFieldLen().GetValue();
-  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(
-      attribute_identifier.length(), std::nullopt, max_numeric_identifier_len))
-      << "A numeric field can have a maximum length of "
-      << max_numeric_identifier_len << ".";
+                          data_model::Index &index_proto) {
   auto numeric_index_proto = std::make_unique<data_model::NumericIndex>();
   index_proto.set_allocated_numeric_index(numeric_index_proto.release());
   return absl::OkStatus();
@@ -467,13 +474,8 @@ vmsdk::KeyValueParser<FTCreateTagParameters> CreateTagParser() {
       GENERATE_FLAG_PARSER(FTCreateTagParameters, case_sensitive));
   return parser;
 }
-absl::Status ParseTag(vmsdk::ArgsIterator &itr, data_model::Index &index_proto,
-                      absl::string_view attribute_identifier) {
-  const auto max_tag_identifier_len = options::GetMaxTagFieldLen().GetValue();
-  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(
-      attribute_identifier.length(), std::nullopt, max_tag_identifier_len))
-      << "A tag field can have a maximum length of " << max_tag_identifier_len
-      << ".";
+absl::Status ParseTag(vmsdk::ArgsIterator &itr,
+                      data_model::Index &index_proto) {
   auto tag_index_proto = std::make_unique<data_model::TagIndex>();
   static auto parser = CreateTagParser();
   FTCreateTagParameters parameters;
@@ -634,6 +636,10 @@ absl::StatusOr<data_model::Attribute *> ParseAttributeArgs(
   if (!res) {
     attribute_proto->set_alias(attribute_proto->identifier());
   }
+  VMSDK_RETURN_IF_ERROR(
+      VerifyNameLength(attribute_proto->identifier(), "An identifier"));
+  VMSDK_RETURN_IF_ERROR(
+      VerifyNameLength(attribute_proto->alias(), "An attribute name"));
   VMSDK_RETURN_IF_ERROR(ValidateAttributeAlias(attribute_proto->alias()));
   VMSDK_ASSIGN_OR_RETURN(auto index_type, ParseIndexerType(itr));
   auto index_proto = std::make_unique<data_model::Index>();
@@ -642,11 +648,10 @@ absl::StatusOr<data_model::Attribute *> ParseAttributeArgs(
       VMSDK_RETURN_IF_ERROR(ParseVector(itr, *index_proto));
       break;
     case indexes::IndexerType::kTag:
-      VMSDK_RETURN_IF_ERROR(ParseTag(itr, *index_proto, attribute_identifier));
+      VMSDK_RETURN_IF_ERROR(ParseTag(itr, *index_proto));
       break;
     case indexes::IndexerType::kNumeric:
-      VMSDK_RETURN_IF_ERROR(
-          ParseNumeric(itr, *index_proto, attribute_identifier));
+      VMSDK_RETURN_IF_ERROR(ParseNumeric(itr, *index_proto));
       break;
     case indexes::IndexerType::kText:
       VMSDK_RETURN_IF_ERROR(ParseText(itr, *index_proto, schema_text_defaults));
@@ -703,6 +708,14 @@ absl::Status VerifyPunctuation(absl::string_view punctuation) {
   return absl::OkStatus();
 }
 
+absl::Status VerifyNameLength(absl::string_view name, absl::string_view kind) {
+  const auto max_len = options::GetMaxNameLength().GetValue();
+  VMSDK_RETURN_IF_ERROR(
+      vmsdk::VerifyRange(name.length(), std::nullopt, max_len))
+      << kind << " can have a maximum length of " << max_len << ".";
+  return absl::OkStatus();
+}
+
 absl::StatusOr<data_model::IndexSchema> ParseFTCreateArgs(
     ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
   const auto max_attributes_value = options::GetEffectiveMaxAttributes();
@@ -714,6 +727,8 @@ absl::StatusOr<data_model::IndexSchema> ParseFTCreateArgs(
   vmsdk::ArgsIterator itr{argv, argc};
   VMSDK_RETURN_IF_ERROR(
       vmsdk::ParseParamValue(itr, *index_schema_proto.mutable_name()));
+  VMSDK_RETURN_IF_ERROR(
+      VerifyNameLength(index_schema_proto.name(), "An index name"));
   data_model::AttributeDataType on_data_type{
       data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH};
   VMSDK_ASSIGN_OR_RETURN(auto res, ParseParam(kOnParam, false, itr,
@@ -972,12 +987,8 @@ vmsdk::config::Number &GetMaxPrefixes() {
   return dynamic_cast<vmsdk::config::Number &>(*max_prefixes);
 }
 
-vmsdk::config::Number &GetMaxTagFieldLen() {
-  return dynamic_cast<vmsdk::config::Number &>(*max_tag_field_len);
-}
-
-vmsdk::config::Number &GetMaxNumericFieldLen() {
-  return dynamic_cast<vmsdk::config::Number &>(*max_numeric_field_len);
+vmsdk::config::Number &GetMaxNameLength() {
+  return dynamic_cast<vmsdk::config::Number &>(*max_name_len);
 }
 
 vmsdk::config::Number &GetMaxAttributes() {

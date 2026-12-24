@@ -39,13 +39,14 @@ The module also has developer-only configurations, intended for testing and diag
 | search.max-indexes                            | Number | 1000 | Controls the maximum number of search indexes that can be created in the system. Range: 1 to 10000000. |
 | search.max-mutation-queue-size-on-restore     | Number | 10000 | Limits the mutation queue size during RDB restore to prevent memory spikes. Range: 1 to 1000000. |
 | search.max-nonvector-search-results-fetched   | Number | 100000 | Maximum number of matches retained per shard by a non-vector query. See [Vector Range Match](search-query.md#vector-range-match) for `VECTOR_RANGE` behavior. Range: 0 to 4294967295. |
-| search.max-numeric-field-length               | Number | 128 | Controls the max length of a numeric field. Range: 1 to 256. |
+| search.max-name-length                        | Number | 1048576 | Controls the max length, in bytes, of an index name and of each attribute's identifier and name (alias). Range: 1 to 104857600. |
+| search.max-numeric-field-length               | Number | 128 | Deprecated and has no effect; superseded by `search.max-name-length`. Range: 1 to 256. |
 | search.max-prefixes                           | Number | 8 | Controls the max number of prefixes per index. Range: 1 to 16. |
 | search.max-query-queue-depth                  | Number | 100000 | When the reader thread pool queue reaches this depth, FT.SEARCH, FT.AGGREGATE and FT.HYBRID are rejected with `Search query queue depth exceeded` before fan-out. Checked on each node that receives the query. 0 means unlimited. Range: 0 to 2147483647. |
 | search.max-regex-pattern-bytes                | Number | 1024 | Maximum length (bytes) of the `REGEX` pattern accepted by `FT._LIST`. Range: 1 to 1048576. |
 | search.max-search-result-fields-count         | Number | 500 | Controls the max number of fields in the content of the search response. Range: 1 to 1000. |
 | search.max-search-result-record-size          | Number | 5242880 | Controls the max content size for a record in the search response. Range: 100 to 10485760. |
-| search.max-tag-field-length                   | Number | 256 | Controls the max length of a tag field. Range: 1 to 10000. |
+| search.max-tag-field-length                   | Number | 256 | Deprecated and has no effect; superseded by `search.max-name-length`. Range: 1 to 10000. |
 | search.max-term-expansions                    | Number | 200 | Maximum number of words to search in text operations (prefix, suffix, fuzzy) to limit memory usage. Range: 1 to 100000. |
 | search.max-timeout-ms                         | Number | 60000 | Controls the maximum allowed TIMEOUT value, in milliseconds, for FT.SEARCH, FT.AGGREGATE and FT.HYBRID. Range: 1 to 60000. |
 | search.max-vector-attributes                  | Number | 1000 | Deprecated alias of `search.max-attributes`; used instead of it only when explicitly set. Range: 1 to 10000. |

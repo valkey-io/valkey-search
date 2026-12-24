@@ -306,6 +306,10 @@ TEST_P(MaxLimitTest, MaxLimitTests) {
   // Try to create an index that exceeds the limit
   ExecuteFTCreateCommand(&fake_ctx_, test_case.exceed_argv, VALKEYMODULE_OK,
                          test_case.expected_error_message);
+
+  if (test_case.reset_limit_func) {
+    VMSDK_EXPECT_OK(test_case.reset_limit_func(0));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -346,44 +350,60 @@ INSTANTIATE_TEST_SUITE_P(
                 "(3) exceeds the maximum allowed (2)\r\n",
         },
         {
-            .test_name = "MaxTagFieldLengthLimit",
+            .test_name = "MaxNameLengthLimitIdentifier",
             .set_limit_func =
                 [](long long value) {
-                  return options::GetMaxTagFieldLen().SetValue(5);
+                  return options::GetMaxNameLength().SetValue(17);
                 },
-            .valid_argv = {"FT.CREATE", "test_index_schema", "schema", "vector",
-                           "vector", "Flat", "8", "TYPE", "FLOAT32", "DIM",
-                           "100", "DISTANCE_METRIC", "IP", "INITIAL_CAP",
-                           "15000", "field", "tag", "separator", "|"},
-            .exceed_argv = {"FT.CREATE", "test_index_schema2", "schema",
-                            "vector", "vector", "Flat", "8", "TYPE", "FLOAT32",
-                            "DIM", "100", "DISTANCE_METRIC", "IP",
-                            "INITIAL_CAP", "15000", "field_too_long", "tag",
-                            "separator", "|"},
+            .reset_limit_func =
+                [](long long value) {
+                  return options::GetMaxNameLength().SetValue(1024 * 1024);
+                },
+            .valid_argv = {"FT.CREATE", "test_index_schema", "schema", "field",
+                           "tag"},
+            .exceed_argv = {"FT.CREATE", "test_index_2", "schema",
+                            "field_that_is_too_long", "tag"},
             .expected_error_message =
-                "-Invalid field type for field `field_too_long`: "
-                "Invalid range: Value above maximum; A tag field can have a "
-                "maximum length of 5.\r\n",
+                "-Invalid field type for field `field_that_is_too_long`: "
+                "Invalid range: Value above maximum; An identifier can have a "
+                "maximum length of 17.\r\n",
         },
         {
-            .test_name = "MaxNumericFieldLengthLimit",
+            .test_name = "MaxNameLengthLimitAlias",
             .set_limit_func =
                 [](long long value) {
-                  return options::GetMaxNumericFieldLen().SetValue(5);
+                  return options::GetMaxNameLength().SetValue(17);
                 },
-            .valid_argv = {"FT.CREATE", "test_index_schema", "schema", "vector",
-                           "vector", "Flat", "8", "TYPE", "FLOAT32", "DIM",
-                           "100", "DISTANCE_METRIC", "IP", "INITIAL_CAP",
-                           "15000", "field", "numeric"},
-            .exceed_argv = {"FT.CREATE", "test_index_schema2", "schema",
-                            "vector", "vector", "Flat", "8", "TYPE", "FLOAT32",
-                            "DIM", "100", "DISTANCE_METRIC", "IP",
-                            "INITIAL_CAP", "15000", "field_too_long",
-                            "numeric"},
+            .reset_limit_func =
+                [](long long value) {
+                  return options::GetMaxNameLength().SetValue(1024 * 1024);
+                },
+            .valid_argv = {"FT.CREATE", "test_index_schema", "schema", "field",
+                           "AS", "alias", "numeric"},
+            .exceed_argv = {"FT.CREATE", "test_index_2", "schema", "field",
+                            "AS", "alias_that_is_too_long", "numeric"},
             .expected_error_message =
-                "-Invalid field type for field `field_too_long`: "
-                "Invalid range: Value above maximum; A numeric field can have "
-                "a maximum length of 5.\r\n",
+                "-Invalid field type for field `field`: Invalid range: Value "
+                "above maximum; An attribute name can have a maximum length "
+                "of 17.\r\n",
+        },
+        {
+            .test_name = "MaxNameLengthLimitIndexName",
+            .set_limit_func =
+                [](long long value) {
+                  return options::GetMaxNameLength().SetValue(17);
+                },
+            .reset_limit_func =
+                [](long long value) {
+                  return options::GetMaxNameLength().SetValue(1024 * 1024);
+                },
+            .valid_argv = {"FT.CREATE", "test_index_schema", "schema", "field",
+                           "text"},
+            .exceed_argv = {"FT.CREATE", "test_index_schema_too_long", "schema",
+                            "field", "text"},
+            .expected_error_message =
+                "-Invalid range: Value above maximum; An index name can have a "
+                "maximum length of 17.\r\n",
         },
         {
             .test_name = "MaxAttributesLimit",

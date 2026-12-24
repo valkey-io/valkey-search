@@ -543,6 +543,8 @@ absl::Status SchemaManager::ValidateIndexSchema(
   // unset; every version that supports TEXT sets them.
   const bool has_text = text_count > 0;
 
+  PROTOBUF_VALIDATE_FIELD(ValidateWith, schema, name, VerifyNameLength,
+                          "An index name");
   PROTOBUF_VALIDATE_FIELD(ValidateCount, schema, subscribed_key_prefixes, 0,
                           options::GetMaxPrefixes().GetValue());
   PROTOBUF_VALIDATE_FIELD(ValidateEach, schema, subscribed_key_prefixes,
@@ -558,6 +560,11 @@ absl::Status SchemaManager::ValidateIndexSchema(
   PROTOBUF_VALIDATE_FIELD(ValidateUnique, schema, attributes,
                           &data_model::Attribute::alias, "alias");
   for (const auto &attribute : schema.attributes()) {
+    // Name lengths are checked the same way for every index type.
+    PROTOBUF_VALIDATE_FIELD(ValidateWith, attribute, identifier,
+                            VerifyNameLength, "An identifier");
+    PROTOBUF_VALIDATE_FIELD(ValidateWith, attribute, alias, VerifyNameLength,
+                            "An attribute name");
     VMSDK_RETURN_IF_ERROR(ValidateAttribute(attribute));
   }
   if (text_count > kMaxTextFieldsCount) {

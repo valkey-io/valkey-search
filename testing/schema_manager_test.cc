@@ -23,6 +23,7 @@
 #include "gmock/gmock.h"
 #include "google/protobuf/text_format.h"
 #include "gtest/gtest.h"
+#include "src/commands/ft_create_parser.h"
 #include "src/coordinator/metadata_manager.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
@@ -917,6 +918,22 @@ absl::Status Validate(const data_model::IndexSchema &schema) {
       Pack(schema));
 }
 
+// Lowers max-name-length for one test, so that names over the limit are cheap
+// to build. Every name in ValidSchema() fits within kTestMaxNameLength.
+constexpr int kTestMaxNameLength = 16;
+class ScopedMaxNameLength {
+ public:
+  ScopedMaxNameLength() : saved_(options::GetMaxNameLength().GetValue()) {
+    VMSDK_EXPECT_OK(options::GetMaxNameLength().SetValue(kTestMaxNameLength));
+  }
+  ~ScopedMaxNameLength() {
+    VMSDK_EXPECT_OK(options::GetMaxNameLength().SetValue(saved_));
+  }
+
+ private:
+  int64_t saved_;
+};
+
 // The attributes of ValidSchema(), by position.
 enum { kHnsw, kFlat, kTag, kNumeric, kText };
 
@@ -948,6 +965,26 @@ TEST_F(SchemaManagerTest, ValidateMetadataAcceptsValidSchemas) {
   legacy.clear_punctuation();
   legacy.clear_min_stem_size();
   VMSDK_EXPECT_OK(Validate(legacy));
+
+  // max-name-length superseded the per-type identifier limits of 256 (TAG)
+  // and 128 (NUMERIC) bytes.
+  auto past_old_limits = ValidSchema();
+  past_old_limits.mutable_attributes(kTag)->set_identifier(
+      std::string(257, 'n'));
+  past_old_limits.mutable_attributes(kNumeric)->set_identifier(
+      std::string(129, 'n'));
+  VMSDK_EXPECT_OK(Validate(past_old_limits));
+
+  {
+    // Names of exactly max-name-length are accepted.
+    ScopedMaxNameLength limit;
+    auto longest = ValidSchema();
+    const std::string name(kTestMaxNameLength, 'n');
+    longest.set_name(name);
+    longest.mutable_attributes(kTag)->set_identifier(name);
+    longest.mutable_attributes(kNumeric)->set_alias(name);
+    VMSDK_EXPECT_OK(Validate(longest));
+  }
 
   auto hash_tagged = ValidSchema();
   hash_tagged.set_name("{tag}idx");
@@ -990,6 +1027,7 @@ class SchemaManagerValidateInvalidTest
     : public ValkeySearchTestWithParam<InvalidSchemaCase> {};
 
 TEST_P(SchemaManagerValidateInvalidTest, Rejects) {
+  ScopedMaxNameLength limit;
   auto schema = ValidSchema();
   GetParam().mutate(schema);
   auto status = Validate(schema);
@@ -1068,14 +1106,17 @@ INSTANTIATE_TEST_SUITE_P(
          [](auto &s) { s.set_query_timeout_ms(0); }},
         {"index_type_not_set", "Index.index_type",
          [](auto &s) { s.mutable_attributes(0)->clear_index(); }},
-        {"tag_identifier_too_long", "Attribute.identifier",
+        {"index_name_too_long", "IndexSchema.name",
+         [](auto &s) { s.set_name(std::string(kTestMaxNameLength + 1, 's')); }},
+        {"identifier_too_long", "Attribute.identifier",
          [](auto &s) {
-           s.mutable_attributes(kTag)->set_identifier(std::string(1000, 's'));
+           s.mutable_attributes(kText)->set_identifier(
+               std::string(kTestMaxNameLength + 1, 's'));
          }},
-        {"numeric_identifier_too_long", "Attribute.identifier",
+        {"alias_too_long", "Attribute.alias",
          [](auto &s) {
-           s.mutable_attributes(kNumeric)->set_identifier(
-               std::string(1000, 's'));
+           s.mutable_attributes(kHnsw)->set_alias(
+               std::string(kTestMaxNameLength + 1, 's'));
          }},
         {"tag_separator_empty", "TagIndex.separator",
          [](auto &s) {

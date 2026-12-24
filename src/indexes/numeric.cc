@@ -19,10 +19,8 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
-#include "src/commands/ft_create_parser.h"
 #include "src/indexes/index_base.h"
 #include "src/query/predicate.h"
-#include "src/utils/proto_validation.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search_options.h"
 #include "vmsdk/src/type_conversions.h"
@@ -45,9 +43,9 @@ Numeric::Numeric(const data_model::NumericIndex &numeric_index_proto)
   index_ = std::make_unique<TreeType>();
 }
 
-absl::Status Numeric::ValidateProto(const data_model::Attribute &attribute) {
-  PROTOBUF_VALIDATE_FIELD(ValidateLength, attribute, identifier, 0,
-                          options::GetMaxNumericFieldLen().GetValue());
+absl::Status Numeric::ValidateProto(
+    [[maybe_unused]] const data_model::Attribute &attribute) {
+  // A numeric index has no settings of its own to check.
   return absl::OkStatus();
 }
 

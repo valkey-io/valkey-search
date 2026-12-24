@@ -110,6 +110,31 @@ std::string Tag::Normalize(absl::string_view tag) const {
   return out;
 }
 
+absl::flat_hash_set<std::string> Tag::NormalizeTags(
+    const absl::flat_hash_set<absl::string_view> &tags) const {
+  absl::flat_hash_set<std::string> normalized;
+  normalized.reserve(tags.size());
+  for (const auto &tag : tags) {
+    normalized.insert(Normalize(tag));
+  }
+  return normalized;
+}
+
+template <typename TagSet>
+void Tag::ApplyTagDiff(const InternedStringPtr &key, const TagSet &old_tags,
+                       const TagSet &new_tags) {
+  for (const auto &tag : new_tags) {
+    if (!old_tags.contains(tag)) {
+      IndexTagForKey(tag, key);
+    }
+  }
+  for (const auto &tag : old_tags) {
+    if (!new_tags.contains(tag)) {
+      DeindexTagForKey(tag, key);
+    }
+  }
+}
+
 void Tag::IndexTagForKey(absl::string_view tag, const InternedStringPtr &key) {
   std::string norm = Normalize(tag);
   MutateCtx ctx{&key, /*insert=*/true};
@@ -259,19 +284,18 @@ absl::StatusOr<RecordResult> Tag::ModifyRecord(const InternedStringPtr &key,
         absl::StrCat("Key `", key->Str(), "` not found"));
   }
   auto &tag_info = it->second;
+  // Interning makes equal values share a pointer.
+  if (tag_info.raw_tag_string == interned_data) {
+    return RecordResult::kAdded;
+  }
   auto old_parsed_tags = ParseRecordTags(*tag_info.raw_tag_string, separator_);
 
-  // insert new tags that are not present in the old tags.
-  for (const auto &tag : new_parsed_tags) {
-    if (!old_parsed_tags.contains(tag)) {
-      IndexTagForKey(tag, key);
-    }
-  }
-  // remove old tags that are not present in the new tags.
-  for (const auto &tag : old_parsed_tags) {
-    if (!new_parsed_tags.contains(tag)) {
-      DeindexTagForKey(tag, key);
-    }
+  if (case_sensitive_) {
+    ApplyTagDiff(key, old_parsed_tags, new_parsed_tags);
+  } else {
+    auto old_tags = NormalizeTags(old_parsed_tags);
+    auto new_tags = NormalizeTags(new_parsed_tags);
+    ApplyTagDiff(key, old_tags, new_tags);
   }
 
   tag_info.raw_tag_string = std::move(interned_data);

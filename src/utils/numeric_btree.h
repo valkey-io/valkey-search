@@ -71,8 +71,8 @@ class NumericBTree {
   enum class Kind : uint8_t { kLeaf, kInternal };
 
   struct NodeBase {
-    Kind kind;
-    uint16_t n;
+    Kind kind{Kind::kLeaf};
+    uint16_t n{0};
     bool IsLeaf() const { return kind == Kind::kLeaf; }
   };
 
@@ -89,16 +89,12 @@ class NumericBTree {
   struct Internal : NodeBase {
     // Each value is unique to one leaf entry, so a single double per
     // separator is enough to disambiguate routing.
-    double separators[kInternalCap];
-    NodeBase *children[kInternalCap + 1];
-    uint64_t subtree_count[kInternalCap + 1];
+    double separators[kInternalCap]{};
+    NodeBase *children[kInternalCap + 1]{};
+    uint64_t subtree_count[kInternalCap + 1]{};
     Internal() {
       this->kind = Kind::kInternal;
       this->n = 0;
-      for (int i = 0; i <= kInternalCap; ++i) {
-        children[i] = nullptr;
-        subtree_count[i] = 0;
-      }
     }
   };
 

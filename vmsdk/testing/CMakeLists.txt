@@ -51,6 +51,15 @@ target_include_directories(epoch_reclamation_test
 target_link_libraries(epoch_reclamation_test PUBLIC vmsdklib)
 finalize_test_flags(epoch_reclamation_test)
 
+set(SRCS_MEMORY_ALLOCATION_TEST
+    ${CMAKE_CURRENT_LIST_DIR}/memory_allocation_test.cc)
+add_executable(memory_allocation_test ${SRCS_MEMORY_ALLOCATION_TEST})
+target_include_directories(memory_allocation_test
+                           PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(memory_allocation_test PUBLIC vmsdklib)
+target_link_libraries(memory_allocation_test PUBLIC vmsdk_testing_infra)
+finalize_test_flags(memory_allocation_test)
+
 set(SRCS_MODULE_TYPE_TEST ${CMAKE_CURRENT_LIST_DIR}/module_type_test.cc)
 add_executable(module_type_test ${SRCS_MODULE_TYPE_TEST})
 target_include_directories(module_type_test PUBLIC ${CMAKE_CURRENT_LIST_DIR})
@@ -135,8 +144,7 @@ target_link_libraries(latency_sampler_test PUBLIC vmsdklib)
 target_link_libraries(latency_sampler_test PUBLIC vmsdk_testing_infra)
 finalize_test_flags(latency_sampler_test)
 
-string(TOLOWER "$ENV{SAN_BUILD}" SAN_BUILD_LOWER)
-if("${SAN_BUILD_LOWER}" STREQUAL "no")
+if("${SAN_BUILD_LOWER}" STREQUAL "no" AND BUILD_BENCHMARKS)
     set(SRCS_SHARDED_ATOMIC_BENCH ${CMAKE_CURRENT_LIST_DIR}/sharded_atomic_benchmark.cc)
     add_executable(sharded_atomic_benchmark ${SRCS_SHARDED_ATOMIC_BENCH})
     target_include_directories(sharded_atomic_benchmark PUBLIC ${CMAKE_CURRENT_LIST_DIR})
@@ -145,7 +153,5 @@ if("${SAN_BUILD_LOWER}" STREQUAL "no")
     target_link_libraries(sharded_atomic_benchmark PUBLIC valkey_module)
     target_link_libraries(sharded_atomic_benchmark PUBLIC benchmark::benchmark)
     target_link_libraries(sharded_atomic_benchmark PUBLIC benchmark::benchmark_main)
-    finalize_test_flags(sharded_atomic_benchmark)
-    # A benchmark, not a test: no assertions, and it saturates every core.
-    set_tests_properties(sharded_atomic_benchmark PROPERTIES DISABLED TRUE)
+    finalize_benchmark_flags(sharded_atomic_benchmark)
 endif()

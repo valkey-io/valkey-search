@@ -440,6 +440,65 @@ static vmsdk::info_field::Integer vector_registry_chunk_count(
       return FixedSizeAllocator::GlobalChunkCount();
     }));
 
+// Deprecated: the vector externalizer was replaced by the VectorRegistry in
+// 1.3.0 (see the vector_registry_* fields). These fields are kept, always
+// reporting 0, so INFO consumers written against 1.2.x keep working. They are
+// hidden once search.emulate-release is 2.0.0 or later, where breaking changes
+// are allowed.
+static vmsdk::info_field::Integer vector_externing_entry_count(
+    "vector_externing", "vector_externing_entry_count",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
+static vmsdk::info_field::Integer vector_externing_hash_extern_errors(
+    "vector_externing", "vector_externing_hash_extern_errors",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
+static vmsdk::info_field::Integer vector_externing_generated_value_cnt(
+    "vector_externing", "vector_externing_generated_value_cnt",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
+static vmsdk::info_field::Integer vector_externing_num_lru_entries(
+    "vector_externing", "vector_externing_num_lru_entries",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
+static vmsdk::info_field::Integer vector_externing_lru_promote_cnt(
+    "vector_externing", "vector_externing_lru_promote_cnt",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
+static vmsdk::info_field::Integer vector_externing_deferred_entry_cnt(
+    "vector_externing", "vector_externing_deferred_entry_cnt",
+    vmsdk::info_field::IntegerBuilder()
+        .App()
+        .Computed([]() -> long long { return 0; })
+        .VisibleIf([]() -> bool {
+          return !options::EnabledInVersion(2, 0, 0);
+        }));
+
 static vmsdk::info_field::Integer ft_internal_update_process_failures_cnt(
     "coordinator", "ft_internal_update_process_failures_cnt",
     vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
@@ -729,6 +788,42 @@ static vmsdk::info_field::Integer coordinator_bytes_in(
         .App()
         .Computed([]() -> long long {
           return Metrics::GetStats().coordinator_bytes_in;
+        })
+        .VisibleIf([]() -> bool {
+          return ValkeySearch::Instance().UsingCoordinator();
+        }));
+
+// Fan-outs that took the bounded content path.
+static vmsdk::info_field::Integer bounded_content_queries(
+    "coordinator", "bounded_content_queries",
+    vmsdk::info_field::IntegerBuilder()
+        .Dev()
+        .Computed([]() -> long long {
+          return Metrics::GetStats().bounded_content_queries;
+        })
+        .VisibleIf([]() -> bool {
+          return ValkeySearch::Instance().UsingCoordinator();
+        }));
+
+// Bounded content fan-outs re-run with full content.
+static vmsdk::info_field::Integer bounded_content_restarts(
+    "coordinator", "bounded_content_restarts",
+    vmsdk::info_field::IntegerBuilder()
+        .Dev()
+        .Computed([]() -> long long {
+          return Metrics::GetStats().bounded_content_restarts;
+        })
+        .VisibleIf([]() -> bool {
+          return ValkeySearch::Instance().UsingCoordinator();
+        }));
+
+// Bounded content fan-outs that needed a restart but were out of time.
+static vmsdk::info_field::Integer bounded_content_restart_timeouts(
+    "coordinator", "bounded_content_restart_timeouts",
+    vmsdk::info_field::IntegerBuilder()
+        .Dev()
+        .Computed([]() -> long long {
+          return Metrics::GetStats().bounded_content_restart_timeouts;
         })
         .VisibleIf([]() -> bool {
           return ValkeySearch::Instance().UsingCoordinator();

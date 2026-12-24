@@ -9,6 +9,7 @@
 
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
@@ -22,15 +23,20 @@
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "src/commands/ft_create_parser.h"
 #include "src/index_schema.h"
 #include "src/indexes/index_base.h"
 #include "src/indexes/numeric.h"
+#include "src/indexes/scoring/scorer.h"
 #include "src/indexes/tag.h"
 #include "src/indexes/text.h"
-#include "src/indexes/text/lexer.h"
+#include "src/indexes/text/language.h"
+#include "src/indexes/text/unicode_normalizer.h"
 #include "src/query/predicate.h"
+#include "src/utils/scanner.h"
 #include "src/valkey_search_options.h"
 #include "vmsdk/src/status/status_macros.h"
+#include "vmsdk/src/utils.h"
 
 namespace valkey_search {
 
@@ -385,7 +391,8 @@ FilterParser::ParseVectorRangeQueryAttributes() {
         return absl::InvalidArgumentError(
             "$epsilon must be a valid non-negative number");
       }
-      if (epsilon_val < 0) {
+      // Zeros are rejected by the HNSW check below.
+      if (indexes::scoring::IsNegativeNonZero(epsilon_val)) {
         return absl::InvalidArgumentError(
             "$epsilon must be a valid non-negative number");
       }
@@ -409,8 +416,8 @@ absl::StatusOr<std::unique_ptr<query::VectorRangePredicate>>
 FilterParser::ParseVectorRangePredicate(const std::string& attribute_alias) {
   // At entry: "@<attribute_alias>:[VECTOR_RANGE" has already been consumed by
   // ParseExpression. We now parse the remainder of the bracket contents:
-  //   <radius> $<blob_param> [AS <name>] ]
-  // (EF_RUNTIME is parsed and ignored), followed by optional suffix
+  //   <radius> $<blob_param> [EF_RUNTIME <ef>] [AS <name>] ]
+  // followed by optional suffix
   // query attributes: ]=>{$yield_distance_as: ...}
   auto index = index_schema_.GetIndex(attribute_alias);
   if (!index.ok()) {
@@ -462,15 +469,27 @@ FilterParser::ParseVectorRangePredicate(const std::string& attribute_alias) {
   // Parse optional parameters: EF_RUNTIME <value>, AS <name>
   std::optional<std::string> score_as;
   std::optional<double> epsilon;
+  std::optional<size_t> ef_runtime;
+  std::string ef_runtime_param_name;
   SkipWhitespace();
   while (!IsEnd() && Peek() != ']') {
     // Try to match known optional parameter keywords
     if (MatchInsensitive("EF_RUNTIME")) {
-      // Parsed and ignored: HNSW SearchRange sets ef from
-      // search.max-nonvector-search-results-fetched.
+      // Overrides the HNSW field's EF_RUNTIME for the initial range beam;
+      // FLAT ignores it. search.max-nonvector-search-results-fetched caps the
+      // results retained by either algorithm.
       VMSDK_ASSIGN_OR_RETURN(auto ef_value,
                              ParseToken("]", "EF_RUNTIME argument is missing"));
-      (void)ef_value;
+      if (!ef_value.empty() && ef_value[0] == '$') {
+        // Resolved from PARAMS, and checked, after parsing. An empty name
+        // would read as "no override", so reject it like the other $params.
+        if (ef_value.size() == 1) {
+          return absl::InvalidArgumentError("EF_RUNTIME argument is missing");
+        }
+        ef_runtime_param_name = ef_value.substr(1);
+      } else {
+        VMSDK_ASSIGN_OR_RETURN(ef_runtime, ParseVectorRangeEfRuntime(ef_value));
+      }
     } else if (MatchInsensitive("AS")) {
       VMSDK_ASSIGN_OR_RETURN(auto as_name,
                              ParseToken("]", "AS argument is missing"));
@@ -505,14 +524,12 @@ FilterParser::ParseVectorRangePredicate(const std::string& attribute_alias) {
       }
       if (attrs.epsilon.has_value()) {
         // For compatibility, $epsilon is an HNSW-only knob and must be strictly
-        // positive: reject it on FLAT indexes and reject a value of 0. (The
-        // value is not yet forwarded to the range traversal; see
-        // SearchVectorRangeQuery.)
+        // positive: reject it on FLAT indexes and reject a value of 0.
         if (index.value()->GetIndexerType() != indexes::IndexerType::kHNSW) {
           return absl::InvalidArgumentError(
               "Invalid option (Error parsing vector similarity parameters)");
         }
-        if (attrs.epsilon.value() <= 0) {
+        if (indexes::scoring::IsZero(attrs.epsilon.value())) {
           return absl::InvalidArgumentError(
               "Invalid option (Error parsing vector similarity parameters)");
         }
@@ -531,7 +548,27 @@ FilterParser::ParseVectorRangePredicate(const std::string& attribute_alias) {
   if (!radius_param_name.empty()) {
     predicate->SetRadiusParamName(std::move(radius_param_name));
   }
+  predicate->SetEfRuntime(ef_runtime);
+  if (!ef_runtime_param_name.empty()) {
+    predicate->SetEfRuntimeParamName(std::move(ef_runtime_param_name));
+  }
   return predicate;
+}
+
+absl::StatusOr<size_t> ParseVectorRangeEfRuntime(absl::string_view value) {
+  // Bounded with KNN's EF_RUNTIME check and error text. SimpleAtoi, unlike
+  // vmsdk::To, rejects trailing characters.
+  int64_t ef = 0;
+  if (!absl::SimpleAtoi(value, &ef)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("`", value, "` is not a valid numeric value"));
+  }
+  const auto max_ef_runtime = options::GetMaxEfRuntime().GetValue();
+  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(ef, 1, max_ef_runtime))
+      << "`EF_RUNTIME` must be a positive integer greater than 0 and "
+         "cannot exceed "
+      << max_ef_runtime << ".";
+  return static_cast<size_t>(ef);
 }
 
 absl::StatusOr<absl::string_view> FilterParser::ParseTagString() {
@@ -651,6 +688,20 @@ absl::StatusOr<FilterParseResults> FilterParser::Parse() {
     results.is_match_all = true;
     return results;
   }
+  // Malformed UTF-8, compat-gated (see COMPATIBILITY.md):
+  //   >= 1.3.0: reject the whole expression (all field types).
+  //   <  1.3.0: 1.2 behavior — only TEXT tokens substitute U+FFFD (below);
+  //             tag/numeric keep raw bytes for exact match.
+  expression_valid_utf8_ = utils::Scanner::IsValidUtf8(expression_);
+  if (!expression_valid_utf8_) {
+    VMSDK_RETURN_IF_ERROR(VALKEY_SEARCH_COMPATIBILITY_FIX(
+        1, 3, 0, "filter_parser_invalid_utf8_expression",
+        []() -> absl::Status {
+          return absl::InvalidArgumentError(
+              "Invalid UTF-8 in query expression");
+        },
+        []() -> absl::Status { return absl::OkStatus(); }));
+  }
   filter_identifiers_.clear();
   pos_ = 0;
   VMSDK_ASSIGN_OR_RETURN(auto parse_result, ParseExpression(0));
@@ -752,6 +803,41 @@ absl::StatusOr<std::unique_ptr<query::Predicate>> FilterParser::WrapPredicate(
       logical_operator, std::move(children), options_.slop, options_.inorder);
 };
 
+// --- Multi-byte helpers for non-ASCII punctuation detection ---
+
+bool FilterParser::IsNonAsciiDelimiter(
+    const indexes::text::PunctuationSet& punct) {
+  // Decode the multi-byte codepoint at pos_ and check if it's a delimiter.
+  utils::Scanner s(expression_.substr(pos_));
+  utils::Scanner::Char cp = s.NextUtf8();
+  if (cp == utils::Scanner::kInvalidCp || cp == utils::Scanner::kEOF) {
+    return false;
+  }
+  if (punct.Contains(static_cast<uint32_t>(cp))) {
+    pos_ += s.LastUtf8ByteLen();
+    return true;
+  }
+  return false;
+}
+
+void FilterParser::ConsumeNonAsciiByte(std::string& dest) {
+  // Malformed bytes are kept raw here and sanitized per token in
+  // NormalizeTextToken, matching how 1.2 built and then case-folded a token.
+  utils::Scanner s(expression_.substr(pos_));
+  s.NextUtf8();
+  uint8_t len = s.LastUtf8ByteLen();
+  dest.append(expression_.data() + pos_, len);
+  pos_ += len;
+}
+
+void FilterParser::NormalizeTextToken(const indexes::text::Language& language,
+                                      std::string& token) const {
+  if (!expression_valid_utf8_ && !utils::Scanner::IsValidUtf8(token)) {
+    token = indexes::text::UnicodeNormalizer::ReplaceInvalidUtf8(token);
+  }
+  language.NormalizeInPlace(token);
+}
+
 // Handles backslash escaping for both quoted and unquoted text
 // Escape Syntax:
 // \\ -> \
@@ -759,33 +845,30 @@ absl::StatusOr<std::unique_ptr<query::Predicate>> FilterParser::WrapPredicate(
 // \<non-punctuation> -> (break to new token)<non-punctuation>...
 // \<EOL> -> Return error
 absl::StatusOr<bool> FilterParser::HandleBackslashEscape(
-    const indexes::text::Lexer& lexer, std::string& processed_content) {
+    const indexes::text::PunctuationSet& punct,
+    std::string& processed_content) {
   if (!Match('\\', false)) {
     // No backslash, continue normal processing of the same token.
     return true;
   }
   if (!IsEnd()) {
-    char next_ch = Peek();
-    if (next_ch == '\\' || lexer.IsPunctuation(next_ch)) {
-      // If Double backslash, retain the double backslash
-      // If Single backslash with punct on right, retain the char on right
-      processed_content.push_back(next_ch);
-      ++pos_;
-      // Continue parsing the same token.
-      return true;
-    } else {
-      // Backslash before non-punctuation
-      if (lexer.IsPunctuation('\\')) {
-        // Backslash is punctuation → break to new token (standard unicode
-        // segmentation)
-        return false;
-      } else {
-        // Backslash not punctuation → keep letter, continue
-        processed_content.push_back(next_ch);
-        ++pos_;
-        return true;
-      }
+    // Delegate to the shared escape resolver so that both ASCII and non-ASCII
+    // escaped punctuation (e.g. Arabic ، U+060C) are handled consistently
+    // with the ingestion tokenizer.
+    uint8_t n =
+        indexes::text::ResolveBackslashEscape(expression_.substr(pos_), punct);
+    if (n == 0) {
+      // Backslash is punctuation → break to new token (standard unicode
+      // segmentation)
+      return false;
     }
+    // If Double backslash, retain the double backslash
+    // If Single backslash with punct on right, retain the char on right
+    // If Backslash not punctuation → keep letter, continue
+    processed_content.append(expression_.data() + pos_, n);
+    pos_ += n;
+    // Continue parsing the same token.
+    return true;
   } else {
     // Unescaped backslash at end of input is invalid.
     return absl::InvalidArgumentError(
@@ -806,11 +889,13 @@ absl::StatusOr<bool> FilterParser::HandleBackslashEscape(
 absl::StatusOr<FilterParser::TokenResult> FilterParser::ParseQuotedTextToken(
     std::shared_ptr<indexes::text::TextIndexSchema> text_index_schema,
     const std::optional<std::string>& field_or_default, char delim) {
-  const auto& lexer = text_index_schema->GetLexer();
+  const auto& language = text_index_schema->GetLanguage();
+  const auto& punct = text_index_schema->GetTokenizerConfig().punct_set;
   std::string processed_content;
+
   while (!IsEnd()) {
     VMSDK_ASSIGN_OR_RETURN(bool should_continue,
-                           HandleBackslashEscape(lexer, processed_content));
+                           HandleBackslashEscape(punct, processed_content));
     if (!should_continue) {
       break;
     }
@@ -818,14 +903,25 @@ absl::StatusOr<FilterParser::TokenResult> FilterParser::ParseQuotedTextToken(
     char ch = Peek();
     if (ch == delim) break;
     if (ch == '\\') continue;  // Don't break on backslash
-    if (lexer.IsPunctuation(ch)) break;
+    // Check if the character is a word boundary (punctuation).
+    if (utils::Scanner::IsAscii(static_cast<unsigned char>(ch))) {
+      if (punct.Contains(static_cast<unsigned char>(ch))) break;
+    } else {
+      // Non-ASCII: decode codepoint and check for non-ASCII punctuation
+      // (e.g., French «», Arabic ،). If it's a delimiter, break.
+      if (IsNonAsciiDelimiter(punct)) break;
+      // Not a delimiter — consume the full multi-byte sequence as word content.
+      ConsumeNonAsciiByte(processed_content);
+      continue;
+    }
     processed_content.push_back(ch);
     ++pos_;
   }
+
   if (processed_content.empty()) {
     return FilterParser::TokenResult{nullptr, false};
   }
-  lexer.NormalizeLowerCaseInPlace(processed_content);
+  NormalizeTextToken(language, processed_content);
   FieldMaskPredicate field_mask;
   VMSDK_RETURN_IF_ERROR(
       SetupTextFieldConfiguration(field_mask, field_or_default, false));
@@ -851,16 +947,18 @@ absl::StatusOr<FilterParser::TokenResult> FilterParser::ParseQuotedTextToken(
 absl::StatusOr<FilterParser::TokenResult> FilterParser::ParseUnquotedTextToken(
     std::shared_ptr<indexes::text::TextIndexSchema> text_index_schema,
     const std::optional<std::string>& field_or_default) {
-  const auto& lexer = text_index_schema->GetLexer();
+  const auto& language = text_index_schema->GetLanguage();
+  const auto& punct = text_index_schema->GetTokenizerConfig().punct_set;
   std::string processed_content;
   bool starts_with_star = false;
   bool ends_with_star = false;
   size_t leading_percent_count = 0;
   size_t trailing_percent_count = 0;
   bool break_on_query_syntax = false;
+
   while (!IsEnd()) {
     VMSDK_ASSIGN_OR_RETURN(bool should_continue,
-                           HandleBackslashEscape(lexer, processed_content));
+                           HandleBackslashEscape(punct, processed_content));
     if (!should_continue) {
       break;
     }
@@ -918,14 +1016,24 @@ absl::StatusOr<FilterParser::TokenResult> FilterParser::ParseUnquotedTextToken(
       }
     }
     if (ch == '\\') continue;  // Don't break on backslash
-    // Break on all punctuation characters.
-    if (lexer.IsPunctuation(ch)) break;
+    // Check if the character is a word boundary (punctuation).
+    if (utils::Scanner::IsAscii(static_cast<unsigned char>(ch))) {
+      if (punct.Contains(static_cast<unsigned char>(ch))) break;
+    } else {
+      // Non-ASCII: decode codepoint and check for non-ASCII punctuation.
+      if (IsNonAsciiDelimiter(punct)) break;
+      // Not a delimiter — consume the full multi-byte sequence as word content.
+      ConsumeNonAsciiByte(processed_content);
+      continue;
+    }
     // Regular character
     processed_content.push_back(ch);
     ++pos_;
   }
-  lexer.NormalizeLowerCaseInPlace(processed_content);
+
+  NormalizeTextToken(language, processed_content);
   FieldMaskPredicate field_mask;
+
   // Build predicate directly based on detected pattern
   if (leading_percent_count > 0) {
     if (trailing_percent_count == leading_percent_count &&
@@ -975,7 +1083,8 @@ absl::StatusOr<FilterParser::TokenResult> FilterParser::ParseUnquotedTextToken(
   } else {
     // Term predicate handling:
     bool exact = options_.verbatim;
-    if (lexer.IsStopWord(processed_content) || processed_content.empty()) {
+    if (text_index_schema->GetTokenizerConfig().IsStopWord(processed_content) ||
+        processed_content.empty()) {
       // Skip stop words and empty words.
       return FilterParser::TokenResult{nullptr, break_on_query_syntax};
     }
@@ -1105,7 +1214,16 @@ FilterParser::ParseTextTokens(
     // If this happens, we are either done (at the end of the prefilter string)
     // or were on a punctuation character which should be consumed.
     if (token_start == pos_) {
-      ++pos_;
+      // For non-ASCII punctuation, advance by the full codepoint byte length
+      // so multi-byte punctuation (e.g. Arabic ، U+060C) is consumed
+      // atomically — advancing 1 byte would split the sequence.
+      if (!utils::Scanner::IsAscii(static_cast<unsigned char>(Peek()))) {
+        utils::Scanner s(expression_.substr(pos_));
+        s.NextUtf8();
+        pos_ += s.LastUtf8ByteLen();
+      } else {
+        ++pos_;
+      }
     }
   }
   std::unique_ptr<query::Predicate> pred;
@@ -1173,7 +1291,7 @@ absl::Status FilterParser::MaybeConsumeQMABlock(query::Predicate& predicate) {
 }
 
 // Parses a QMA block. Expects the parser position to be after `=> {`.
-// Parses `$weight:` followed by a positive float, expects closing `}`.
+// Parses `$weight:` followed by a non-negative float, expects closing `}`.
 // Returns the weight value on success.
 absl::StatusOr<double> FilterParser::ParseQMABlock() {
   // Parse attribute name starting with $
@@ -1206,7 +1324,7 @@ absl::StatusOr<double> FilterParser::ParseQMABlock() {
     return absl::InvalidArgumentError("Missing value for QMA attribute name");
   }
   // Parse the number manually. Non-numeric input fails SimpleAtod below and
-  // non-positive values (including a leading '-') are caught by value <= 0.
+  // negative values (a leading '-') are caught by value < 0.
   std::string number_str;
   if (!IsEnd() && Peek() == '-') {
     number_str += expression_[pos_++];
@@ -1217,10 +1335,10 @@ absl::StatusOr<double> FilterParser::ParseQMABlock() {
   double value;
   if (!absl::SimpleAtod(number_str, &value)) {
     return absl::InvalidArgumentError(
-        "Invalid weight value: expected a positive number");
+        "Invalid weight value: expected a non-negative number");
   }
-  if (value <= 0.0) {
-    return absl::InvalidArgumentError("Weight must be a positive number");
+  if (value < 0.0) {
+    return absl::InvalidArgumentError("Weight must be a non-negative number");
   }
   // SetWeight narrows to float, so a value above FLT_MAX would become inf and
   // then produce a NaN score wherever it meets a zero document score. Reject it

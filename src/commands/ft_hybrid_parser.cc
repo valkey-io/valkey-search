@@ -243,7 +243,6 @@ void InitArmFromEnvelope(MultiSearchParameters &env, MultiArmShim &arm) {
   arm.timeout_ms = env.timeout_ms;
   arm.enable_partial_results = env.enable_partial_results;
   arm.enable_consistency = env.enable_consistency;
-  arm.cancellation_token = env.cancellation_token;
   arm.index_fingerprint_version = env.index_fingerprint_version;
   arm.slot_fingerprint = env.slot_fingerprint;
   arm.dialect = 2;  // FT.HYBRID is fixed at DIALECT 2.
@@ -736,6 +735,12 @@ absl::Status ParseCombineClause(MultiSearchParameters &env,
       }
       VMSDK_ASSIGN_OR_RETURN(env.combine_function,
                              expr::Expression::Compile(cctx, expr_sv));
+      // The result is the document's fused score, so it must be a number.
+      if (env.combine_function->GetResultType() !=
+          expr::Expression::Type::kNumber) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "COMBINE FUNCTION `", expr_sv, "` does not produce a number"));
+      }
       saw_expr = true;
     } else {
       return absl::InvalidArgumentError(
@@ -800,10 +805,10 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
   //    embedded AggregateParameters in env.agg.
   if (env.agg == nullptr) {
     env.agg = std::make_unique<aggregate::AggregateParameters>(env.db_num);
+    env.agg->hybrid_ = true;
     env.agg->index_schema = env.index_schema;
     env.agg->index_schema_name = env.index_schema_name;
     env.agg->dialect = 2;
-    env.agg->cancellation_token = env.cancellation_token;
     env.agg->timeout_ms = env.timeout_ms;
     env.agg->no_content = false;
     // Make the aggregate pipeline treat the fused result as a "scored" set so
@@ -832,13 +837,15 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
     // here are the backstop, and they report rather than abort so no future
     // alias path can take the server down.
     if (env.agg->AddRecordAttribute("__key", "__key", "__key",
-                                    indexes::IndexerType::kNone) !=
+                                    indexes::IndexerType::kNone,
+                                    expr::Expression::Type::kString) !=
         aggregate::AggregateParameters::kKeyColumn) {
       return absl::InternalError("FT.HYBRID could not seed the `__key` column");
     }
     auto score_sv = vmsdk::ToStringView(env.agg->score_as.get());
     if (env.agg->AddRecordAttribute(score_sv, score_sv, score_sv,
-                                    indexes::IndexerType::kNone) !=
+                                    indexes::IndexerType::kNone,
+                                    expr::Expression::Type::kNumber) !=
         aggregate::AggregateParameters::kScoreColumn) {
       return absl::InternalError(absl::StrCat("FT.HYBRID could not seed the `",
                                               score_sv, "` score column"));
@@ -1103,7 +1110,6 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
     auto &arm = env.arms[arm_index];
     arm->parse_vars.params = env.agg->parse_vars.params;
     arm->timeout_ms = env.timeout_ms;
-    arm->cancellation_token = env.cancellation_token;
     // Two paths:
     //  - Any arm that came from a non-empty query string -- the SEARCH arm,
     //    and a VSIM arm whose FILTER was rewritten into one: run the existing
@@ -1185,13 +1191,11 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
     // the arm later. Neighbor::score is a KNN distance only for a vector arm;
     // a text SEARCH arm carries a BM25-style relevance score instead. A VSIM
     // arm's score stays its distance whatever its pre-filter contains, which
-    // is what vector_score_only says; the QueryHasTextPredicate arm of the
+    // is what vector_score_only says; the scored-predicate arm of the
     // test guards the `text=>[KNN ...]` shape that ApplyHybridTextScore
     // overwrites with text relevance, which no FT.HYBRID arm can be written as
     // any more but which costs nothing to keep answering correctly.
-    env.per_arm_score_is_distance.push_back(
-        arm->IsVectorQuery() &&
-        (arm->vector_score_only || !QueryHasTextPredicate(*arm)));
+    env.per_arm_score_is_distance.push_back(!arm->ScoreIsRelevance());
     // And which metric produced it: the similarity a distance maps to differs
     // by metric, and `arms` is emptied at dispatch.
     auto metric = data_model::DISTANCE_METRIC_UNSPECIFIED;
@@ -1210,6 +1214,12 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
 
   // Clear the now-stale stack-local index_interface_ pointer.
   env.agg->parse_vars_.index_interface_ = nullptr;
+  // parse_vars views argv (and a stack local for a filtered VSIM arm); a
+  // parked cursor outlives both.
+  env.agg->parse_vars.ClearAtEndOfParse();
+  for (auto &arm : env.arms) {
+    arm->parse_vars.ClearAtEndOfParse();
+  }
 
   // A score alias naming a column the LOAD clause explicitly emits is
   // rejected rather than silently resolved. Both would land in the same reply

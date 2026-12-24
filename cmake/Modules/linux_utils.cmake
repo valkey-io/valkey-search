@@ -99,8 +99,7 @@ message(STATUS "Collecting absl libs. CMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}")
 
 find_package(absl REQUIRED CONFIG)
 
-string(TOLOWER "$ENV{SAN_BUILD}" SAN_BUILD_LOWER)
-if("${SAN_BUILD_LOWER}" STREQUAL "no")
+if("${SAN_BUILD_LOWER}" STREQUAL "no" AND BUILD_BENCHMARKS)
   find_package(benchmark REQUIRED)
 endif()
 
@@ -131,3 +130,5 @@ include_directories(${__PROTOBUF_INCLUDE_PATH})
 find_package(gRPC REQUIRED CONFIG)
 list(APPEND THIRD_PARTY_LIBS gRPC::grpc++)
 list(APPEND THIRD_PARTY_LIBS gRPC::grpc)
+
+find_package(re2 REQUIRED CONFIG)

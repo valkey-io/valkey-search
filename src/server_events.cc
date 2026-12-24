@@ -12,10 +12,13 @@
 #include "absl/time/clock.h"
 #include "src/coordinator/metadata_manager.h"
 #include "src/cursor.h"
+#include "src/index_schema.h"
 #include "src/schema_manager.h"
+#include "src/utils/string_interning.h"
 #include "src/valkey_search.h"
 #include "src/vector_registry.h"
 #include "vmsdk/src/debug.h"
+#include "vmsdk/src/huge/flat_hash_map.h"
 #include "vmsdk/src/utils.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
@@ -39,6 +42,10 @@ void OnFlushDBCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
 void OnLoadingCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
                        uint64_t subevent, void *data) {
   SchemaManager::Instance().OnLoadingCallback(ctx, eid, subevent, data);
+  if (subevent == VALKEYMODULE_SUBEVENT_LOADING_ENDED ||
+      subevent == VALKEYMODULE_SUBEVENT_LOADING_FAILED) {
+    VectorRegistry::Instance().OnLoadingEnded();
+  }
   if (coordinator::MetadataManager::IsInitialized()) {
     coordinator::MetadataManager::Instance().OnLoadingCallback(ctx, eid,
                                                                subevent, data);
@@ -59,6 +66,13 @@ void OnServerCronCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
   if (coordinator::MetadataManager::IsInitialized()) {
     coordinator::MetadataManager::Instance().OnServerCronCallback(
         ctx, eid, subevent, data);
+  }
+  if (vmsdk::HugeMapAdvisoryMigrationEnabled()) {
+    const auto batch =
+        vmsdk::HugeMapCronMigrateBatch(ValkeyModule_GetContextFlags(ctx));
+    IndexSchema::MigrateRequestedHugeMaps(batch);
+    VectorRegistry::Instance().MigrateSome(batch);
+    StringInternStore::MigrateSome(batch);
   }
   VectorRegistry::Instance().OnServerCronCallback(ctx, eid, subevent, data);
   if (CursorTable::HasInstance()) {

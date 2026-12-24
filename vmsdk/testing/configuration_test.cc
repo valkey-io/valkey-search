@@ -109,19 +109,22 @@ TEST_F(ConfigTest, WithModifyAndValidationCallbackAndFlags) {
 }
 
 TEST_F(ConfigTest, VetoChanges) {
-  auto validation_cb =
-      []([[maybe_unused]] long long new_value) -> absl::Status {
-    return absl::InternalError("failed validation");
+  const auto rejection = absl::InvalidArgumentError("41 is reserved");
+  auto validation_cb = [rejection](long long value) {
+    return value == 41 ? rejection : absl::OkStatus();
   };
 
   auto number_config = config::Builder<long long>("number", 42, 0, 1024)
                            .WithValidationCallback(validation_cb)
                            .Build();
 
-  EXPECT_EQ(42, number_config->GetValue());
-  EXPECT_FALSE(number_config->SetValue(41).ok());
-  // Change was vetoed, so it should still be 41
-  EXPECT_EQ(42, number_config->GetValue());
+  ASSERT_TRUE(number_config->SetValue(43).ok());
+  EXPECT_EQ(number_config->SetValue(41), rejection);
+  EXPECT_EQ(number_config->GetValue(), 43);
+
+  EXPECT_EQ(number_config->FromString("41"), rejection);
+  EXPECT_EQ(number_config->GetValue(), 43);
+  EXPECT_EQ(number_config->GetDefaultValue(), 42);
 }
 
 namespace {
@@ -199,6 +202,17 @@ TEST_F(ConfigTest, ParseArgsWithUnknownArgument) {
   EXPECT_FALSE(res.ok());
   EXPECT_TRUE(absl::IsUnknown(res));
   FreeValkeyArgs(args);
+}
+
+TEST_F(ConfigTest, NumericStartupArgumentEnforcesRegisteredBounds) {
+  auto batch = config::NumberBuilder("batch", 4096, 1, 1 << 20).Build();
+  EXPECT_TRUE(batch->FromString("1").ok());
+  EXPECT_TRUE(batch->FromString("1048576").ok());
+  for (const auto *invalid : {"0", "1048577", "4294967297"}) {
+    EXPECT_TRUE(absl::IsOutOfRange(batch->FromString(invalid))) << invalid;
+    EXPECT_EQ(batch->GetValue(), 1048576);
+    EXPECT_EQ(batch->GetDefaultValue(), 1048576);
+  }
 }
 
 // we made an exception for --use-coordinator, test it
@@ -392,6 +406,29 @@ TEST_F(ConfigTest, DevConfigFromArgvRequiresDebugMode) {
   FreeValkeyArgs(args);
 
   args = vmsdk::ToValkeyStringVector("--debug-mode yes --my-argv-dev-bool yes");
+  EXPECT_TRUE(ModuleConfigManager::Instance()
+                  .ParseAndLoadArgv(&fake_ctx, args.data(), args.size())
+                  .ok());
+  EXPECT_TRUE(dev_config->GetValue());
+  FreeValkeyArgs(args);
+
+  args = vmsdk::ToValkeyStringVector("--debug-mode no");
+  EXPECT_TRUE(ModuleConfigManager::Instance()
+                  .ParseAndLoadArgv(&fake_ctx, args.data(), args.size())
+                  .ok());
+  FreeValkeyArgs(args);
+
+  // debug-mode is applied first, so it may come after the dev config.
+  args = vmsdk::ToValkeyStringVector("--my-argv-dev-bool no --debug-mode yes");
+  EXPECT_TRUE(ModuleConfigManager::Instance()
+                  .ParseAndLoadArgv(&fake_ctx, args.data(), args.size())
+                  .ok());
+  EXPECT_FALSE(dev_config->GetValue());
+  FreeValkeyArgs(args);
+
+  // If debug-mode is repeated, the last value applies to every argument.
+  args = vmsdk::ToValkeyStringVector(
+      "--debug-mode no --my-argv-dev-bool yes --debug-mode yes");
   EXPECT_TRUE(ModuleConfigManager::Instance()
                   .ParseAndLoadArgv(&fake_ctx, args.data(), args.size())
                   .ok());

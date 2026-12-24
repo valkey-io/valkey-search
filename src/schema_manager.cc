@@ -140,7 +140,7 @@ SchemaManager::SchemaManager(
           return this->OnMetadataCallback(obj_name, metadata, fingerprint,
                                           version);
         },
-        [this](auto) { return this->GetMinVersion(); });
+        [this](auto) { return this->GetMinVersion(); }, ValidateMetadata);
   }
 }
 
@@ -475,6 +475,24 @@ absl::flat_hash_set<std::string> SchemaManager::GetIndexSchemasInDB(
   return GetIndexSchemasInDBInternal(db_num);
 }
 
+absl::Status SchemaManager::ValidateMetadata(
+    absl::string_view encoded_id, const google::protobuf::Any &metadata) {
+  data_model::IndexSchema schema;
+  if (!metadata.UnpackTo(&schema)) {
+    return absl::InvalidArgumentError("Unable to unpack index schema");
+  }
+  // Compare against the id this schema would be stored under, not the decoded
+  // id: decoding is ambiguous for db-0 names that start with a {<digits>} tag.
+  if (coordinator::ObjName(schema.db_num(), schema.name()).Encode() !=
+      encoded_id) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("index schema ", schema.db_num(), "/",
+                     vmsdk::config::RedactIfNeeded(schema.name()),
+                     " does not match its id"));
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<uint64_t> SchemaManager::ComputeFingerprint(
     const google::protobuf::Any &metadata) {
   auto unpacked = std::make_unique<data_model::IndexSchema>();
@@ -647,26 +665,45 @@ SchemaManager::AccumulateIndexSchemaResults(
   return total_cnt;
 }
 
-void SchemaManager::OnFlushDBEnded(ValkeyModuleCtx *ctx) {
+void SchemaManager::OnFlushDBEnded(ValkeyModuleCtx *ctx,
+                                   std::optional<int> dbnum) {
   absl::MutexLock lock(&db_to_index_schemas_mutex_);
-  int selected_db = ValkeyModule_GetSelectedDb(ctx);
-  if (!db_to_index_schemas_.contains(selected_db)) {
+  if (dbnum.has_value()) {
+    FlushDBIndexSchemas(ctx, *dbnum, /*flush_all=*/false);
     return;
   }
+  // Snapshot the DB numbers: removing a DB's last index erases its map entry,
+  // and the coordinated mode recreate inserts into it.
+  std::vector<uint32_t> db_nums;
+  db_nums.reserve(db_to_index_schemas_.size());
+  for (const auto &[db_num, _] : db_to_index_schemas_) {
+    db_nums.push_back(db_num);
+  }
+  for (auto db_num : db_nums) {
+    FlushDBIndexSchemas(ctx, static_cast<int>(db_num), /*flush_all=*/true);
+  }
+}
 
-  auto to_delete = GetIndexSchemasInDBInternal(selected_db);
-  VMSDK_LOG(NOTICE, ctx) << "Deleting index schema on FLUSHDB of DB "
-                         << selected_db;
+void SchemaManager::FlushDBIndexSchemas(ValkeyModuleCtx *ctx, int db_num,
+                                        bool flush_all) {
+  if (!db_to_index_schemas_.contains(db_num)) {
+    return;
+  }
+  const char *flush_cmd = flush_all ? "FLUSHALL" : "FLUSHDB";
+
+  auto to_delete = GetIndexSchemasInDBInternal(db_num);
+  VMSDK_LOG(NOTICE, ctx) << "Deleting index schema on " << flush_cmd
+                         << " of DB " << db_num;
   absl::once_flag log_recreate_once;
   for (const auto &name : to_delete) {
     VMSDK_LOG(DEBUG, ctx) << "Deleting index schema "
-                          << vmsdk::config::RedactIfNeeded(name)
-                          << " on FLUSHDB of DB " << selected_db;
-    auto old_schema = RemoveIndexSchemaInternal(selected_db, name);
+                          << vmsdk::config::RedactIfNeeded(name) << " on "
+                          << flush_cmd << " of DB " << db_num;
+    auto old_schema = RemoveIndexSchemaInternal(db_num, name);
     if (!old_schema.ok()) {
       VMSDK_LOG(WARNING, ctx) << "Unable to delete index schema "
-                              << vmsdk::config::RedactIfNeeded(name)
-                              << " on FLUSHDB of DB " << selected_db;
+                              << vmsdk::config::RedactIfNeeded(name) << " on "
+                              << flush_cmd << " of DB " << db_num;
       continue;
     }
     if (coordinator_enabled_) {
@@ -674,18 +711,18 @@ void SchemaManager::OnFlushDBEnded(ValkeyModuleCtx *ctx) {
       // cluster-level construct, not a node-level construct. To delete,
       // FT.DROPINDEX must be done explicitly.
       absl::call_once(log_recreate_once, [&]() {
-        VMSDK_LOG(NOTICE, ctx)
-            << "Recreating index schema on FLUSHDB of DB " << selected_db;
+        VMSDK_LOG(NOTICE, ctx) << "Recreating index schema on " << flush_cmd
+                               << " of DB " << db_num;
       });
       auto to_add = old_schema.value()->ToProto();
       VMSDK_LOG(DEBUG, ctx)
           << "Recreating index schema " << vmsdk::config::RedactIfNeeded(name)
-          << " on FLUSHDB of DB " << selected_db;
+          << " on " << flush_cmd << " of DB " << db_num;
       auto add_status = CreateIndexSchemaInternal(ctx, *to_add);
       if (!add_status.ok()) {
         VMSDK_LOG(WARNING, ctx) << "Unable to recreate index schema "
-                                << vmsdk::config::RedactIfNeeded(name)
-                                << " on FLUSHDB of DB " << selected_db;
+                                << vmsdk::config::RedactIfNeeded(name) << " on "
+                                << flush_cmd << " of DB " << db_num;
       }
     }
     // Move expensive destruction (radix trees, posting lists, per-key indexes)
@@ -888,8 +925,18 @@ absl::Status SchemaManager::LoadIndex(
 void SchemaManager::OnFlushEndDBCallback(ValkeyModuleCtx *ctx,
                                          [[maybe_unused]] ValkeyModuleEvent eid,
                                          [[maybe_unused]] uint64_t subevent,
-                                         [[maybe_unused]] void *data) {
-  SchemaManager::Instance().OnFlushDBEnded(ctx);
+                                         void *data) {
+  auto *flush_info = static_cast<ValkeyModuleFlushInfo *>(data);
+  if (flush_info == nullptr) {
+    VMSDK_LOG(WARNING, ctx)
+        << "FLUSHDB event without flush info, assuming all databases";
+  }
+  // The engine reports dbnum -1 when every database was flushed.
+  std::optional<int> dbnum;
+  if (flush_info != nullptr && flush_info->dbnum != -1) {
+    dbnum = flush_info->dbnum;
+  }
+  SchemaManager::Instance().OnFlushDBEnded(ctx, dbnum);
 }
 
 void SchemaManager::OnLoadingCallback(ValkeyModuleCtx *ctx,
@@ -910,6 +957,29 @@ void SchemaManager::OnServerCronCallback(ValkeyModuleCtx *ctx,
                                          [[maybe_unused]] void *data) {
   SchemaManager::Instance().PerformBackfill(
       ctx, options::GetBackfillBatchSize().GetValue());
+}
+
+void SchemaManager::AtFork() {
+  // The queue is main-thread state, so a fork from another thread (popen)
+  // skips it; the manager may not exist yet for an early fork.
+  if (!vmsdk::IsMainThread() || *schema_manager_instance == nullptr) {
+    return;
+  }
+  auto &manager = Instance();
+  // Copy the schemas out so ProcessMultiQueue, which waits on the writer pool,
+  // does not run under db_to_index_schemas_mutex_.
+  std::vector<std::shared_ptr<IndexSchema>> schemas;
+  {
+    absl::MutexLock lock(&manager.db_to_index_schemas_mutex_);
+    for (const auto &[db_num, schema_map] : manager.db_to_index_schemas_) {
+      for (const auto &[name, schema] : schema_map) {
+        schemas.push_back(schema);
+      }
+    }
+  }
+  for (const auto &schema : schemas) {
+    schema->ProcessMultiQueue();
+  }
 }
 
 void SchemaManager::OnShutdownCallback(ValkeyModuleCtx *ctx,

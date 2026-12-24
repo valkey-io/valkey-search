@@ -397,15 +397,15 @@ class ABSL_MUST_USE_RESULT StatusBuilder {
 
     // The severity level at which the Status should be logged. Note that
     // `logging_mode == LoggingMode::kVLog` always logs at severity INFO.
-    absl::LogSeverity log_severity;
+    absl::LogSeverity log_severity{absl::LogSeverity::kInfo};
 
     // The level at which the Status should be VLOGged.
     // Only used when `logging_mode == LoggingMode::kVLog`.
-    int verbose_level;
+    int verbose_level{0};
 
     // Only log every N invocations.
     // Only used when `logging_mode == LoggingMode::kLogEveryN`.
-    int n;
+    int n{0};
 
     // Only log once per period.
     // Only used when `logging_mode == LoggingMode::kLogEveryPeriod`.

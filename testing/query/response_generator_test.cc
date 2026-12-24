@@ -7,12 +7,14 @@
 
 #include "src/query/response_generator.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -27,6 +29,7 @@
 #include "gtest/gtest.h"
 #include "src/attribute_data_type.h"
 #include "src/commands/filter_parser.h"
+#include "src/indexes/tag.h"
 #include "src/indexes/text.h"
 #include "src/indexes/vector_base.h"
 #include "src/indexes/vector_flat.h"
@@ -116,6 +119,10 @@ TEST_P(ResponseGeneratorTest, ProcessNeighborsForReply) {
              vmsdk::MakeUniqueValkeyString(return_attribute.identifier),
          .alias = vmsdk::MakeUniqueValkeyString(return_attribute.alias)});
   }
+  // A case that names no return attributes is a whole-record request. That
+  // used to be inferred from the empty list; it is now stated positively, so
+  // the fixture has to say so too.
+  parameters.all_content = params.return_attributes.empty();
   parameters.filter_parse_results.filter_identifiers =
       params.filter_identifiers;
   int filter_evaluate_cnt = -1;
@@ -305,17 +312,146 @@ TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyContentLimits) {
   EXPECT_EQ(Metrics::GetStats().query_result_record_dropped_cnt, 2);
 }
 
+// Bounded content fan-out: with a head limit, only the head is fetched and
+// revalidated, a head result whose fetch fails is still removed, and the tail
+// is left in order without content -- never fetched, never removed.
+TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyHeadLimit) {
+  ValkeyModuleCtx fake_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetExpire(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_NO_EXPIRE));
+
+  std::vector<indexes::Neighbor> neighbors;
+  for (const char *key : {"head_ok", "head_gone", "tail_1", "tail_2"}) {
+    neighbors.push_back(indexes::Neighbor(StringInternStore::Intern(key), 0));
+  }
+
+  UnitTestSearchParameters parameters;
+  parameters.return_attributes.push_back(
+      {.identifier = vmsdk::MakeUniqueValkeyString("content"),
+       .alias = vmsdk::MakeUniqueValkeyString("content_alias")});
+  parameters.attribute_alias = "test_attribute";
+
+  MockAttributeDataType data_type;
+  EXPECT_CALL(data_type, ToProto()).WillRepeatedly([]() {
+    return data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH;
+  });
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("head_ok"), testing::_))
+      .WillOnce([](auto &&...) -> absl::StatusOr<RecordsMap> {
+        RecordsMap content;
+        content.emplace(
+            "content", RecordsMapValue(vmsdk::MakeUniqueValkeyString("content"),
+                                       vmsdk::MakeUniqueValkeyString("v")));
+        return content;
+      });
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("head_gone"), testing::_))
+      .WillOnce([](auto &&...) -> absl::StatusOr<RecordsMap> {
+        return absl::NotFoundError("gone");
+      });
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("tail_1"), testing::_))
+      .Times(0);
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("tail_2"), testing::_))
+      .Times(0);
+
+  ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                           parameters.attribute_alias, /*head_limit=*/2);
+
+  ASSERT_EQ(neighbors.size(), 3);
+  EXPECT_EQ(std::string(*neighbors[0].external_id), "head_ok");
+  ASSERT_TRUE(neighbors[0].attribute_contents.has_value());
+  EXPECT_EQ(ToStringMap(*neighbors[0].attribute_contents)["content"], "v");
+  EXPECT_EQ(std::string(*neighbors[1].external_id), "tail_1");
+  EXPECT_FALSE(neighbors[1].attribute_contents.has_value());
+  EXPECT_EQ(std::string(*neighbors[2].external_id), "tail_2");
+  EXPECT_FALSE(neighbors[2].attribute_contents.has_value());
+}
+
+// The head that gets content is what the coordinator keeps: a KNN query's
+// nearest, even when its search returned them ordered by relevance, as a
+// tag=>[KNN] query does; any other query's most relevant.
+TEST_F(ResponseGeneratorTest, RankHeadFirstPutsWhatTheCoordinatorKeepsFirst) {
+  // In relevance order, as a filtered KNN returns them; distance disagrees.
+  auto neighbors = [] {
+    std::vector<indexes::Neighbor> out;
+    for (auto [key, distance, score] :
+         std::vector<std::tuple<const char *, float, float>>{
+             {"far", 9, 5}, {"near", 1, 4}, {"mid", 5, 3}, {"nearest", 0, 2}}) {
+      out.push_back(
+          indexes::Neighbor(StringInternStore::Intern(key), distance));
+      out.back().score = score;
+    }
+    return out;
+  };
+  auto head_of = [](const std::vector<indexes::Neighbor> &ranked, size_t n) {
+    std::vector<std::string> keys;
+    for (size_t i = 0; i < n; ++i) {
+      keys.push_back(std::string(*ranked[i].external_id));
+    }
+    return keys;
+  };
+
+  UnitTestSearchParameters knn;
+  knn.attribute_alias = "vec";
+  auto ranked = neighbors();
+  RankHeadFirst(ranked, knn, 2);
+  EXPECT_THAT(head_of(ranked, 2), testing::ElementsAre("nearest", "near"));
+  EXPECT_EQ(ranked.size(), 4u);  // The tail stays, without content.
+
+  UnitTestSearchParameters text;
+  ranked = neighbors();
+  std::reverse(ranked.begin(), ranked.end());
+  RankHeadFirst(ranked, text, 2);
+  EXPECT_THAT(head_of(ranked, 2), testing::ElementsAre("far", "near"));
+}
+
+// A result past the head whose document changed since the search, or left the
+// index, joins the head, to be refreshed or dropped there as in the
+// single-round reply; an unchanged one stays behind, in order.
+TEST_F(ResponseGeneratorTest, MoveChangedIntoHeadTakesEveryChangedResult) {
+  UnitTestSearchParameters parameters;
+  parameters.index_schema = CreateIndexSchema("index").value();
+  std::vector<indexes::Neighbor> neighbors;
+  for (const char *key : {"head", "same_1", "rewritten", "same_2", "gone"}) {
+    neighbors.push_back(indexes::Neighbor(StringInternStore::Intern(key), 0));
+    neighbors.back().sequence_number = 0;
+  }
+  for (const char *key : {"head", "same_1", "same_2"}) {
+    parameters.index_schema->SetDbMutationSequenceNumber(
+        StringInternStore::Intern(key), 0);
+  }
+  parameters.index_schema->SetDbMutationSequenceNumber(
+      StringInternStore::Intern("rewritten"), 1);
+  // "gone" has no sequence number: the index no longer tracks it.
+
+  EXPECT_EQ(MoveChangedIntoHead(neighbors, parameters, /*head=*/1), 3u);
+  std::vector<std::string> keys;
+  for (const auto &neighbor : neighbors) {
+    keys.push_back(std::string(*neighbor.external_id));
+  }
+  EXPECT_THAT(keys, testing::ElementsAre("head", "rewritten", "gone", "same_1",
+                                         "same_2"));
+  // Nothing changed past the head: the head stays as it is.
+  EXPECT_EQ(MoveChangedIntoHead(neighbors, parameters, /*head=*/3), 3u);
+}
+
 // --- Score recompute on the main-thread content-fetch path ---
 //
 // When a document mutates between shard-side scoring and content fetch
 // (db_seq != sequence_number), VerifyFilter recomputes its relevance score
 // through the same Scorer seam ScoreTextQuery uses (search.cc
-// SingleDocumentScorer) and ProcessNeighborsForReply writes it to
+// RecomputeDocumentScore) and ProcessNeighborsForReply writes it to
 // Neighbor.score, then re-ranks the survivors. These tests exercise that
 // wiring end-to-end with weight leaves; the per-leaf scoring math (including
 // text via Scorer::ScoreLeaf and AND/OR composition) is covered by
-// ScoreNodeTest in search_test.cc, and SingleDocumentScorer reuses that exact
-// ScoreNode walk, so a matched leaf recomputes to the same value here.
+// ScoreNodeTest in search_test.cc, and RecomputeDocumentScore reuses that
+// exact ScoreNode walk, so a matched leaf recomputes to the same value here.
 
 namespace {
 // Builds a single-neighbor scenario, runs ProcessNeighborsForReply, and returns
@@ -342,7 +478,7 @@ void RunSingleNeighborRecompute(
   neighbors.push_back(indexes::Neighbor(id, initial_neighbor_score));
   neighbors.back().sequence_number = 0;
   // index_key_info_ must contain the key so GetIndexKeyInfoSize() (the corpus
-  // size SingleDocumentScorer sources) is non-zero, matching ScoreTextQuery.
+  // size the recompute sources) is non-zero, matching ScoreTextQuery.
   parameters.index_schema->SetIndexMutationSequenceNumber(id, 0);
   parameters.index_schema->SetDbMutationSequenceNumber(id, mutated ? 1 : 0);
 
@@ -522,7 +658,7 @@ TEST_F(ResponseGeneratorTest, VectorScoreOnlyArmRefreshesScoreWithDistance) {
   parameters.filter_parse_results.query_operations =
       QueryOperations::kContainsText;
   parameters.vector_score_only = true;
-  ASSERT_TRUE(query::QueryHasTextPredicate(parameters));
+  ASSERT_FALSE(parameters.ScoreIsRelevance());
 
   auto vector_index = indexes::VectorFlat<float>::Create(
       CreateFlatVectorIndexProto(4, data_model::DISTANCE_METRIC_L2, 10, 10),
@@ -583,11 +719,9 @@ TEST_F(ResponseGeneratorTest, VectorScoreOnlyArmRefreshesScoreWithDistance) {
 //
 // A document that mutated between shard-side scoring and content fetch is
 // re-checked by VerifyFilter, and a text predicate is re-checked against the
-// key's per-key TextIndex rather than the fetched records. That per-key index
-// shares its Postings objects with the per-index trees (text_index.h), so the
-// walk runs under the schema's time-sliced reader lock -- which must be
-// released again before the score recompute, because SingleDocumentScorer
-// acquires the same non-reentrant mutex itself.
+// text index rather than the fetched records, through a main-thread
+// QueryContext that takes the writers' own short locks and never the
+// time-sliced mutex.
 
 namespace {
 // A schema with one TEXT field carrying a single document, ready for the reply
@@ -618,15 +752,17 @@ std::shared_ptr<MockIndexSchema> BuildSingleTextDocSchema(
 
 // Runs the reply path for one neighbor of that schema against `filter`.
 // Non-vector (no attribute alias, no vector identifier), so a surviving
-// mutated document also gets its relevance score recomputed -- i.e. the
-// recompute that must NOT run under the reader lock.
+// mutated document also gets its relevance score recomputed.
 void RunTextReplyPath(ValkeyModuleCtx *fake_ctx,
                       UnitTestSearchParameters &parameters,
                       MockAttributeDataType &data_type, const std::string &key,
                       const std::string &content, const std::string &filter,
                       bool mutated, float initial_neighbor_score,
-                      std::vector<indexes::Neighbor> &neighbors) {
-  parameters.index_schema = BuildSingleTextDocSchema(key, content, mutated);
+                      std::vector<indexes::Neighbor> &neighbors,
+                      bool reuse_schema = false) {
+  if (!reuse_schema) {
+    parameters.index_schema = BuildSingleTextDocSchema(key, content, mutated);
+  }
   ASSERT_NE(parameters.index_schema->GetTextIndexSchema(), nullptr);
 
   auto interned = StringInternStore::Intern(key);
@@ -641,7 +777,8 @@ void RunTextReplyPath(ValkeyModuleCtx *fake_ctx,
   auto parsed = parser.Parse();
   ASSERT_TRUE(parsed.ok()) << parsed.status();
   parameters.filter_parse_results = std::move(parsed).value();
-  ASSERT_TRUE(query::QueryHasTextPredicate(parameters));
+  ASSERT_TRUE(parameters.filter_parse_results.query_operations &
+              QueryOperations::kContainsText);
 
   neighbors.push_back(indexes::Neighbor(interned, initial_neighbor_score));
   neighbors.back().sequence_number = 0;
@@ -670,10 +807,8 @@ void RunTextReplyPath(ValkeyModuleCtx *fake_ctx,
 
 // The matching half: a mutated document whose text predicate still matches
 // survives the revalidation and comes out with a freshly recomputed relevance
-// score. A match can only be produced by the text branch -- it is the only one
-// that hands the evaluator a per-key TextIndex and a target key -- so this also
-// says the branch ran with the reader lock held, and the non-zero score says
-// the lock was released again in time for SingleDocumentScorer to take it.
+// score. A match can only be produced by the text branch, so this also says the
+// evaluator was handed a context.
 TEST_F(ResponseGeneratorTest, MutatedTextDocumentRevalidatedAndRescored) {
   ValkeyModuleCtx fake_ctx;
   EXPECT_CALL(*kMockValkeyModule, GetExpire(testing::_))
@@ -688,15 +823,109 @@ TEST_F(ResponseGeneratorTest, MutatedTextDocumentRevalidatedAndRescored) {
 
   ASSERT_EQ(neighbors.size(), 1u);
   EXPECT_EQ(neighbors[0].external_id->Str(), "k1");
-  // Rescored through SingleDocumentScorer, which runs after the reader lock is
-  // released: the stale 7.0 the shard carried is gone.
+  // Rescored: the stale 7.0 the shard carried is gone.
   EXPECT_NE(neighbors[0].score, 7.0f);
   EXPECT_GT(neighbors[0].score, 0.0f);
 }
 
+// The reply path runs on the main thread and must never wait on the
+// time-sliced mutex: here the revalidation and rescore complete while a writer
+// holds it for the whole call, which would deadlock the old lock protocol.
+TEST_F(ResponseGeneratorTest, MutatedTextDocumentRevalidatedUnderWriterLock) {
+  ValkeyModuleCtx fake_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetExpire(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_NO_EXPIRE));
+
+  UnitTestSearchParameters parameters;
+  MockAttributeDataType data_type;
+  std::vector<indexes::Neighbor> neighbors;
+  parameters.index_schema = BuildSingleTextDocSchema("k1", "hello world",
+                                                     /*mutated=*/true);
+  vmsdk::WriterMutexLock writer(&parameters.index_schema->GetTimeSlicedMutex());
+  RunTextReplyPath(&fake_ctx, parameters, data_type, "k1", "hello world",
+                   "@text:hello", /*mutated=*/true,
+                   /*initial_neighbor_score=*/7.0f, neighbors,
+                   /*reuse_schema=*/true);
+
+  ASSERT_EQ(neighbors.size(), 1u);
+  EXPECT_NE(neighbors[0].score, 7.0f);
+  EXPECT_GT(neighbors[0].score, 0.0f);
+}
+
+// A mutated document's tags are read from the fetched record on both the
+// membership check and the rescore: a record that dropped the queried value is
+// dropped even though the index still lists it, and one that still carries it
+// is rescored from the record.
+TEST_F(ResponseGeneratorTest, MutatedTagDocumentFollowsRecord) {
+  ValkeyModuleCtx fake_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetExpire(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_NO_EXPIRE));
+
+  auto schema = BuildSingleTextDocSchema("k1", "hello world", /*mutated=*/true);
+  auto tag = std::make_shared<indexes::Tag>(
+      CreateTagIndexProto(/*separator=*/",", /*case_sensitive=*/false));
+  ASSERT_TRUE(schema->AddIndex("color", "color", tag).ok());
+  auto interned = StringInternStore::Intern("k1");
+  ASSERT_TRUE(
+      tag->AddRecord(interned,
+                     AttributeData(vmsdk::MakeUniqueValkeyString("red")))
+          .ok());
+
+  auto run = [&](const std::string &filter, const std::string &record_color) {
+    UnitTestSearchParameters parameters;
+    parameters.index_schema = schema;
+    auto parsed = FilterParser(*schema, filter, TextParsingOptions{}).Parse();
+    EXPECT_TRUE(parsed.ok()) << parsed.status();
+    parameters.filter_parse_results = std::move(parsed).value();
+
+    std::vector<indexes::Neighbor> neighbors;
+    neighbors.push_back(indexes::Neighbor(interned, 7.0f));
+    neighbors.back().sequence_number = 0;
+    MockAttributeDataType data_type;
+    EXPECT_CALL(data_type, ToProto())
+        .WillRepeatedly(testing::Return(
+            data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH));
+    EXPECT_CALL(data_type, FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                              testing::_, testing::_))
+        .WillRepeatedly([&record_color](
+                            ValkeyModuleCtx *,
+                            const std::optional<std::string> &,
+                            ValkeyModuleKey *, absl::string_view,
+                            const absl::flat_hash_set<absl::string_view> &)
+                            -> absl::StatusOr<RecordsMap> {
+          RecordsMap m;
+          m.emplace("text", RecordsMapValue(
+                                vmsdk::MakeUniqueValkeyString("text"),
+                                vmsdk::MakeUniqueValkeyString("hello world")));
+          m.emplace("color", RecordsMapValue(
+                                 vmsdk::MakeUniqueValkeyString("color"),
+                                 vmsdk::MakeUniqueValkeyString(record_color)));
+          return m;
+        });
+    query::ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                                    /*vector_identifier=*/std::nullopt);
+    return neighbors;
+  };
+
+  auto still_red = run("@text:hello @color:{red}", "red");
+  ASSERT_EQ(still_red.size(), 1u);
+  EXPECT_GT(still_red[0].score, 0.0f);
+  EXPECT_NE(still_red[0].score, 7.0f);
+  // The index still says red, but the record is authoritative.
+  EXPECT_TRUE(run("@text:hello @color:{red}", "blue").empty());
+
+  // Under an OR the filter stops at the text match and never parses the tags;
+  // the rescore must still credit the tag from the record.
+  auto or_red = run("@text:hello | @color:{red}", "red");
+  auto or_blue = run("@text:hello | @color:{red}", "blue");
+  ASSERT_EQ(or_red.size(), 1u);
+  ASSERT_EQ(or_blue.size(), 1u);
+  EXPECT_GT(or_red[0].score, or_blue[0].score);
+}
+
 // The non-matching half, and the teeth of the pair: the same mutated document
 // against a word it does not contain is dropped. That verdict can only come
-// from evaluating the predicate against the per-key text index, so the text
+// from evaluating the predicate against the text index, so the text
 // branch is provably executed rather than skipped.
 TEST_F(ResponseGeneratorTest, MutatedTextDocumentDroppedWhenItNoLongerMatches) {
   ValkeyModuleCtx fake_ctx;
@@ -829,8 +1058,9 @@ class VectorRangeRevalidationTest
                       RecordsMapValue(vmsdk::MakeUniqueValkeyString(identifier),
                                       vmsdk::MakeUniqueValkeyString(*current)));
     }
-    std::unique_ptr<query::SingleDocumentScorer> scorer;
-    return query::VerifyFilter(parameters, records, neighbor, scorer).matches;
+    std::unique_ptr<query::QueryContext> query_ctx;
+    return query::VerifyFilter(parameters, records, neighbor, query_ctx)
+        .matches;
   }
 
   // Squared L2 from the origin: 0.25 for inside_, 81 for outside_.
@@ -1258,10 +1488,12 @@ TEST_P(ResponseGeneratorDbParamTest, ProcessNeighborsForReplyNoContent) {
   MockAttributeDataType data_type;
   EXPECT_CALL(data_type, ToProto()).WillRepeatedly(testing::Return(type));
 
+  // Nothing is asked for, on either key type. A JSON fetch used to ask for the
+  // `$` root here regardless, because a whole-record request was spelled as an
+  // empty return list and NOCONTENT produced the same empty list. Now that the
+  // whole-record request is its own flag, NOCONTENT no longer reads the
+  // document off the key.
   absl::flat_hash_set<absl::string_view> expected_identifiers;
-  if (type == data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_JSON) {
-    expected_identifiers.insert(kJsonRootElementQuery);
-  }
 
   {
     testing::InSequence s;
@@ -1295,6 +1527,52 @@ INSTANTIATE_TEST_SUITE_P(
                  ? "Hash"
                  : "Json";
     });
+
+// An older coordinator reads a HASH sort value under the alias.
+TEST_F(ResponseGeneratorTest, SortByValueFiledForTheCoordinatorVersion) {
+  ValkeyModuleCtx fake_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetExpire(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_NO_EXPIRE));
+  auto index_schema = CreateIndexSchema("index").value();
+  EXPECT_CALL(*index_schema, GetIdentifier(testing::_))
+      .WillRepeatedly(
+          [](absl::string_view alias) -> absl::StatusOr<std::string> {
+            return alias == "s" ? std::string("a") : std::string(alias);
+          });
+  MockAttributeDataType data_type;
+  EXPECT_CALL(data_type, ToProto()).WillRepeatedly([]() {
+    return data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH;
+  });
+  // ToRecordsMap keys view the input map, so it must outlive the replies.
+  const std::unordered_map<std::string, std::string> fetched{{"a", "7"},
+                                                             {"n", "1"}};
+  EXPECT_CALL(data_type, FetchAllAttributes(testing::_, testing::_, testing::_,
+                                            testing::_, testing::_))
+      .WillRepeatedly(
+          [&fetched](ValkeyModuleCtx *, const std::optional<std::string> &,
+                     ValkeyModuleKey *, absl::string_view,
+                     const absl::flat_hash_set<absl::string_view> &)
+              -> absl::StatusOr<RecordsMap> { return ToRecordsMap(fetched); });
+
+  for (bool new_coordinator : {true, false}) {
+    UnitTestSearchParameters parameters;
+    parameters.index_schema = index_schema;
+    parameters.sortby_parameter = query::SortByParameter{.field = "s"};
+    parameters.sortby_by_lookup_key = new_coordinator;
+    parameters.return_attributes.push_back(
+        {.identifier = vmsdk::MakeUniqueValkeyString("n"),
+         .alias = vmsdk::MakeUniqueValkeyString("n")});
+    std::vector<indexes::Neighbor> neighbors;
+    neighbors.push_back(indexes::Neighbor(StringInternStore::Intern("k1"), 0));
+    ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                             std::nullopt);
+    ASSERT_EQ(neighbors.size(), 1);
+    std::unordered_map<std::string, std::string> expected{{"n", "1"}};
+    expected.emplace(new_coordinator ? "a" : "s", "7");
+    EXPECT_EQ(ToStringMap(neighbors[0].attribute_contents.value()), expected)
+        << "new_coordinator=" << new_coordinator;
+  }
+}
 
 }  // namespace
 

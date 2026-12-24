@@ -24,10 +24,18 @@ endif()
 # Options
 option(BUILD_UNIT_TESTS "Build valkey-search unit tests" ON)
 option(WITH_SUBMODULES_SYSTEM "Use system submodules" OFF)
+option(BUILD_BENCHMARKS "Build micro-benchmark executables (requires google benchmark)" OFF)
 
 set(SAN_BUILD
     ""
     CACHE STRING "Sanitizer to enable: 'address' or 'thread'")
+
+# An empty SAN_BUILD cache value represents a normal non-sanitizer build.
+if(SAN_BUILD)
+  string(TOLOWER "${SAN_BUILD}" SAN_BUILD_LOWER)
+else()
+  set(SAN_BUILD_LOWER "no")
+endif()
 
 if(APPLE)
   add_compile_options(-Wno-defaulted-function-deleted)
@@ -52,8 +60,16 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include_directories(${CMAKE_SOURCE_DIR})
 include_directories(${CMAKE_BINARY_DIR}/.deps/install/include)
+include_directories(${CMAKE_SOURCE_DIR}/third_party/icu/source/common)
+include_directories(${CMAKE_SOURCE_DIR}/third_party/icu/source/i18n)
 
 include(valkey_search)
+
+# Before any add_subdirectory() that defines tests: add_test() is ignored
+# until enable_testing() has run, and vmsdk/testing defines tests too.
+if(BUILD_UNIT_TESTS)
+  enable_testing()
+endif()
 
 add_subdirectory(vmsdk)
 add_subdirectory(third_party)
@@ -61,7 +77,6 @@ add_subdirectory(src)
 
 if(BUILD_UNIT_TESTS)
   message(STATUS "Building tests")
-  enable_testing()
   add_subdirectory(testing)
   add_subdirectory(integration)
 endif()

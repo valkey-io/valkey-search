@@ -52,6 +52,8 @@ constexpr float kMetadataBroadcastJitterRatio = 0.5;
 }  // namespace
 
 CONTROLLED_BOOLEAN(PauseHandleClusterMessage, false);
+// Makes every metadata entry that would be validated fail validation.
+CONTROLLED_BOOLEAN(ForceMetadataValidationFailure, false);
 
 void DelayedClusterMessageTimerCallback(ValkeyModuleCtx *ctx, void *data) {
   auto *params = static_cast<
@@ -174,6 +176,41 @@ absl::Status MetadataManager::TriggerCallbacks(
   }
   VMSDK_LOG_EVERY_N_SEC(WARNING, detached_ctx_.get(), 10)
       << "No type registered for: " << type_name << ", skipping callback";
+  return absl::OkStatus();
+}
+
+absl::Status MetadataManager::ValidateEntry(absl::string_view type_name,
+                                            absl::string_view id,
+                                            const GlobalMetadataEntry &entry) {
+  if (!entry.has_content()) {
+    return absl::OkStatus();  // Tombstone: no contents to validate.
+  }
+  auto &registered_types = registered_types_.Get();
+  auto it = registered_types.find(type_name);
+  if (it == registered_types.end()) {
+    // Unknown types are carried through unchanged; there is no validator.
+    return absl::OkStatus();
+  }
+  auto status = ForceMetadataValidationFailure.GetValue()
+                    ? absl::InvalidArgumentError(
+                          "forced by ForceMetadataValidationFailure")
+                    : it->second.validate_callback(id, entry.content());
+  if (!status.ok()) {
+    Metrics::GetStats().metadata_validation_failures_cnt++;
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Invalid ", type_name, " metadata entry ",
+        vmsdk::config::RedactIfNeeded(id), ": ", status.message()));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status MetadataManager::ValidateGlobalMetadata(
+    const GlobalMetadata &metadata) {
+  for (const auto &[type_name, inner_map] : metadata.type_namespace_map()) {
+    for (const auto &[id, entry] : inner_map.entries()) {
+      VMSDK_RETURN_IF_ERROR(ValidateEntry(type_name, id, entry));
+    }
+  }
   return absl::OkStatus();
 }
 
@@ -313,6 +350,7 @@ void MetadataManager::RegisterType(absl::string_view type_name,
                                    FingerprintCallback fingerprint_callback,
                                    MetadataUpdateCallback callback,
                                    MinVersionCallback min_version_callback,
+                                   ValidateCallback validate_callback,
                                    vmsdk::ValkeyVersion encoding_version) {
   auto insert_result =
       registered_types_.Get().insert(std::pair<std::string, RegisteredType>{
@@ -321,7 +359,8 @@ void MetadataManager::RegisterType(absl::string_view type_name,
               .encoding_version = encoding_version,
               .fingerprint_callback = std::move(fingerprint_callback),
               .update_callback = std::move(callback),
-              .min_version_callback = std::move(min_version_callback)}});
+              .min_version_callback = std::move(min_version_callback),
+              .validate_callback = std::move(validate_callback)}});
   VMSDK_LOG(DEBUG, nullptr) << "Registering type: " << type_name;
   CHECK(insert_result.second) << "Type already registered: " << type_name;
 }
@@ -473,10 +512,27 @@ void MetadataManager::HandleBroadcastedMetadata(
                    "replica";
             return;
           }
+          // Reconciliation replicates FT.INTERNAL_UPDATE, which the server
+          // refuses or asserts on while writes are paused (CLIENT PAUSE,
+          // SHUTDOWN waiting for replicas, failover, slot migration). The
+          // version is not stored, so the next metadata broadcast retries.
+          if (ValkeyModule_AvoidReplicaTraffic()) {
+            VMSDK_LOG_EVERY_N_SEC(NOTICE, ctx, 1)
+                << "Deferring metadata reconciliation because writes are "
+                   "paused";
+            return;
+          }
           VMSDK_LOG_EVERY_N_SEC(DEBUG, ctx, 1)
               << "Got GlobalMetadata from " << address << ": "
               << schema->DebugString();
           auto &metadata_manager = MetadataManager::Instance();
+          auto validation = metadata_manager.ValidateGlobalMetadata(*schema);
+          if (!validation.ok()) {
+            VMSDK_LOG_EVERY_N_SEC(WARNING, ctx, 1)
+                << "Rejecting GlobalMetadata from " << address << ": "
+                << validation.message();
+            return;
+          }
           auto status = metadata_manager.ReconcileMetadata(*schema, address);
           if (!status.ok()) {
             VMSDK_LOG_EVERY_N_SEC(WARNING, ctx, 1)
@@ -494,16 +550,17 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
                                                 absl::string_view source,
                                                 bool trigger_callbacks,
                                                 bool prefer_incoming) {
-  if (proposed.version_header().top_level_version() > kModuleVersion.ToInt()) {
+  if (proposed.version_header().top_level_min_version() >
+      kModuleVersion.ToInt()) {
     VMSDK_LOG(WARNING, nullptr)
         << "Proposed GlobalMetadata from " << source
         << " requires minimum version "
-        << proposed.version_header().top_level_version()
+        << proposed.version_header().top_level_min_version()
         << ", current version is " << kModuleVersion.ToString();
     return absl::InternalError(absl::StrCat(
         "Proposed GlobalMetadata from ", source, " requires minimum version ",
-        proposed.version_header().top_level_version(), ", current version is ",
-        kModuleVersion.ToString()));
+        proposed.version_header().top_level_min_version(),
+        ", current version is ", kModuleVersion.ToString()));
   }
   // We synthesize the new version in a new variable, so that if we need to
   // fail, the state is unchanged. The new version starts as a copy of the
@@ -679,6 +736,9 @@ absl::Status MetadataManager::LoadMetadata(
     return absl::InternalError(
         "Unexpected RDB section type passed to MetadataManager");
   }
+
+  VMSDK_RETURN_IF_ERROR(
+      ValidateGlobalMetadata(section->global_metadata_contents()));
 
   if (staging_metadata_due_to_repl_load_.Get()) {
     staged_metadata_ = section->global_metadata_contents();
@@ -881,40 +941,21 @@ explicitly ignored allowing for potential future expandability.
 */
 
 ObjName ObjName::Decode(absl::string_view encoded) {
-  auto hash_tag = vmsdk::ParseHashTag(encoded);
-  if (hash_tag) {
-    std::string_view front_tag = *hash_tag;
-    CHECK(encoded.size() >= 3);  // hash_tag means >= 3 chars
-    if (front_tag.data() == (encoded.data() + 1)) {
-      std::string db_num_str;
-      while (!front_tag.empty() && std::isdigit(front_tag.front())) {
-        db_num_str += front_tag.front();
-        front_tag.remove_prefix(1);
-      }
-      if (!front_tag.empty()) {
-        VMSDK_LOG_EVERY_N_SEC(NOTICE, nullptr, 10)
-            << "Ignoring extended index name metadata";
-      }
-      if (!db_num_str.empty()) {
-        // Found valid 9/1.1 encoding.
-        return {static_cast<uint32_t>(std::stoul(db_num_str)),
-                encoded.substr(hash_tag->size() + 2)};
-      }
-    }
-    VMSDK_LOG_EVERY_N(WARNING, nullptr, 10)
-        << "Found invalid encoded index name: "
-        << vmsdk::config::RedactIfNeeded(encoded);
+  if (auto db_num = vmsdk::ParseDbTag(encoded)) {
+    // 9/1.1 encoding.
+    return {*db_num, encoded.substr(encoded.find('}') + 1)};
   }
-  // Assume 8/1.0 encoding.
+  // 8/1.0 encoding.
   return {0, encoded};
 }
 
 std::string ObjName::Encode() const {
-  if (db_num_ == 0) {
+  if (db_num_ == 0 && !vmsdk::ParseDbTag(name_).has_value()) {
     // 8/1.0 encoding.
     return name_;
   }
-  // 9/1.1 encoding.
+  // 9/1.1 encoding. A DB 0 name that starts with a DB tag also gets its DB
+  // number, "{0}", so Decode does not read that tag as the DB number.
   return absl::StrCat("{", db_num_, "}", name_);
 }
 
@@ -922,25 +963,21 @@ absl::Status MetadataManager::CreateEntryOnReplica(
     ValkeyModuleCtx *ctx, absl::string_view type_name, absl::string_view id,
     const coordinator::GlobalMetadataEntry *metadata_entry,
     const coordinator::GlobalMetadataVersionHeader *global_version_header) {
+  VMSDK_RETURN_IF_ERROR(ValidateEntry(type_name, id, *metadata_entry));
   auto obj_name = ObjName::Decode(id);
 
-  if (vmsdk::IsReplica(ctx)) {
-    // On a live replica, apply the entry to the SchemaManager immediately.
-    auto callback_result =
-        TriggerCallbacks(type_name, obj_name, *metadata_entry);
-    if (!callback_result.ok()) {
-      return callback_result;
-    }
-  } else {
-    // The only other valid caller is AOF/RDB loading. The SchemaManager is not
-    // ready during early replay, so the callback is skipped here; the entry is
-    // still stored below. Schemas themselves are recreated from their own AOF
-    // commands (FT.CREATE/FT.DROP/...), and OnLoadingEnded then re-applies the
-    // coordinator fingerprint/version onto them via
-    // PopulateFingerprintVersionFromMetadata.
-    CHECK(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)
-        << "CreateEntryOnReplica should only be called on a replica or during "
-           "loading";
+  const bool is_loading =
+      (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) != 0;
+  CHECK(vmsdk::IsReplica(ctx) || is_loading)
+      << "CreateEntryOnReplica should only be called on a replica or during "
+         "loading";
+  // Apply the entry to registered callbacks (such as SchemaManager) on both
+  // live replicas and AOF loading: in coordinator mode, FT.CREATE/FT.DROPINDEX
+  // are persisted only via FT.INTERNAL_UPDATE, so skipping callbacks during
+  // LOADING would lose schemas on AOF-only restarts.
+  auto callback_result = TriggerCallbacks(type_name, obj_name, *metadata_entry);
+  if (!callback_result.ok()) {
+    return callback_result;
   }
 
   auto result = metadata_.Get();

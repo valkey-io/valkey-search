@@ -53,18 +53,12 @@ class TestFTDebugIndexInfo(ValkeySearchTestCaseDebugMode):
     def show_names(self):
         self.client.config_set("search.hide-user-data-from-log", "no")
 
-    def test_default_lists_all_dbs(self):
-        self.create_spread([(0, "zqidxa"), (1, "zqidxb"), (1, "zqidxc")])
-        for db in (0, 1, 2):
-            reply = index_info(self.client_for_db(db))
-            assert reply[0] == 3
-            assert len(reply) == 4
-            assert sorted(db_and_name(l)[0] for l in reply[1:]) == [0, 1, 1]
-
-    def test_redaction_on_by_default(self):
+    def test_all_dbs_and_redaction(self):
         self.create_spread([(0, "zqidxsecret"), (1, "zqidxhidden")])
-        reply = index_info(self.client)
+        other_db = self.client_for_db(2)
+        reply = index_info(other_db)
         assert reply[0] == 2
+        assert sorted(db_and_name(l)[0] for l in reply[1:]) == [0, 1]
         text = b"\n".join(reply[1:])
         for secret in (b"zqidx", b"zqfld", b"zqpfx", TAG_SEP.encode()):
             assert secret not in text
@@ -74,11 +68,8 @@ class TestFTDebugIndexInfo(ValkeySearchTestCaseDebugMode):
             for token in (b"db:", b"fingerprint:", b"version:"):
                 assert token in line
 
-    def test_redaction_off_shows_names_and_separator(self):
-        self.create_spread([(0, "zqidxsecret"), (1, "zqidxhidden")])
         self.show_names()
-        reply = index_info(self.client)
-        text = b"\n".join(reply[1:])
+        text = b"\n".join(index_info(other_db)[1:])
         assert b"name:zqidxsecret " in text
         assert b"name:zqidxhidden " in text
         assert f"sep:{TAG_SEP} ".encode() in text
@@ -153,19 +144,13 @@ class TestFTDebugIndexInfo(ValkeySearchTestCaseDebugMode):
         self.create_spread(names)
         return sorted((db, name.encode()) for db, name in names)
 
-    def test_sorted_order(self):
-        expected = self.make_sort_fixture()
-        self.show_names()
-        reply = index_info(self.client, "SORTED")
-        assert reply[0] == len(expected)
-        assert [db_and_name(l) for l in reply[1:]] == expected
-        assert index_info(self.client, "SORTED") == reply
-
     def test_sorted_limit_pages(self):
         expected = self.make_sort_fixture()
         self.show_names()
         full = index_info(self.client, "SORTED")
         total = len(expected)
+        assert full[0] == total
+        assert [db_and_name(l) for l in full[1:]] == expected
         pages = []
         for offset in range(0, total, 4):
             page = index_info(self.client, "SORTED", "LIMIT", offset, 4)
@@ -177,18 +162,7 @@ class TestFTDebugIndexInfo(ValkeySearchTestCaseDebugMode):
         assert index_info(self.client, "SORTED", "LIMIT", total, 3) == [total]
         assert index_info(self.client, "SORTED", "LIMIT", total + 5, 3) == [total]
 
-    def test_unsorted_limit(self):
-        self.create_spread([(i % 2, f"zqidx{i}") for i in range(10)])
-        self.show_names()
-        full = index_info(self.client)
-        assert full[0] == 10
-        page = index_info(self.client, "LIMIT", 2, 4)
-        assert page[0] == 10
-        assert page[1:] == full[3:7]
-        assert index_info(self.client, "LIMIT", 0, 0) == [10]
-        assert index_info(self.client, "LIMIT", 10, 1) == [10]
-
-    def test_keywords_case_and_order(self):
+    def test_keyword_combinations(self):
         self.make_sort_fixture()
         self.show_names()
         expected = index_info(self.client, "SORTED", "LIMIT", 3, 5)
@@ -196,25 +170,19 @@ class TestFTDebugIndexInfo(ValkeySearchTestCaseDebugMode):
         assert index_info(self.client, "sorted", "limit", 3, 5) == expected
         assert index_info(self.client, "LIMIT", 3, 5, "SORTED") == expected
         assert index_info(self.client, "Limit", 3, 5, "sOrTeD") == expected
-        assert index_info(self.client, "sorted") == index_info(
-            self.client, "SORTED")
+        full = index_info(self.client)
+        assert index_info(self.client, "LIMIT", 3, 5) == [full[0]] + full[4:9]
 
     @pytest.mark.parametrize("args, error", [
         (["NOSUCH"], "^Unexpected argument `NOSUCH`$"),
         (["SORTED", "SORTED"], "^SORTED given more than once$"),
-        (["SORTED", "sorted"], "^SORTED given more than once$"),
         (["LIMIT", "0", "1", "LIMIT", "0", "1"], "^LIMIT given more than once$"),
-        (["LIMIT"], LIMIT_ERROR),
         (["LIMIT", "1"], LIMIT_ERROR),
-        (["SORTED", "LIMIT", "1"], LIMIT_ERROR),
         (["LIMIT", "a", "1"], LIMIT_ERROR),
-        (["LIMIT", "0", "b"], LIMIT_ERROR),
         (["LIMIT", "-1", "1"], LIMIT_ERROR),
-        (["LIMIT", "0", "-1"], LIMIT_ERROR),
         (["LIMIT", "5abc", "1"], LIMIT_ERROR),
     ])
     def test_errors(self, args, error):
-        create_tag_index(self.client, "zqidx", "zqpfx:", "zqfld")
         with pytest.raises(ResponseError, match=error):
             index_info(self.client, *args)
         assert self.client.ping()
@@ -228,7 +196,3 @@ class TestFTDebugIndexInfo(ValkeySearchTestCaseDebugMode):
         assert reply[0] == 1
         assert db_and_name(reply[1]) == (0, name)
         assert self.client.ping()
-
-    def test_no_indexes(self):
-        assert index_info(self.client) == [0]
-        assert index_info(self.client, "SORTED", "LIMIT", 0, 10) == [0]

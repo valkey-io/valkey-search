@@ -18,7 +18,6 @@
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "absl/strings/str_split.h"
 #include "gmock/gmock.h"
 #include "google/protobuf/text_format.h"
 #include "gtest/gtest.h"
@@ -1141,59 +1140,40 @@ TEST_F(IndexInfoTest, IndexInfoLine) {
                    " NUMERIC[mem:9]"));
 }
 
-TEST_F(IndexInfoTest, SortedOrderAndRange) {
+TEST_F(IndexInfoTest, OrderAndRange) {
+  // Names make every line distinct, so a slice in the wrong place fails.
   SetHideUserData(false);
   CreateIndex(2, "a");
   CreateIndex(0, "c");
   CreateIndex(0, "a");
+  CreateIndex(3, "b");
   CreateIndex(0, "b");
-  auto names = [](const std::vector<std::string> &lines) {
-    std::vector<std::string> out;
-    for (const auto &line : lines) {
-      std::vector<absl::string_view> tokens = absl::StrSplit(line, ' ');
-      out.push_back(absl::StrCat(tokens[0], " ", tokens[1]));
-    }
-    return out;
-  };
   auto &manager = SchemaManager::Instance();
-  auto [total, lines] = manager.GetIndexInfoLines(true, 0, std::nullopt);
-  EXPECT_EQ(total, 4);
-  EXPECT_THAT(names(lines), testing::ElementsAre("db:0 name:a", "db:0 name:b",
-                                                 "db:0 name:c", "db:2 name:a"));
-  auto [ranged_total, ranged] = manager.GetIndexInfoLines(true, 1, 2);
-  EXPECT_EQ(ranged_total, 4);
-  EXPECT_THAT(names(ranged),
-              testing::ElementsAre("db:0 name:b", "db:0 name:c"));
-  EXPECT_THAT(names(manager.GetIndexInfoLines(true, 3, 100).second),
-              testing::ElementsAre("db:2 name:a"));
-}
-
-TEST_F(IndexInfoTest, UnsortedRange) {
-  // Names make every line distinct, so a slice in the wrong place fails.
-  SetHideUserData(false);
-  CreateIndex(0, "a");
-  CreateIndex(0, "b");
-  CreateIndex(1, "c");
-  CreateIndex(3, "d");
-  CreateIndex(3, "e");
-  auto &manager = SchemaManager::Instance();
-  auto [total, all] = manager.GetIndexInfoLines(false, 0, std::nullopt);
-  EXPECT_EQ(total, 5);
-  ASSERT_EQ(all.size(), 5);
-  for (size_t offset = 0; offset <= 5; ++offset) {
-    for (size_t count = 0; count <= 6; ++count) {
-      auto [range_total, range] =
-          manager.GetIndexInfoLines(false, offset, count);
-      EXPECT_EQ(range_total, 5);
-      const size_t end = std::min<size_t>(offset + count, 5);
-      EXPECT_EQ(range, std::vector<std::string>(all.begin() + offset,
-                                                all.begin() + end))
-          << "offset " << offset << " count " << count;
+  auto [sorted_total, sorted] =
+      manager.GetIndexInfoLines(true, 0, std::nullopt);
+  EXPECT_EQ(sorted_total, 5);
+  std::vector<std::string> sorted_names;
+  for (const auto &line : sorted) {
+    sorted_names.push_back(line.substr(0, line.find(" fingerprint:")));
+  }
+  EXPECT_THAT(sorted_names,
+              testing::ElementsAre("db:0 name:a", "db:0 name:b", "db:0 name:c",
+                                   "db:2 name:a", "db:3 name:b"));
+  for (bool sort : {false, true}) {
+    auto all = manager.GetIndexInfoLines(sort, 0, std::nullopt).second;
+    ASSERT_EQ(all.size(), 5);
+    for (size_t offset = 0; offset <= 6; ++offset) {
+      for (size_t count = 0; count <= 6; ++count) {
+        auto [total, range] = manager.GetIndexInfoLines(sort, offset, count);
+        EXPECT_EQ(total, 5);
+        const size_t begin = std::min<size_t>(offset, 5);
+        const size_t end = std::min<size_t>(offset + count, 5);
+        EXPECT_EQ(range, std::vector<std::string>(all.begin() + begin,
+                                                  all.begin() + end))
+            << "sorted " << sort << " offset " << offset << " count " << count;
+      }
     }
   }
-  EXPECT_TRUE(manager.GetIndexInfoLines(false, 0, 0).second.empty());
-  EXPECT_TRUE(manager.GetIndexInfoLines(false, 99, 1).second.empty());
-  EXPECT_TRUE(manager.GetIndexInfoLines(true, 5, std::nullopt).second.empty());
 }
 
 TEST_F(IndexInfoTest, NoIndexes) {

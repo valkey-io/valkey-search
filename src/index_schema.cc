@@ -1589,6 +1589,61 @@ void IndexSchema::RespondWithInfo(ValkeyModuleCtx *ctx) const {
           .c_str());
 }
 
+std::string IndexSchema::GetIndexInfoLine() const {
+  std::string fields;
+  uint64_t total_mem = 0;
+  for (const auto &entry : GetSortedAttributes()) {
+    const Attribute &attr = entry.get().second;
+    const uint64_t mem = attributes_indexed_data_size_[attr.GetPosition()];
+    total_mem += mem;
+    const indexes::IndexBase *index = attr.GetIndex().get();
+    switch (index->GetIndexerType()) {
+      case indexes::IndexerType::kHNSW:
+      case indexes::IndexerType::kFlat:
+      case indexes::IndexerType::kVector: {
+        const auto *vector = static_cast<const indexes::VectorBase *>(index);
+        absl::StrAppend(
+            &fields, " VECTOR[", vector->GetAlgorithmInfo(),
+            " dim:", vector->GetDimensions(), " metric:",
+            indexes::LookupKeyByValue(*indexes::kDistanceMetricByStr,
+                                      vector->GetDistanceMetric()),
+            " ");
+        break;
+      }
+      case indexes::IndexerType::kText: {
+        const auto *text = static_cast<const indexes::Text *>(index);
+        absl::StrAppend(
+            &fields, " TEXT[weight:", text->Weight(),
+            " stem:", text->IsStemmingEnabled() ? "true" : "false",
+            " suffixtrie:", text->WithSuffixTrie() ? "true" : "false", " ");
+        break;
+      }
+      case indexes::IndexerType::kTag: {
+        const auto *tag = static_cast<const indexes::Tag *>(index);
+        const char separator = tag->GetSeparator();
+        absl::StrAppend(
+            &fields, " TAG[sep:",
+            vmsdk::config::RedactIfNeeded(absl::string_view(&separator, 1)),
+            " casesens:", tag->IsCaseSensitive() ? "true" : "false", " ");
+        break;
+      }
+      case indexes::IndexerType::kNumeric:
+        absl::StrAppend(&fields, " NUMERIC[");
+        break;
+      case indexes::IndexerType::kNone:
+        absl::StrAppend(&fields, " UNKNOWN[");
+        break;
+    }
+    absl::StrAppend(&fields, "mem:", mem, "]");
+  }
+  return absl::StrCat("db:", db_num_,
+                      " name:", vmsdk::config::RedactIfNeeded(name_),
+                      " fingerprint:", fingerprint_, " version:", version_,
+                      " type:", attribute_data_type_->ToString(),
+                      " prefixes:", subscribed_key_prefixes_.size(),
+                      " mem:", total_mem, fields);
+}
+
 std::unique_ptr<data_model::IndexSchema> IndexSchema::ToProto() const {
   auto index_schema_proto = std::make_unique<data_model::IndexSchema>();
   index_schema_proto->set_name(this->name_);

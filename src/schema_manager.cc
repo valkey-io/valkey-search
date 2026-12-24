@@ -1046,6 +1046,65 @@ absl::Status SchemaManager::ShowIndexSchemas(ValkeyModuleCtx *ctx,
   return absl::OkStatus();
 }
 
+std::pair<size_t, std::vector<std::string>> SchemaManager::GetIndexInfoLines(
+    bool sorted, size_t offset, std::optional<size_t> count) const {
+  size_t total = 0;
+  std::vector<std::shared_ptr<IndexSchema>> schemas;
+  {
+    absl::MutexLock lock(&db_to_index_schemas_mutex_);
+    for (const auto &[db_num, inner_map] : db_to_index_schemas_) {
+      total += inner_map.size();
+    }
+    if (offset >= total) {
+      return {total, {}};
+    }
+    const size_t end =
+        (count && *count < total - offset) ? offset + *count : total;
+    if (sorted) {
+      for (const auto &[db_num, inner_map] : db_to_index_schemas_) {
+        for (const auto &[name, schema] : inner_map) {
+          schemas.push_back(schema);
+        }
+      }
+      std::partial_sort(schemas.begin(), schemas.begin() + end, schemas.end(),
+                        [](const auto &a, const auto &b) {
+                          if (a->GetDBNum() != b->GetDBNum()) {
+                            return a->GetDBNum() < b->GetDBNum();
+                          }
+                          return a->GetName() < b->GetName();
+                        });
+      schemas.resize(end);
+      schemas.erase(schemas.begin(), schemas.begin() + offset);
+    } else {
+      size_t pos = 0;
+      for (const auto &[db_num, inner_map] : db_to_index_schemas_) {
+        if (pos >= end) {
+          break;
+        }
+        if (pos + inner_map.size() <= offset) {
+          pos += inner_map.size();
+          continue;
+        }
+        for (const auto &[name, schema] : inner_map) {
+          if (pos >= end) {
+            break;
+          }
+          if (pos >= offset) {
+            schemas.push_back(schema);
+          }
+          ++pos;
+        }
+      }
+    }
+  }
+  std::vector<std::string> lines;
+  lines.reserve(schemas.size());
+  for (const auto &schema : schemas) {
+    lines.push_back(schema->GetIndexInfoLine());
+  }
+  return {total, std::move(lines)};
+}
+
 static vmsdk::info_field::Integer number_of_indexes(
     "index_stats", "number_of_indexes",
     vmsdk::info_field::IntegerBuilder().App().Computed([]() -> long long {

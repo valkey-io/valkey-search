@@ -243,6 +243,7 @@ class MockIndex : public indexes::VectorBase {
   MOCK_METHOD(int, RespondWithInfoImpl, (ValkeyModuleCtx * ctx),
               (const, override));
   MOCK_METHOD(size_t, GetDataTypeSize, (), (const, override));
+  MOCK_METHOD(std::string, GetAlgorithmInfo, (), (const, override));
   MOCK_METHOD(void, ToProtoImpl, (data_model::VectorIndex *),
               (const, override));
   absl::Status SaveIndexImpl(RDBChunkOutputStream) const override {

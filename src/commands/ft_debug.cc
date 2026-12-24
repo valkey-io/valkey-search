@@ -8,6 +8,9 @@
 #include <absl/base/no_destructor.h>
 #include <absl/strings/ascii.h>
 
+#include <optional>
+
+#include "absl/strings/numbers.h"
 #include "module_config.h"
 #include "src/commands/commands.h"
 #include "src/coordinator/metadata_manager.h"
@@ -334,6 +337,52 @@ absl::Status VectorSharingStatsCmd(ValkeyModuleCtx *ctx,
   return absl::OkStatus();
 }
 
+// SimpleAtoi, unlike vmsdk::To, rejects trailing characters.
+static bool ParseLimitValue(vmsdk::ArgsIterator &itr, uint64_t &value) {
+  auto arg = itr.GetStringView();
+  if (!arg.ok()) {
+    return false;
+  }
+  itr.Next();
+  return absl::SimpleAtoi(*arg, &value);
+}
+
+absl::Status IndexInfoCmd(ValkeyModuleCtx *ctx, vmsdk::ArgsIterator &itr) {
+  bool sorted = false;
+  uint64_t offset = 0;
+  std::optional<uint64_t> count;
+  while (itr.HasNext()) {
+    if (itr.PopIfNextIgnoreCase("SORTED")) {
+      if (sorted) {
+        return absl::InvalidArgumentError("SORTED given more than once");
+      }
+      sorted = true;
+    } else if (itr.PopIfNextIgnoreCase("LIMIT")) {
+      if (count) {
+        return absl::InvalidArgumentError("LIMIT given more than once");
+      }
+      uint64_t limit_count;
+      if (!ParseLimitValue(itr, offset) || !ParseLimitValue(itr, limit_count)) {
+        return absl::InvalidArgumentError(
+            "LIMIT requires non-negative integer offset and count");
+      }
+      count = limit_count;
+    } else {
+      VMSDK_ASSIGN_OR_RETURN(auto arg, itr.GetStringView());
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unexpected argument `", arg, "`"));
+    }
+  }
+  auto [total, lines] =
+      SchemaManager::Instance().GetIndexInfoLines(sorted, offset, count);
+  ValkeyModule_ReplyWithArray(ctx, 1 + lines.size());
+  ValkeyModule_ReplyWithLongLong(ctx, total);
+  for (const auto &line : lines) {
+    ValkeyModule_ReplyWithStringBuffer(ctx, line.data(), line.size());
+  }
+  return absl::OkStatus();
+}
+
 absl::Status HelpCmd(ValkeyModuleCtx *ctx, vmsdk::ArgsIterator &itr) {
   VMSDK_RETURN_IF_ERROR(CheckEndOfArgs(itr));
   static std::vector<std::pair<std::string, std::string>> help_text{
@@ -358,6 +407,8 @@ absl::Status HelpCmd(ValkeyModuleCtx *ctx, vmsdk::ArgsIterator &itr) {
        "list each cursor's id and milliseconds until expiration"},
       {"FT._DEBUG LIST_METRICS [APP|DEV] [NAMES_ONLY]",
        "List all APP or DEV metrics with optional names-only format"},
+      {"FT._DEBUG INDEX_INFO [SORTED] [LIMIT <offset> <count>]",
+       "One line per index on this node, after the total index count"},
       {"FT._DEBUG LIST_CONFIGS [VERBOSE] [APP|DEV|HIDDEN]",
        "List config names (default) or VERBOSE details, optionally filtered by "
        "visibility"},
@@ -421,6 +472,8 @@ absl::Status FTDebugCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
     return ListMetricsCmd(ctx, itr);
   } else if (keyword == "LIST_CONFIGS") {
     return ListConfigsCmd(ctx, itr);
+  } else if (keyword == "INDEX_INFO") {
+    return IndexInfoCmd(ctx, itr);
   } else {
     return absl::InvalidArgumentError(
         absl::StrCat("Unknown subcommand: ", keyword, " try HELP subcommand"));

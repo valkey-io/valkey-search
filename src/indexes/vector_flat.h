@@ -71,6 +71,7 @@ class VectorFlat : public VectorType<T> {
     return space_.get();
   }
   int GetBlockSize() const { return block_size_; }
+  std::string GetAlgorithmInfo() const override;
   // Lock-free search optimization: Reading capacity is thread-safe because
   // ChunkedArray::element_count_ is implemented as an atomic variable.
   size_t GetCapacity() const override ABSL_NO_THREAD_SAFETY_ANALYSIS {

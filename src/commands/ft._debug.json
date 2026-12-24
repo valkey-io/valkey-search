@@ -172,6 +172,29 @@
             ]
           },
           {
+            "name": "INDEX_INFO",
+            "type": "block",
+            "token": "INDEX_INFO",
+            "arguments": [
+              {
+                "name": "SORTED",
+                "type": "pure-token",
+                "token": "SORTED",
+                "optional": true
+              },
+              {
+                "name": "LIMIT",
+                "type": "block",
+                "token": "LIMIT",
+                "optional": true,
+                "arguments": [
+                  { "name": "offset", "type": "integer" },
+                  { "name": "count", "type": "integer" }
+                ]
+              }
+            ]
+          },
+          {
             "name": "HELP",
             "type": "pure-token",
             "token": "HELP"

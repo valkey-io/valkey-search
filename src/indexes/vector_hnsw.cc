@@ -219,6 +219,12 @@ int VectorHNSW<T>::RespondWithInfoImpl(ValkeyModuleCtx *ctx) const {
 }
 
 template <typename T>
+std::string VectorHNSW<T>::GetAlgorithmInfo() const {
+  return absl::StrCat("HNSW m:", GetM(), " efc:", GetEfConstruction(),
+                      " efr:", GetEfRuntime());
+}
+
+template <typename T>
 absl::Status VectorHNSW<T>::SaveIndexImpl(
     RDBChunkOutputStream chunked_out) const {
   absl::ReaderMutexLock lock(&resize_mutex_);

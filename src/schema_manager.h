@@ -13,6 +13,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
@@ -129,6 +131,9 @@ class SchemaManager {
 
   absl::Status ShowIndexSchemas(ValkeyModuleCtx *ctx,
                                 vmsdk::ArgsIterator &itr) const;
+  std::pair<size_t, std::vector<std::string>> GetIndexInfoLines(
+      bool sorted, size_t offset, std::optional<size_t> count) const
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
 
  private:
   absl::Status RemoveAll()

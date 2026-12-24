@@ -7,13 +7,16 @@
 
 #include "src/schema_manager.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "gmock/gmock.h"
 #include "google/protobuf/text_format.h"
@@ -1016,6 +1019,164 @@ TEST_F(SchemaManagerTest, TestOnMetadataCallbackAllowsLegalHashTagIndexName) {
   ASSERT_TRUE(loaded_numeric.ok()) << loaded_numeric.status();
   EXPECT_EQ((*loaded_numeric)->GetFingerprint(), 67890u);
   EXPECT_EQ((*loaded_numeric)->GetVersion(), 2u);
+}
+
+class IndexInfoTest : public SchemaManagerTest {
+ protected:
+  static void SetHideUserData(bool hide) {
+    auto args =
+        vmsdk::ToValkeyStringVector(hide ? "--hide-user-data-from-log yes"
+                                         : "--hide-user-data-from-log no");
+    VMSDK_EXPECT_OK(
+        vmsdk::config::ModuleConfigManager::Instance().ParseAndLoadArgv(
+            nullptr, args.data(), args.size()));
+    for (auto *arg : args) {
+      TestValkeyModule_FreeString(nullptr, arg);
+    }
+  }
+  void SetUp() override {
+    SchemaManagerTest::SetUp();
+    SetDebugMode(true);
+    ON_CALL(*kMockValkeyModule, SelectDb(testing::_, testing::_))
+        .WillByDefault(testing::Return(VALKEYMODULE_OK));
+    SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+        &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/false));
+  }
+  void TearDown() override {
+    SetHideUserData(true);
+    SetDebugMode(false);
+    SchemaManagerTest::TearDown();
+  }
+  void CreateIndex(uint32_t db_num, absl::string_view name) {
+    auto proto = test_index_schema_proto_;
+    proto.set_db_num(db_num);
+    proto.set_name(std::string(name));
+    VMSDK_EXPECT_OK(
+        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto));
+  }
+};
+
+TEST_F(IndexInfoTest, IndexInfoLine) {
+  data_model::IndexSchema proto;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"(
+        name: "idx"
+        db_num: 0
+        subscribed_key_prefixes: "p1"
+        subscribed_key_prefixes: "p2"
+        attribute_data_type: ATTRIBUTE_DATA_TYPE_HASH
+        attributes: {
+          alias: "e_num"
+          identifier: "id_num"
+          index: { numeric_index: {} }
+        }
+        attributes: {
+          alias: "c_text"
+          identifier: "id_text"
+          index: { text_index: { with_suffix_trie: true no_stem: true weight: 2.5 } }
+        }
+        attributes: {
+          alias: "a_hnsw"
+          identifier: "id_hnsw"
+          index: {
+            vector_index: {
+              dimension_count: 3
+              distance_metric: DISTANCE_METRIC_COSINE
+              vector_data_type: VECTOR_DATA_TYPE_FLOAT32
+              initial_cap: 10
+              hnsw_algorithm { m: 16 ef_construction: 200 ef_runtime: 10 }
+            }
+          }
+        }
+        attributes: {
+          alias: "d_tag"
+          identifier: "id_tag"
+          index: { tag_index: { separator: "|" case_sensitive: true } }
+        }
+        attributes: {
+          alias: "b_flat"
+          identifier: "id_flat"
+          index: {
+            vector_index: {
+              dimension_count: 4
+              distance_metric: DISTANCE_METRIC_L2
+              vector_data_type: VECTOR_DATA_TYPE_FLOAT32
+              initial_cap: 10
+              flat_algorithm { block_size: 1024 }
+            }
+          }
+        }
+      )",
+      &proto));
+  VMSDK_EXPECT_OK(
+      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto));
+  auto schema = SchemaManager::Instance().GetIndexSchema(0, "idx").value();
+  schema->SetFingerprint(3188309866174672087);
+  schema->SetVersion(7);
+  for (const auto &[alias, size] :
+       std::vector<std::pair<std::string, uint64_t>>{{"a_hnsw", 36},
+                                                     {"b_flat", 48},
+                                                     {"c_text", 5},
+                                                     {"d_tag", 42},
+                                                     {"e_num", 9}}) {
+    schema->attributes_indexed_data_size_
+        [schema->GetAttributes().at(alias).GetPosition()] = size;
+  }
+  const std::string db_and_name = "db:0 name:";
+  const std::string rest = absl::StrCat(
+      " fingerprint:3188309866174672087 version:7 type:HASH prefixes:2 "
+      "user_indexed_memory:140",
+      " VECTOR[HNSW m:16 efc:200 efr:10 dim:3 metric:COSINE "
+      "user_indexed_memory:36]",
+      " VECTOR[FLAT blocksize:1024 dim:4 metric:L2 user_indexed_memory:48]",
+      " TEXT[weight:2.5 stem:false suffixtrie:true user_indexed_memory:5]");
+
+  EXPECT_EQ(
+      schema->GetIndexInfoLine(),
+      absl::StrCat(db_and_name, "*redacted*", rest,
+                   " TAG[sep:*redacted* casesens:true user_indexed_memory:42]",
+                   " NUMERIC[user_indexed_memory:9]"));
+  SetHideUserData(false);
+  EXPECT_EQ(schema->GetIndexInfoLine(),
+            absl::StrCat(db_and_name, "idx", rest,
+                         " TAG[sep:| casesens:true user_indexed_memory:42]",
+                         " NUMERIC[user_indexed_memory:9]"));
+}
+
+TEST_F(IndexInfoTest, OrderAndRange) {
+  // Names make every line distinct, so a slice in the wrong place fails.
+  SetHideUserData(false);
+  CreateIndex(2, "a");
+  CreateIndex(0, "c");
+  CreateIndex(0, "a");
+  CreateIndex(3, "b");
+  CreateIndex(0, "b");
+  auto &manager = SchemaManager::Instance();
+  auto [sorted_total, sorted] =
+      manager.GetIndexInfoLines(true, 0, std::nullopt);
+  EXPECT_EQ(sorted_total, 5);
+  std::vector<std::string> sorted_names;
+  for (const auto &line : sorted) {
+    sorted_names.push_back(line.substr(0, line.find(" fingerprint:")));
+  }
+  EXPECT_THAT(sorted_names,
+              testing::ElementsAre("db:0 name:a", "db:0 name:b", "db:0 name:c",
+                                   "db:2 name:a", "db:3 name:b"));
+  for (bool sort : {false, true}) {
+    auto all = manager.GetIndexInfoLines(sort, 0, std::nullopt).second;
+    ASSERT_EQ(all.size(), 5);
+    for (size_t offset = 0; offset <= 6; ++offset) {
+      for (size_t count = 0; count <= 6; ++count) {
+        auto [total, range] = manager.GetIndexInfoLines(sort, offset, count);
+        EXPECT_EQ(total, 5);
+        const size_t begin = std::min<size_t>(offset, 5);
+        const size_t end = std::min<size_t>(offset + count, 5);
+        EXPECT_EQ(range, std::vector<std::string>(all.begin() + begin,
+                                                  all.begin() + end))
+            << "sorted " << sort << " offset " << offset << " count " << count;
+      }
+    }
+  }
 }
 
 }  // namespace valkey_search

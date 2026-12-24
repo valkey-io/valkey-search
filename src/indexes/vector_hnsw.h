@@ -144,6 +144,7 @@ class VectorHNSW : public VectorType<T> {
   size_t GetEfRuntime() const ABSL_NO_THREAD_SAFETY_ANALYSIS {
     return algo_->ef_;
   }
+  std::string GetAlgorithmInfo() const override;
 
   // Lock-free search optimization: Phase-based locking guarantees that queries
   // and resizes/mutations are strictly mutually exclusive. Therefore, no data

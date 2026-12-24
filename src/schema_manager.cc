@@ -1046,6 +1046,38 @@ absl::Status SchemaManager::ShowIndexSchemas(ValkeyModuleCtx *ctx,
   return absl::OkStatus();
 }
 
+std::pair<size_t, std::vector<std::string>> SchemaManager::GetIndexInfoLines(
+    bool sorted, size_t offset, std::optional<size_t> count) const {
+  std::vector<std::shared_ptr<IndexSchema>> schemas;
+  {
+    absl::MutexLock lock(&db_to_index_schemas_mutex_);
+    for (const auto &[db_num, inner_map] : db_to_index_schemas_) {
+      for (const auto &[name, schema] : inner_map) {
+        schemas.push_back(schema);
+      }
+    }
+  }
+  const size_t total = schemas.size();
+  if (offset >= total) {
+    return {total, {}};
+  }
+  const size_t end =
+      (count && *count < total - offset) ? offset + *count : total;
+  if (sorted) {
+    std::sort(schemas.begin(), schemas.end(), [](const auto &a, const auto &b) {
+      if (a->GetDBNum() != b->GetDBNum()) {
+        return a->GetDBNum() < b->GetDBNum();
+      }
+      return a->GetName() < b->GetName();
+    });
+  }
+  std::vector<std::string> lines;
+  for (size_t i = offset; i < end; ++i) {
+    lines.push_back(schemas[i]->GetIndexInfoLine());
+  }
+  return {total, std::move(lines)};
+}
+
 static vmsdk::info_field::Integer number_of_indexes(
     "index_stats", "number_of_indexes",
     vmsdk::info_field::IntegerBuilder().App().Computed([]() -> long long {

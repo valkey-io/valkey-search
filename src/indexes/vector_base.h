@@ -569,6 +569,7 @@ class VectorBase : public IndexBase {
     return vector_allocator_.get();
   }
   int GetDimensions() const { return dimensions_; }
+  virtual std::string GetAlgorithmInfo() const = 0;
   // Provided by VectorType<T> so the per-element byte width and format
   // conversion come from sizeof(T) + if-constexpr on T instead of a
   // runtime switch on GetVectorDataType().

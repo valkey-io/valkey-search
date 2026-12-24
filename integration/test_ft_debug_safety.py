@@ -1,3 +1,4 @@
+import os
 import pytest
 from indexes import Index, Tag
 from valkey import ResponseError
@@ -44,6 +45,10 @@ class TestFTDebugSafety(ValkeySearchTestCaseBase):
         with pytest.raises(ResponseError, match="(?i)no permissions"):
             client.execute_command("FT._DEBUG", "SHOW_INDEXSCHEMAS")
 
+    # In TSAN builds the fork child acts on BGSAVE CANCEL's SIGUSR1 only after
+    # its rdb-key-save-delay sleep ends, which here is effectively never.
+    @pytest.mark.skipif(os.environ.get("SAN_BUILD", "no") == "thread",
+                        reason="TSAN fork child ignores BGSAVE CANCEL")
     @pytest.mark.parametrize("pausepoint", ["unrelated_point", "mutation_processing"])
     def test_multi_write_during_fork_after_pausepoint(self, pausepoint):
         """While a fork child is alive the writer pool is suspended and FT

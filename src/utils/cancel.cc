@@ -10,6 +10,8 @@
 #include <limits>
 #include <utility>
 
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
@@ -28,6 +30,11 @@ TEST_COUNTER(gRPCCancels);
 TEST_COUNTER(ForceCancels);
 
 namespace {
+
+// Tokens are made and polled on worker and gRPC threads, where
+// ValkeyModule_Milliseconds is unsafe: Valkey's ustime() caches the time of day
+// in unsynchronized statics.
+long long NowMs() { return absl::ToUnixMillis(absl::Now()); }
 
 // Only the call that stops `stop` counts it and returns true.
 bool StopAndCount(std::stop_source &stop, vmsdk::info_field::Integer &counter) {
@@ -73,7 +80,7 @@ bool Token::CheckSources() {
       stop_.request_stop();
     }
   } else if (!stop_.stop_requested()) {
-    if (ValkeyModule_Milliseconds() >= deadline_ms_) {
+    if (NowMs() >= deadline_ms_) {
       if (StopAndCount(stop_, Timeouts)) {
         VMSDK_LOG(DEBUG, nullptr)
             << "CANCEL: Timeout reached, cancelling operation";
@@ -97,12 +104,12 @@ std::optional<uint64_t> Token::RemainingMs() const {
   if (deadline_ms_ == std::numeric_limits<long long>::max()) {
     return std::nullopt;
   }
-  const long long remaining = deadline_ms_ - ValkeyModule_Milliseconds();
+  const long long remaining = deadline_ms_ - NowMs();
   return remaining > 0 ? static_cast<uint64_t>(remaining) : 0;
 }
 
 Token Make(long long timeout_ms, grpc::CallbackServerContext *context) {
-  long long deadline_ms = timeout_ms + ValkeyModule_Milliseconds();
+  long long deadline_ms = timeout_ms + NowMs();
   return Token(deadline_ms, context, TimeoutPollFrequency.GetValue(),
                /*check_for_testing=*/nullptr);
 }

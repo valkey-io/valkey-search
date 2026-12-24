@@ -269,8 +269,8 @@ TEST_F(BoundedContentFanoutTest, ResultInsideTheOffsetMustHaveContentToo) {
   auto search = MakeSearch(5, 5);
   // A coordinator runs in cluster mode, where the merge keeps the offset's
   // results instead of trimming them (SearchResult::TrimResults).
-  ON_CALL(*kMockValkeyModule, GetContextFlags(_))
-      .WillByDefault(testing::Return(VALKEYMODULE_CTX_FLAGS_CLUSTER));
+  static_cast<TestableValkeySearch &>(ValkeySearch::Instance())
+      .SetClusterForTesting(true);
   Start(std::move(search));
   ASSERT_EQ(searches_[0].size(), 1u);
   const int a_bounded = searches_[0][0].request->content_limit();

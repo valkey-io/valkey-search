@@ -10,11 +10,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -30,15 +32,23 @@
 #include "highwayhash/arch_specific.h"
 #include "highwayhash/hh_types.h"
 #include "highwayhash/highwayhash.h"
+#include "src/commands/ft_create_parser.h"
 #include "src/coordinator/metadata_manager.h"
 #include "src/cursor.h"
 #include "src/index_schema.h"
 #include "src/index_schema.pb.h"
+#include "src/indexes/numeric.h"
+#include "src/indexes/tag.h"
+#include "src/indexes/text.h"
 #include "src/indexes/vector_base.h"
+#include "src/indexes/vector_flat.h"
+#include "src/indexes/vector_hnsw.h"
 #include "src/metrics.h"
 #include "src/rdb_section.pb.h"
 #include "src/rdb_serialization.h"
+#include "src/utils/proto_validation.h"
 #include "src/valkey_search.h"
+#include "src/valkey_search_options.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/managed_pointers.h"
@@ -475,22 +485,117 @@ absl::flat_hash_set<std::string> SchemaManager::GetIndexSchemasInDB(
   return GetIndexSchemasInDBInternal(db_num);
 }
 
+namespace {
+
+using proto_validation::Invalid;
+
+// IndexSchema saves an index with no prefixes (PREFIX 0, or no PREFIX) as one
+// empty prefix. It matches every key, so it carries no hash tag.
+absl::Status VerifySavedPrefix(
+    absl::string_view prefix, std::optional<absl::string_view> index_hash_tag) {
+  return prefix.empty() ? absl::OkStatus()
+                        : VerifyPrefixHashTag(prefix, index_hash_tag);
+}
+
+absl::Status ValidateVectorIndex(const data_model::Attribute &attribute) {
+  VMSDK_RETURN_IF_ERROR(indexes::VectorBase::ValidateProto(attribute));
+  const auto &vector = attribute.index().vector_index();
+  // The algorithm checks do not depend on the element type; any T will do.
+  switch (vector.algorithm_case()) {
+    case data_model::VectorIndex::kHnswAlgorithm:
+      return indexes::VectorHNSW<float>::ValidateProto(vector.hnsw_algorithm());
+    case data_model::VectorIndex::kFlatAlgorithm:
+      return indexes::VectorFlat<float>::ValidateProto(vector.flat_algorithm());
+    default:
+      return Invalid({vector, "algorithm"}, "not set");
+  }
+}
+
+absl::Status ValidateAttribute(const data_model::Attribute &attribute) {
+  const auto &index = attribute.index();
+  switch (index.index_type_case()) {
+    case data_model::Index::kVectorIndex:
+      return ValidateVectorIndex(attribute);
+    case data_model::Index::kNumericIndex:
+      return indexes::Numeric::ValidateProto(attribute);
+    case data_model::Index::kTagIndex:
+      return indexes::Tag::ValidateProto(attribute);
+    case data_model::Index::kTextIndex:
+      return indexes::Text::ValidateProto(attribute);
+    default:
+      return Invalid({index, "index_type"}, "not set");
+  }
+}
+
+}  // namespace
+
+absl::Status SchemaManager::ValidateIndexSchema(
+    const data_model::IndexSchema &schema) {
+  if (options::GetSkipIndexSchemaValidation().GetValue()) {
+    VMSDK_LOG(WARNING, nullptr)
+        << "Index schema validation bypassed by skip-index-schema-validation";
+    return absl::OkStatus();
+  }
+  const auto text_count = absl::c_count_if(
+      schema.attributes(),
+      [](const auto &attribute) { return attribute.index().has_text_index(); });
+  // Indexes without TEXT attributes from before 1.2 leave the text settings
+  // unset; every version that supports TEXT sets them.
+  const bool has_text = text_count > 0;
+
+  PROTOBUF_VALIDATE_FIELD(ValidateWith, schema, name, VerifyNameLength,
+                          "An index name");
+  PROTOBUF_VALIDATE_FIELD(ValidateCount, schema, subscribed_key_prefixes, 0,
+                          options::GetMaxPrefixes().GetValue());
+  PROTOBUF_VALIDATE_FIELD(ValidateEach, schema, subscribed_key_prefixes,
+                          VerifySavedPrefix,
+                          vmsdk::ParseHashTag(schema.name()));
+  PROTOBUF_VALIDATE_FIELD(ValidateEnum, schema, attribute_data_type);
+  PROTOBUF_VALIDATE_FIELD(ValidateEnum, schema, language, !has_text);
+  if (schema.has_score()) {
+    PROTOBUF_VALIDATE_FIELD(ValidateRange, schema, score, 0.0f, 1.0f);
+  }
+  PROTOBUF_VALIDATE_FIELD(ValidateCount, schema, attributes, 1,
+                          options::GetEffectiveMaxAttributes());
+  PROTOBUF_VALIDATE_FIELD(ValidateUnique, schema, attributes,
+                          &data_model::Attribute::alias, "alias");
+  for (const auto &attribute : schema.attributes()) {
+    // Name lengths are checked the same way for every index type.
+    PROTOBUF_VALIDATE_FIELD(ValidateWith, attribute, identifier,
+                            VerifyNameLength, "An identifier");
+    PROTOBUF_VALIDATE_FIELD(ValidateWith, attribute, alias, VerifyNameLength,
+                            "An attribute name");
+    VMSDK_RETURN_IF_ERROR(ValidateAttribute(attribute));
+  }
+  if (text_count > kMaxTextFieldsCount) {
+    return Invalid({schema, "attributes"}, "too many TEXT attributes");
+  }
+  if (has_text) {
+    PROTOBUF_VALIDATE_FIELD(ValidateWith, schema, punctuation,
+                            VerifyPunctuation);
+    PROTOBUF_VALIDATE_FIELD(ValidateRange, schema, min_stem_size, 1,
+                            std::numeric_limits<uint32_t>::max());
+  }
+  if (schema.has_query_timeout_ms()) {
+    PROTOBUF_VALIDATE_FIELD(ValidateRange, schema, query_timeout_ms,
+                            kMinTimeoutMs, kMaxTimeoutMs);
+  }
+  return absl::OkStatus();
+}
+
 absl::Status SchemaManager::ValidateMetadata(
     absl::string_view encoded_id, const google::protobuf::Any &metadata) {
   data_model::IndexSchema schema;
   if (!metadata.UnpackTo(&schema)) {
-    return absl::InvalidArgumentError("Unable to unpack index schema");
+    return Invalid({schema, ""}, "unable to unpack");
   }
   // Compare against the id this schema would be stored under, not the decoded
   // id: decoding is ambiguous for db-0 names that start with a {<digits>} tag.
   if (coordinator::ObjName(schema.db_num(), schema.name()).Encode() !=
       encoded_id) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("index schema ", schema.db_num(), "/",
-                     vmsdk::config::RedactIfNeeded(schema.name()),
-                     " does not match its id"));
+    return Invalid({schema, ""}, "name and db_num do not match the entry id");
   }
-  return absl::OkStatus();
+  return ValidateIndexSchema(schema);
 }
 
 absl::StatusOr<uint64_t> SchemaManager::ComputeFingerprint(
@@ -773,7 +878,48 @@ void SchemaManager::OnReplicationLoadStart(ValkeyModuleCtx *ctx) {
   // set is very cheap.
   VMSDK_LOG(NOTICE, ctx) << "Staging indices during RDB load due to "
                             "replication, will apply on loading finished";
+  DiscardStagedIndexes();
   staging_indices_due_to_repl_load_ = true;
+}
+
+void SchemaManager::DiscardStagedIndexes() {
+  // Mark each index on the main thread first: a mutation worker may hold the
+  // last reference, and the destructor cannot do this off the main thread.
+  for (const auto &[db_num, inner_map] : staged_db_to_index_schemas_.Get()) {
+    for (const auto &[name, schema] : inner_map) {
+      schema->MarkAsDestructing();
+    }
+  }
+  staged_db_to_index_schemas_ = absl::flat_hash_map<
+      uint32_t,
+      absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
+}
+
+void SchemaManager::OnLoadingFailed(ValkeyModuleCtx *ctx) {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  if (staging_indices_due_to_repl_load_.Get()) {
+    // The live indexes still match the data the server kept.
+    VMSDK_LOG(WARNING, ctx) << "RDB loading failed, discarding staged indices";
+    DiscardStagedIndexes();
+    staging_indices_due_to_repl_load_ = false;
+    return;
+  }
+  if (coordinator_enabled_) {
+    // The loaded indexes are already in the cluster metadata, which owns the
+    // index definitions; removing them here would leave the two out of step.
+    VMSDK_LOG(WARNING, ctx) << "RDB loading failed, keeping the indices it "
+                               "loaded because they are in the metadata";
+    return;
+  }
+  // Without staging, the indexes loaded before the failure are live.
+  VMSDK_LOG(WARNING, ctx)
+      << "RDB loading failed, removing the indices it loaded";
+  auto status = RemoveAll();
+  if (!status.ok()) {
+    VMSDK_LOG(WARNING, ctx) << "Failed to remove indices after failed RDB "
+                               "loading: "
+                            << status.message();
+  }
 }
 
 void SchemaManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
@@ -871,11 +1017,18 @@ absl::Status SchemaManager::LoadIndex(
   // Load the index schema into memory
   auto index_schema_pb = std::unique_ptr<data_model::IndexSchema>(
       section->release_index_schema_contents());
+  // For the messages below: the schema is moved into LoadFromRDB.
+  const auto failed_to_load =
+      absl::StrCat("Failed to load index schema ",
+                   vmsdk::config::RedactIfNeeded(index_schema_pb->name()),
+                   " in DB ", index_schema_pb->db_num(), " from RDB!");
+  VMSDK_RETURN_IF_ERROR(ValidateIndexSchema(*index_schema_pb))
+      << failed_to_load;
   VMSDK_ASSIGN_OR_RETURN(auto index_schema,
                          IndexSchema::LoadFromRDB(ctx, mutations_thread_pool_,
                                                   std::move(index_schema_pb),
                                                   std::move(supplemental_iter)),
-                         _ << "Failed to load index schema from RDB!");
+                         _ << failed_to_load);
   int db_num = index_schema->GetDBNum();
   const std::string &name = index_schema->GetName();
 
@@ -945,6 +1098,9 @@ void SchemaManager::OnLoadingCallback(ValkeyModuleCtx *ctx,
                                       [[maybe_unused]] void *data) {
   if (subevent == VALKEYMODULE_SUBEVENT_LOADING_ENDED) {
     SchemaManager::Instance().OnLoadingEnded(ctx);
+  }
+  if (subevent == VALKEYMODULE_SUBEVENT_LOADING_FAILED) {
+    SchemaManager::Instance().OnLoadingFailed(ctx);
   }
   if (subevent == VALKEYMODULE_SUBEVENT_LOADING_REPL_START) {
     SchemaManager::Instance().OnReplicationLoadStart(ctx);

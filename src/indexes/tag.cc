@@ -26,6 +26,7 @@
 #include "src/indexes/index_base.h"
 #include "src/indexes/text/rax/rax.h"
 #include "src/query/predicate.h"
+#include "src/utils/proto_validation.h"
 #include "src/utils/scanner.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search_options.h"
@@ -86,6 +87,12 @@ bool IsValidPrefix(absl::string_view str) {
 }
 
 }  // namespace
+
+absl::Status Tag::ValidateProto(const data_model::Attribute &attribute) {
+  const auto &tag = attribute.index().tag_index();
+  PROTOBUF_VALIDATE_FIELD(ValidateLength, tag, separator, 1, 1);
+  return absl::OkStatus();
+}
 
 Tag::Tag(const data_model::TagIndex &tag_index_proto)
     : IndexBase(IndexerType::kTag),

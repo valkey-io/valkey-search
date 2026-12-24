@@ -145,8 +145,9 @@ The search module uses the Valkey configuration mechanism. Each configuration be
 | search.max-vector-knn | Number | 10000 | Controls the max KNN parameter for vector search |
 | search.proximity-inorder-compat-mode | Boolean | false | Enables / disables the overlap violation check logic in Proximity searches when INORDER is enabled. Use this to allow overlapping intersection blocks within the query string. |
 | search.max-prefixes | Number | 8 | Controls the max number of prefixes per index |
-| search.max-tag-field-length | Number | 256 | Controls the max length of a tag field |
-| search.max-numeric-field-length | Number | 128 | Controls the max length of a numeric field |
+| search.max-name-length | Number | 1048576 | Controls the max length of an index name and of each attribute's identifier and name |
+| search.max-tag-field-length | Number | 256 | Deprecated, no effect; superseded by search.max-name-length |
+| search.max-numeric-field-length | Number | 128 | Deprecated, no effect; superseded by search.max-name-length |
 | search.max-vector-attributes | Number | 1000 | Controls the max number of attributes per index |
 | search.max-vector-dimensions | Number | 32768 | Controls the max dimensions for vector indices |
 | search.max-vector-m | Number | 2000000 | Controls the max M parameter for HNSW algorithm |

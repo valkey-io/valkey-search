@@ -43,6 +43,12 @@ Numeric::Numeric(const data_model::NumericIndex &numeric_index_proto)
   index_ = std::make_unique<TreeType>();
 }
 
+absl::Status Numeric::ValidateProto(
+    [[maybe_unused]] const data_model::Attribute &attribute) {
+  // A numeric index has no settings of its own to check.
+  return absl::OkStatus();
+}
+
 absl::StatusOr<RecordResult> Numeric::AddRecord(const InternedStringPtr &key,
                                                 AttributeData &&data) {
   auto str = data.ConsumeString();

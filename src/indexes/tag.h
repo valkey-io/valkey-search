@@ -55,6 +55,9 @@ class Tag : public IndexBase {
 
   explicit Tag(const data_model::TagIndex &tag_index_proto);
   ~Tag() override;
+  // Validates an attribute of this index type received from outside the
+  // module. See src/utils/proto_validation.h.
+  static absl::Status ValidateProto(const data_model::Attribute &attribute);
 
   absl::StatusOr<RecordResult> AddRecord(const InternedStringPtr &key,
                                          AttributeData &&data) override

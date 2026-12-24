@@ -19,7 +19,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Skip a nightly run when the last finished one, pass or fail, already tested
+  # this commit. If the lookup fails, run anyway.
+  changed:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+    - name: Check for new commits since the last nightly run
+      id: check
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        last=$(gh run list --workflow integration_tests-tsan.yml --event schedule \
+          --branch "${GITHUB_REF_NAME}" --status completed --limit 20 \
+          --json headSha,conclusion \
+          --jq '[.[] | select(.conclusion == "success" or .conclusion == "failure")][0].headSha // ""') || last=""
+        if [[ "${last}" == "${GITHUB_SHA}" ]]; then
+          echo "Already tested ${GITHUB_SHA}; skipping."
+          echo "run=false" >> "${GITHUB_OUTPUT}"
+        else
+          echo "run=true" >> "${GITHUB_OUTPUT}"
+        fi
+
   integration-tests-tsan:
+    needs: changed
+    # Runs when `changed` is skipped (not a nightly run) or found new commits.
+    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

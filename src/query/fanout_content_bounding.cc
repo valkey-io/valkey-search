@@ -180,11 +180,7 @@ uint64_t CandidateLimit(const SearchParameters &parameters) {
   if (parameters.IsVectorQuery()) {
     return parameters.k > 0 ? static_cast<uint64_t>(parameters.k) : 0;
   }
-  const uint64_t offset = parameters.limit.first_index;
-  const uint64_t count = parameters.limit.number;
-  return count > std::numeric_limits<uint64_t>::max() - offset
-             ? std::numeric_limits<uint64_t>::max()
-             : offset + count;
+  return parameters.limit.EndIndex();
 }
 
 ShardLimits ContentLimits(

@@ -157,6 +157,16 @@ def validate_limit_queries(client: Valkey):
     assert result[0] == 4  # Total count only
     assert len(result) == 1
 
+    # With offset 2 the window ends at UINT64_MAX, then wraps to 0 or 1
+    # without saturation. Both standalone and cluster must sort before paging.
+    for count in (2**64 - 3, 2**64 - 2, 2**64 - 1):
+        for order, expected in (("ASC", [4, b"product:2", b"product:1"]),
+                                ("DESC", [4, b"product:3", b"product:4"])):
+            result = client.execute_command(
+                "FT.SEARCH", "products", "*", "SORTBY", "price", order,
+                "LIMIT", "2", str(count), "NOCONTENT")
+            assert result == expected, (order, count, result)
+
 def validate_bare_wildcard_queries(client: Valkey):
     """
         Test bare '*' match-all behavior for non-vector FT.SEARCH in DIALECT 2.

@@ -8,11 +8,13 @@
 #include "src/query/fanout.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "gmock/gmock.h"
 #include "grpcpp/support/status.h"
 #include "gtest/gtest.h"
@@ -27,6 +29,7 @@
 #include "testing/coordinator/common.h"
 #include "vmsdk/src/cluster_map.h"
 #include "vmsdk/src/debug.h"
+#include "vmsdk/src/module_config.h"
 #include "vmsdk/src/thread_pool.h"
 
 namespace valkey_search::query::fanout {
@@ -206,6 +209,46 @@ class BoundedContentFanoutTest : public ValkeySearchTest {
   long long default_min_bytes_{0};
   std::string default_warmup_;
 };
+
+TEST_F(BoundedContentFanoutTest, SortBySaturatesShardLimit) {
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  auto search = MakeSearch(2, kMax - 1);
+  search->sortby_parameter = SortByParameter{.field = "price"};
+  Start(std::move(search));
+  for (int shard = 0; shard < kShards; ++shard) {
+    ASSERT_EQ(searches_[shard].size(), 1u);
+    const auto &limit = searches_[shard][0].request->limit();
+    EXPECT_EQ(limit.first_index(), 0u);
+    EXPECT_EQ(limit.number(), kMax);
+    Reply(shard, {});
+  }
+}
+
+TEST_F(BoundedContentFanoutTest, UniformityScalesLargeLimitWithoutOverflow) {
+  auto &min_size = options::GetFanoutUniformityMinIndexSize();
+  auto &uniformity = options::GetFanoutDataUniformity();
+  const auto old_min_size = min_size.GetValue();
+  const auto old_uniformity = uniformity.GetValue();
+  const bool old_debug_mode = vmsdk::config::IsDebugModeEnabled();
+  SetDebugMode(true);
+  absl::Cleanup restore = [&] {
+    VMSDK_EXPECT_OK(uniformity.SetValue(old_uniformity));
+    VMSDK_EXPECT_OK(min_size.SetValue(old_min_size));
+    SetDebugMode(old_debug_mode);
+  };
+  VMSDK_EXPECT_OK(min_size.SetValue(0));
+  VMSDK_EXPECT_OK(uniformity.SetValue(50));
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  Start(MakeSearch(2, kMax));
+
+  // Two shards need ceil(kMax / 2) each, plus half the remaining gap.
+  constexpr uint64_t kExpected = (kMax / 2 + 1) + kMax / 4;
+  for (int shard = 0; shard < kShards; ++shard) {
+    ASSERT_EQ(searches_[shard].size(), 1u);
+    EXPECT_EQ(searches_[shard][0].request->limit().number(), kExpected);
+    Reply(shard, {});
+  }
+}
 
 TEST_F(BoundedContentFanoutTest, CoveredWindowCompletesWithoutRestart) {
   Start(MakeSearch(0, kLimit));

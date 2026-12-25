@@ -1612,6 +1612,59 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   VectorRegistry::Construct(&fake_ctx_);
 }
 
+// Sections stored out of alias order still get text field numbers in alias
+// order.
+TEST_F(IndexSchemaRDBTest, LoadNumbersTextFieldsInAliasOrder)
+ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  data_model::IndexSchema proto;
+  proto.set_name("idx");
+  proto.add_subscribed_key_prefixes("doc:");
+  proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
+  proto.set_language(data_model::LANGUAGE_ENGLISH);
+  // Saved order, alias order and identifier order all differ.
+  for (auto [alias, identifier] :
+       {std::pair{"title", "x"}, std::pair{"body", "z"},
+        std::pair{"summary", "y"}}) {
+    auto *attribute = proto.add_attributes();
+    attribute->set_alias(alias);
+    attribute->set_identifier(identifier);
+    *attribute->mutable_index()->mutable_text_index() =
+        CreateTextIndexProto(/*with_suffix_trie=*/false, /*no_stem=*/false,
+                             /*weight=*/1.0);
+  }
+  FakeSafeRDB rdb_stream;
+  for (const auto &attribute : proto.attributes()) {
+    data_model::SupplementalContentHeader header;
+    header.set_type(data_model::SUPPLEMENTAL_CONTENT_INDEX_CONTENT);
+    *header.mutable_index_content_header()->mutable_attribute() = attribute;
+    VMSDK_EXPECT_OK(rdb_stream.SaveStringBuffer(header.SerializeAsString()));
+    // A chunk without content ends the section.
+    VMSDK_EXPECT_OK(rdb_stream.SaveStringBuffer(
+        data_model::SupplementalContentChunk().SerializeAsString()));
+  }
+
+  ValkeyModuleCtx parent_ctx;
+  ValkeyModuleCtx scan_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(&parent_ctx))
+      .WillRepeatedly(Return(&scan_ctx));
+  auto index_schema = IndexSchema::LoadFromRDB(
+      &parent_ctx, /*mutations_thread_pool=*/nullptr,
+      std::make_unique<data_model::IndexSchema>(proto),
+      SupplementalContentIter(&rdb_stream, proto.attributes_size()));
+  VMSDK_EXPECT_OK_STATUSOR(index_schema);
+
+  auto field_number = [&](absl::string_view alias) {
+    auto index = (*index_schema)->GetIndex(alias).value();
+    return dynamic_cast<const indexes::Text &>(*index).GetTextFieldNumber();
+  };
+  EXPECT_EQ(field_number("body"), 0);
+  EXPECT_EQ(field_number("summary"), 1);
+  EXPECT_EQ(field_number("title"), 2);
+  // Attribute positions keep the saved order.
+  EXPECT_EQ((*index_schema)->GetAttributePositionByAlias("title").value(), 0);
+  EXPECT_EQ((*index_schema)->GetAttributePositionByAlias("body").value(), 1);
+}
+
 TEST_F(IndexSchemaRDBTest, SaveAndLoadTextIndex)
 ABSL_NO_THREAD_SAFETY_ANALYSIS {
   std::vector<absl::string_view> key_prefixes = {"doc:"};

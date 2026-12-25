@@ -811,8 +811,8 @@ TEST_F(ValkeySearchTest, HybridQueryRanksByTextScoreNotVectorDistance) {
 
 // A numeric SORTBY is trimmed in the background by the value the index holds,
 // so the main thread fetches content for the page (plus buffer) only. Keys the
-// index does not track -- a missing field or an unparsable value -- are kept
-// untrimmed, as is the offset. Any other SORTBY keeps every candidate.
+// index does not track -- a missing field or an unparsable value -- sort last
+// in either direction. Any other SORTBY keeps every candidate.
 TEST_F(ValkeySearchTest, NumericSortByTrimsByIndexValue) {
   auto schema = CreateIndexSchema(kIndexSchemaName).value();
   auto price = std::make_shared<indexes::Numeric>(CreateNumericIndexProto());
@@ -846,9 +846,6 @@ TEST_F(ValkeySearchTest, NumericSortByTrimsByIndexValue) {
     vmsdk::ReaderMutexLock lock(&schema->GetTimeSlicedMutex());
     query::SearchResult result(candidates.size(), std::move(candidates),
                                params);
-    // A numeric SORTBY keeps every candidate for the content-loading fallback.
-    EXPECT_EQ(result.sortby_candidates.size(),
-              field == "price" ? keys.size() : 0u);
     std::vector<std::string> survivors;
     for (const auto &neighbor : result.neighbors) {
       survivors.emplace_back(neighbor.external_id->Str());
@@ -856,16 +853,17 @@ TEST_F(ValkeySearchTest, NumericSortByTrimsByIndexValue) {
     return survivors;
   };
   using ::testing::ElementsAre;
-  // LIMIT 0 2 keeps 2 x 1.5 (the default buffer multiplier) = 3 of the priced
-  // keys; the untracked ones go through untrimmed, for ApplySorting to order.
+  // LIMIT 0 2 keeps 2 x 1.5 (the default buffer multiplier) = 3 keys, none of
+  // them untracked while enough priced ones remain.
   EXPECT_THAT(trim("price", query::SortOrder::kAscending, 0, 2),
-              ElementsAre("dneg", "d10", "d20", "bad", "missing"));
+              ElementsAre("dneg", "d10", "d20"));
   EXPECT_THAT(trim("price", query::SortOrder::kDescending, 0, 2),
-              ElementsAre("d30", "d20", "d10", "bad", "missing"));
-  // The offset is kept, to be applied after content loading: LIMIT 2 2 keeps
-  // (2 + 2) x 1.5 = 6, which is all 4 priced keys.
-  EXPECT_THAT(trim("price", query::SortOrder::kAscending, 2, 2),
-              ElementsAre("dneg", "d10", "d20", "d30", "bad", "missing"));
+              ElementsAre("d30", "d20", "d10"));
+  // The offset is applied too; untracked keys fill what the priced ones leave.
+  EXPECT_THAT(trim("price", query::SortOrder::kAscending, 3, 2),
+              ElementsAre("d30", "bad", "missing"));
+  EXPECT_THAT(trim("price", query::SortOrder::kDescending, 3, 2),
+              ElementsAre("dneg", "missing", "bad"));
   EXPECT_THAT(trim("color", query::SortOrder::kAscending, 0, 2),
               ElementsAre("d30", "d10", "dneg", "d20", "bad", "missing"));
 }

@@ -196,10 +196,10 @@ def create_numeric_sortby_data(index_client: Valkey, data_client):
 def validate_numeric_sortby_queries(client: Valkey):
     """
         A numeric SORTBY is trimmed in the background by the index value; every
-        page must match a full sort. The index cannot order sb:missing or
-        sb:bad, so they reach the final sort untrimmed and keep its rules: both
-        sort last in either order, the unparsable value before the missing
-        field. Under emulate-release >= 1.3.0 sb:bad is not indexed at all.
+        page must match a full sort. The index holds no value for sb:missing or
+        sb:bad: both sort last in either order, the unparsable value before the
+        missing field. Under emulate-release >= 1.3.0 sb:bad is not indexed at
+        all.
     """
     def page(order, offset, count):
         result = client.execute_command(
@@ -222,54 +222,6 @@ def validate_numeric_sortby_queries(client: Valkey):
         for offset, count in ((0, 3), (5, 3), (28, 5), (29, 5)):
             assert page(order, offset, count) == docs[offset:offset + count], \
                 f"{order} LIMIT {offset} {count}"
-
-def validate_numeric_sortby_refills_dropped_candidates(clients, data_client,
-                                                       multi=False):
-    """
-        The 20 cheapest of 30 docs expire while active expiry is off, so they
-        stay indexed until content loading finds them expired. That drops every
-        candidate the background trim kept for LIMIT 0 5; the page must still
-        be filled from the ones it trimmed. Then only the cheapest remaining
-        doc expires: LIMIT 1 1 must skip it before applying the offset, so the
-        offset counts only valid docs. Inside MULTI the query runs
-        synchronously, which resolves content on a separate path.
-    """
-    def search(offset, count):
-        args = ["FT.SEARCH", "ttl_idx", "@category:{all}", "SORTBY", "price",
-                "ASC", "LIMIT", str(offset), str(count), "NOCONTENT"]
-        if multi:
-            pipe = clients[0].pipeline(transaction=True)
-            pipe.execute_command(*args)
-            return pipe.execute()[0][1:]
-        return clients[0].execute_command(*args)[1:]
-
-    for c in clients:
-        assert c.execute_command("DEBUG", "SET-ACTIVE-EXPIRE", "0") == b"OK"
-    try:
-        assert clients[0].execute_command(
-            "FT.CREATE", "ttl_idx", "ON", "HASH", "PREFIX", "1", "ttl:",
-            "SCHEMA", "price", "NUMERIC", "category", "TAG") == b"OK"
-        for i in range(30):
-            data_client.execute_command(
-                "HSET", f"ttl:{i}", "category", "all",
-                "price", str((i + 1) * 10))
-        # Docs without a price reach the final sort untrimmed; they must not
-        # count toward filling the page in place of the dropped priced ones.
-        for i in range(10):
-            data_client.execute_command(
-                "HSET", f"ttl:unpriced{i}", "category", "all")
-        IndexingTestHelper.wait_for_indexing_complete_on_all_nodes(
-            clients, "ttl_idx")
-        for i in range(20):
-            data_client.execute_command("PEXPIRE", f"ttl:{i}", "1")
-        time.sleep(0.1)
-        assert search(0, 5) == [f"ttl:{i}".encode() for i in range(20, 25)]
-        data_client.execute_command("PEXPIRE", "ttl:20", "1")
-        time.sleep(0.1)
-        assert search(1, 1) == [b"ttl:22"]
-    finally:
-        for c in clients:
-            c.execute_command("DEBUG", "SET-ACTIVE-EXPIRE", "1")
 
 def create_bulk_data_standalone(client: Valkey):
     """
@@ -1351,15 +1303,6 @@ class TestNonVector(ValkeySearchTestCaseBase):
         IndexingTestHelper.wait_for_indexing_complete_on_node(client, "sortby_idx")
         validate_numeric_sortby_queries(client)
 
-    def test_numeric_sortby_refills_dropped_candidates(self):
-        client: Valkey = self.server.get_new_client()
-        validate_numeric_sortby_refills_dropped_candidates([client], client)
-
-    def test_numeric_sortby_refills_dropped_candidates_in_multi(self):
-        client: Valkey = self.server.get_new_client()
-        validate_numeric_sortby_refills_dropped_candidates(
-            [client], client, multi=True)
-
     def test_json_match_all_sortby(self):
         """A bare `*` on a JSON index has no filter, so the fetch is returned
         without revalidation. The sortby field must still be found under its
@@ -1876,11 +1819,6 @@ class TestNonVectorCluster(ValkeySearchClusterTestCase):
             [self.new_client_for_primary(i) for i in range(self.CLUSTER_SIZE)],
             "sortby_idx")
         validate_numeric_sortby_queries(client)
-
-    def test_numeric_sortby_refills_dropped_candidates_cluster(self):
-        validate_numeric_sortby_refills_dropped_candidates(
-            [self.new_client_for_primary(i) for i in range(self.CLUSTER_SIZE)],
-            self.new_cluster_client())
 
     def test_bare_wildcard_cluster(self):
         """

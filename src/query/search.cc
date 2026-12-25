@@ -1077,7 +1077,8 @@ absl::StatusOr<std::vector<indexes::Neighbor>> MaybeAddIndexedContent(
         case indexes::IndexerType::kNumeric: {
           auto *numeric_index =
               dynamic_cast<indexes::Numeric *>(attribute_info.index);
-          const auto *numeric = numeric_index->GetValue(neighbor.external_id);
+          const auto *numeric = numeric_index->GetValue(
+              BorrowedInternedStringPtr(neighbor.external_id));
           if (numeric != nullptr) {
             attribute_value =
                 vmsdk::MakeUniqueValkeyString(expr::FormatDouble(*numeric));
@@ -1935,6 +1936,67 @@ int64_t GetVectorRangeFallbackCount(indexes::RangeFallback fallback) {
   return counter == nullptr ? 0 : counter->Get();
 }
 
+namespace {
+// The index of a numeric SORTBY field, nullptr for any other query.
+const indexes::Numeric *NumericSortByIndex(const SearchParameters &parameters) {
+  if (!parameters.sortby_parameter.has_value()) {
+    return nullptr;
+  }
+  auto index =
+      parameters.index_schema->GetIndex(parameters.sortby_parameter->field);
+  if (!index.ok() ||
+      index.value()->GetIndexerType() != indexes::IndexerType::kNumeric) {
+    return nullptr;
+  }
+  return static_cast<const indexes::Numeric *>(index.value().get());
+}
+
+// Partially sorts `vec` so its first `sort_limit` are in SORTBY order. A key
+// without an indexed value, or with a NaN, sorts last in either direction, as
+// in ApplySorting. Ties go by key; ApplySorting has no tie-break yet (#1397).
+void SortByIndexedValue(std::vector<indexes::BorrowedNeighbor> &vec,
+                        size_t sort_limit, const indexes::Numeric &index,
+                        SortOrder order) {
+  struct Entry {
+    std::optional<double> value;
+    indexes::BorrowedNeighbor neighbor;
+  };
+  // Read each value once, not once per comparison.
+  std::vector<Entry> entries;
+  entries.reserve(vec.size());
+  for (const auto &neighbor : vec) {
+    const double *value = index.GetValue(neighbor.key);
+    // scoring::IsNaN reads the bit pattern, since std::isnan is unreliable
+    // under -ffast-math; a double NaN stays a NaN as a float.
+    const bool sortable = value != nullptr &&
+                          !indexes::scoring::IsNaN(static_cast<float>(*value));
+    entries.push_back(
+        {sortable ? std::make_optional(*value) : std::nullopt, neighbor});
+  }
+  const bool ascending = order == SortOrder::kAscending;
+  auto cmp = [ascending](const Entry &a, const Entry &b) {
+    if (a.value.has_value() != b.value.has_value()) {
+      return a.value.has_value();
+    }
+    if (a.value.has_value() && *a.value != *b.value) {
+      return ascending ? *a.value < *b.value : *a.value > *b.value;
+    }
+    const auto key_a = a.neighbor.key.Str();
+    const auto key_b = b.neighbor.key.Str();
+    return ascending ? key_a < key_b : key_a > key_b;
+  };
+  if (sort_limit < entries.size()) {
+    std::partial_sort(entries.begin(), entries.begin() + sort_limit,
+                      entries.end(), cmp);
+  } else {
+    std::sort(entries.begin(), entries.end(), cmp);
+  }
+  for (size_t i = 0; i < vec.size(); ++i) {
+    vec[i] = entries[i].neighbor;
+  }
+}
+}  // namespace
+
 SearchResult::SearchResult()
     : total_count(0), is_limited_with_buffer(false), is_offsetted(false) {}
 
@@ -1965,8 +2027,11 @@ SearchResult::SearchResult(size_t total_count,
   if (ShouldReturnNoResults(parameters)) {
     return;
   }
-  if (!parameters.RequiresCompleteResults()) {
-    TrimResults(borrowed, parameters, trim_offset_in_background);
+  // A numeric SORTBY is trimmed here like a score-ordered query, by the values
+  // its index holds; ApplySorting re-sorts the survivors on their content.
+  const indexes::Numeric *sort_index = NumericSortByIndex(parameters);
+  if (sort_index != nullptr || !parameters.RequiresCompleteResults()) {
+    TrimResults(borrowed, parameters, trim_offset_in_background, sort_index);
   }
   // Materialize only the survivors into owning Neighbor vector.
   neighbors.reserve(borrowed.size());
@@ -1978,7 +2043,8 @@ SearchResult::SearchResult(size_t total_count,
 template <typename T>
 void SearchResult::TrimResults(std::vector<T> &vec,
                                const SearchParameters &parameters,
-                               bool trim_offset_in_background) {
+                               bool trim_offset_in_background,
+                               const indexes::Numeric *sort_index) {
   SerializationRange range = GetSerializationRange(parameters, vec.size());
   size_t max_needed = static_cast<size_t>(
       range.end_index * options::GetSearchResultBufferMultiplier());
@@ -1994,7 +2060,10 @@ void SearchResult::TrimResults(std::vector<T> &vec,
       return a.key->Str() < b.key->Str();
     };
     size_t sort_limit = std::min(max_needed, vec.size());
-    if (sort_limit < vec.size()) {
+    if (sort_index != nullptr) {
+      SortByIndexedValue(vec, sort_limit, *sort_index,
+                         parameters.sortby_parameter->order);
+    } else if (sort_limit < vec.size()) {
       std::partial_sort(vec.begin(), vec.begin() + sort_limit, vec.end(), cmp);
     } else {
       std::sort(vec.begin(), vec.end(), cmp);

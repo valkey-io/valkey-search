@@ -809,10 +809,8 @@ TEST_F(ValkeySearchTest, HybridQueryRanksByTextScoreNotVectorDistance) {
   EXPECT_GT(neighbors[0].distance, neighbors[1].distance);
 }
 
-// A numeric SORTBY is trimmed in the background by the value the index holds,
-// so the main thread fetches content for the page (plus buffer) only. Keys the
-// index does not track -- a missing field or an unparsable value -- sort last
-// in either direction. Any other SORTBY keeps every candidate.
+// A numeric SORTBY is trimmed by its indexed values, keys without one last. Any
+// other SORTBY keeps every candidate.
 TEST_F(ValkeySearchTest, NumericSortByTrimsByIndexValue) {
   auto schema = CreateIndexSchema(kIndexSchemaName).value();
   auto price = std::make_shared<indexes::Numeric>(CreateNumericIndexProto());

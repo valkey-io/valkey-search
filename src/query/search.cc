@@ -1937,9 +1937,7 @@ int64_t GetVectorRangeFallbackCount(indexes::RangeFallback fallback) {
 }
 
 namespace {
-// The numeric index of the SORTBY field, whose per-key values can order the
-// candidates without their content; nullptr when the query has no SORTBY or
-// sorts by anything else.
+// The index of a numeric SORTBY field, nullptr for any other query.
 const indexes::Numeric *NumericSortByIndex(const SearchParameters &parameters) {
   if (!parameters.sortby_parameter.has_value()) {
     return nullptr;
@@ -1953,11 +1951,9 @@ const indexes::Numeric *NumericSortByIndex(const SearchParameters &parameters) {
   return static_cast<const indexes::Numeric *>(index.value().get());
 }
 
-// Moves the first `sort_limit` of `vec` in SORTBY order to its front, in order.
-// A key without an indexed value (a missing field, or one that does not parse)
-// or with a NaN sorts last in either direction, as in ApplySorting. Ties go by
-// key in the sort direction, so the choice does not depend on retrieval order;
-// ApplySorting has no such tie-break yet (#1397).
+// Partially sorts `vec` so its first `sort_limit` are in SORTBY order. A key
+// without an indexed value, or with a NaN, sorts last in either direction, as
+// in ApplySorting. Ties go by key; ApplySorting has no tie-break yet (#1397).
 void SortByIndexedValue(std::vector<indexes::BorrowedNeighbor> &vec,
                         size_t sort_limit, const indexes::Numeric &index,
                         SortOrder order) {
@@ -1989,8 +1985,12 @@ void SortByIndexedValue(std::vector<indexes::BorrowedNeighbor> &vec,
     const auto key_b = b.neighbor.key.Str();
     return ascending ? key_a < key_b : key_a > key_b;
   };
-  std::partial_sort(entries.begin(), entries.begin() + sort_limit,
-                    entries.end(), cmp);
+  if (sort_limit < entries.size()) {
+    std::partial_sort(entries.begin(), entries.begin() + sort_limit,
+                      entries.end(), cmp);
+  } else {
+    std::sort(entries.begin(), entries.end(), cmp);
+  }
   for (size_t i = 0; i < vec.size(); ++i) {
     vec[i] = entries[i].neighbor;
   }

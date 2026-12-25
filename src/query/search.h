@@ -198,8 +198,7 @@ struct SearchResult {
   SearchResult();
 
  private:
-  // `sort_index`, when set, is the index of a numeric SORTBY field: results are
-  // ordered by its per-key values instead of by score.
+  // Orders by the values of `sort_index`, when set, instead of by score.
   template <typename T>
   void TrimResults(std::vector<T> &vec, const SearchParameters &parameters,
                    bool trim_offset_in_background,
@@ -400,6 +399,8 @@ struct SearchParameters {
   // be able to return correct results. An example of this is when sorting on a
   // particular field is needed on the results. This should be overridden in
   // derived classes if needed. The default implementation returns false.
+  // A numeric SORTBY is still trimmed to its LIMIT, by the values its index
+  // holds (see SearchResult).
   virtual bool RequiresCompleteResults() const {
     return sortby_parameter.has_value() || inkeys.has_value();
   }

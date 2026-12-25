@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -119,6 +120,12 @@ constexpr absl::string_view kInkeysParam{"INKEYS"};
 struct LimitParameter {
   uint64_t first_index{0};
   uint64_t number{10};
+
+  // Exclusive end of the requested page, saturated for unbounded counts.
+  constexpr uint64_t EndIndex() const {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return number > kMax - first_index ? kMax : first_index + number;
+  }
 };
 
 struct ReturnAttribute {

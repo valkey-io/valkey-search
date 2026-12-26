@@ -107,6 +107,13 @@ class ReplicationGroup:
                 lambda: self._check_is_replica_online(name),
             )
 
+        # The primary lists a replica as online while it still loads the RDB.
+        for replica in self.replicas:
+            waiters.wait_for_true(
+                lambda: replica.client.info("replication")[
+                    "master_link_status"] == "up",
+            )
+
     def _check_all_replicas_are_connected(self):
         return self.primary.client.info("replication")[
             "connected_slaves"

@@ -40,10 +40,4 @@ class TestNumberOfIndexesOnReplicaFullSync(ValkeySearchTestCaseBase):
 
         assert primary_client.info("stats")["sync_full"] == sync_full_before + 1
 
-        # Wait for the RDB load to finish before reading the index count.
-        waiters.wait_for_true(
-            lambda: replica_client.info("replication")["master_link_status"]
-            == "up",
-            timeout=30,
-        )
         assert replica_num_indexes(replica_client) == 1

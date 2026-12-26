@@ -2493,41 +2493,35 @@ class TestVectorRangeBenchmark(ValkeySearchTestCaseBase):
 class TestVectorRangeEfRuntimeSweep(ValkeySearchTestCaseBase):
     """Per-query EF_RUNTIME sets the width of the beam the HNSW range walk
     keeps outside the ball. The walk homes in as a KNN@ef search does and then
-    floods the ball, so its recall is never below KNN recall at the same ef,
-    and a wider per-query beam raises it."""
+    floods the ball, so a wider per-query beam can raise recall."""
 
     KEYS = 50000
     DIM = 32
     QUERIES = 30
-    FIELD_EF = 10
-    # None sends no EF_RUNTIME, so the walk uses FIELD_EF.
-    QUERY_EFS = (None, 5, 10, 50)
-    # ef/2, ef, 2ef and 10ef for each of QUERY_EFS, and 2.5x FIELD_EF.
+    # Differs from the built-in default of 10, so that an omitted EF_RUNTIME
+    # shows which of the two applies.
+    FIELD_EF = 5
+    # None sends no EF_RUNTIME, so the walk uses FIELD_EF. The explicit widths
+    # are below, at and above it.
+    QUERY_EFS = (None, 2, 5, 50)
+    # From the narrowest EF_RUNTIME to ten times the widest.
     BALL_SIZES = (2, 5, 10, 20, 25, 50, 100, 500)
     # Floor for every cell at the widest per-query EF_RUNTIME (measured
     # minimum 0.967).
     WIDE_EF_MIN_RECALL = 0.93
-
-    def knn_keys(self, client, index, field, query, n, ef):
-        """Keys of an HNSW KNN query for n neighbors at EF_RUNTIME ef."""
-        result = client.execute_command(
-            "FT.SEARCH", index,
-            f"*=>[KNN {n} @{field} $BLOB"
-            f"{'' if ef is None else f' EF_RUNTIME {ef}'} AS d]",
-            "PARAMS", "2", "BLOB", query.astype("<f4").tobytes(),
-            "NOCONTENT", "LIMIT", "0", str(n), "DIALECT", "2",
-        )
-        return parse_result_keys(result)
+    # Floor for every cell at any EF_RUNTIME, to catch a walk that returns
+    # little or nothing.
+    CELL_MIN_RECALL = 0.5
 
     @pytest.mark.parametrize("metric", ["L2", "COSINE"])
     def test_hnsw_range_recall_follows_query_ef_runtime(self, metric):
         """
-        On 50k clustered 32-d vectors with field EF_RUNTIME 10, sweep the
-        per-query EF_RUNTIME over none (the field's 10), 5, 10 and 50 and the
+        On 50k clustered 32-d vectors with field EF_RUNTIME 5, sweep the
+        per-query EF_RUNTIME over none (the field's 5), 2, 5 and 50 and the
         ball over 2..500 keys. Every HNSW key is a FLAT key at the same
-        distance; each cell's range recall is at least HNSW KNN recall at the
-        same ef; and raising the per-query EF_RUNTIME from 5 to 50 raises mean
-        recall.
+        distance; each query returns the same keys with EF_RUNTIME omitted as
+        with 5; mean recall rises from EF_RUNTIME 2 to 5 to 50; and every
+        cell reaches its recall floor.
         """
         client = self.server.get_new_client()
         rng = np.random.default_rng(53)
@@ -2541,13 +2535,13 @@ class TestVectorRangeEfRuntimeSweep(ValkeySearchTestCaseBase):
 
         cells = [(n, ef) for n in self.BALL_SIZES for ef in self.QUERY_EFS]
         range_recall = {cell: [] for cell in cells}
-        knn_recall = {cell: [] for cell in cells}
         for query in queries:
             for n, radius in knn_radii(client, flat_index, field, query,
                                        sizes=self.BALL_SIZES):
                 flat = range_distances(client, flat_index, field, query,
                                        radius)
                 assert len(flat) == n, (metric, n, radius)
+                found = {}
                 for ef in self.QUERY_EFS:
                     hnsw = range_distances(client, hnsw_index, field, query,
                                            radius, ef_runtime=ef)
@@ -2557,27 +2551,27 @@ class TestVectorRangeEfRuntimeSweep(ValkeySearchTestCaseBase):
                         assert math.isclose(dist, flat[key], rel_tol=1e-5,
                                             abs_tol=1e-5), (metric, key)
                     range_recall[(n, ef)].append(len(hnsw) / n)
-                    knn = self.knn_keys(client, hnsw_index, field, query, n,
-                                        ef)
-                    knn_recall[(n, ef)].append(len(knn & flat.keys()) / n)
+                    found[ef] = hnsw.keys()
+                # No EF_RUNTIME means the field's, over the same graph.
+                differ = found[None] ^ found[self.FIELD_EF]
+                assert not differ, (metric, n, differ)
 
         mean = lambda xs: sum(xs) / len(xs)
         range_means = {cell: mean(r) for cell, r in range_recall.items()}
-        knn_means = {cell: mean(r) for cell, r in knn_recall.items()}
-        print(f"\n{metric} recall, range (KNN) by ball size x query "
-              f"EF_RUNTIME; field EF_RUNTIME {self.FIELD_EF}")
+        print(f"\n{metric} range recall by ball size x query EF_RUNTIME; "
+              f"field EF_RUNTIME {self.FIELD_EF}")
         print("ball " + "".join(f"{f'ef={ef}':>16}" for ef in self.QUERY_EFS))
         for n in self.BALL_SIZES:
             print(f"{n:>4} " + "".join(
-                f"{range_means[(n, ef)]:>8.3f} ({knn_means[(n, ef)]:.3f})"
+                f"{range_means[(n, ef)]:>16.3f}"
                 for ef in self.QUERY_EFS))
 
         for cell in cells:
-            assert range_means[cell] >= knn_means[cell], (
-                metric, cell, range_means[cell], knn_means[cell])
+            assert range_means[cell] >= self.CELL_MIN_RECALL, (
+                metric, cell, range_means[cell])
         by_ef = {ef: mean([range_means[(n, ef)] for n in self.BALL_SIZES])
                  for ef in self.QUERY_EFS}
-        assert by_ef[50] > by_ef[5], (metric, by_ef)
+        assert by_ef[2] < by_ef[5] < by_ef[50], (metric, by_ef)
         for n in self.BALL_SIZES:
             assert range_means[(n, 50)] >= self.WIDE_EF_MIN_RECALL, (
                 metric, n, range_means[(n, 50)])

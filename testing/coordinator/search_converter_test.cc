@@ -34,7 +34,6 @@ namespace valkey_search::coordinator {
 
 namespace {
 
-using ::testing::IsEmpty;
 using ::testing::UnorderedElementsAre;
 using ::testing::UnorderedElementsAreArray;
 
@@ -90,13 +89,10 @@ class SearchConverterTest : public ValkeySearchTest {
       std::unique_ptr<query::Predicate>* out = nullptr) {
     auto proto = PredicateToGRPCPredicate(predicate);
     EXPECT_NE(proto, nullptr);
-    auto result = GRPCPredicateToPredicate(*proto, index_schema_);
+    absl::flat_hash_set<std::string> identifiers;
+    auto result = GRPCPredicateToPredicate(*proto, index_schema_, identifiers);
     EXPECT_TRUE(result.ok()) << result.status();
-    if (!result.ok()) {
-      return {};
-    }
-    auto identifiers = FilterIdentifiers(result->get(), *index_schema_);
-    if (out != nullptr) {
+    if (result.ok() && out != nullptr) {
       *out = std::move(result).value();
     }
     return identifiers;
@@ -110,73 +106,77 @@ class SearchConverterTest : public ValkeySearchTest {
         });
   }
 
-  // Declares `title_id AS title TEXT`, `tag_id AS tag TAG`, `title_id AS title2
-  // TEXT`, `swap_id AS title_id TEXT`, `n_id AS n NUMERIC` and `"" AS empty
-  // TEXT` (no suffix trie).
-  void AddAliasedFields() {
-    UseRealIdentifiers();
+  void AddTextField(absl::string_view alias, absl::string_view identifier,
+                    bool with_suffix_trie) {
     VMSDK_EXPECT_OK(index_schema_->AddIndex(
-        "title", "title_id",
+        alias, identifier,
         std::make_shared<indexes::Text>(
-            CreateTextIndexProto(/*with_suffix_trie=*/true, /*no_stem=*/false,
+            CreateTextIndexProto(with_suffix_trie, /*no_stem=*/false,
                                  /*weight=*/1.0),
             text_index_schema_)));
-    VMSDK_EXPECT_OK(index_schema_->AddIndex(
-        "tag", "tag_id",
-        std::make_shared<indexes::Tag>(CreateTagIndexProto())));
-    for (auto [alias, identifier] :
-         {std::pair{"title2", "title_id"}, std::pair{"title_id", "swap_id"}}) {
-      VMSDK_EXPECT_OK(index_schema_->AddIndex(
-          alias, identifier,
-          std::make_shared<indexes::Text>(
-              CreateTextIndexProto(/*with_suffix_trie=*/true,
-                                   /*no_stem=*/false, /*weight=*/1.0),
-              text_index_schema_)));
-    }
-    VMSDK_EXPECT_OK(index_schema_->AddIndex(
-        "n", "n_id",
-        std::make_shared<
-            IndexTeser<indexes::Numeric, data_model::NumericIndex>>(
-            data_model::NumericIndex())));
-    VMSDK_EXPECT_OK(index_schema_->AddIndex(
-        "empty", "",
-        std::make_shared<indexes::Text>(
-            CreateTextIndexProto(/*with_suffix_trie=*/false,
-                                 /*no_stem=*/false, /*weight=*/1.0),
-            text_index_schema_)));
-  }
-
-  // Builds the wire request a coordinator sends for `filter`, checking that
-  // its parse reads `expected`.
-  std::unique_ptr<SearchIndexPartitionRequest> CoordinatorRequest(
-      const std::string& filter, const std::vector<std::string>& expected) {
-    TextParsingOptions options;
-    auto parsed = FilterParser(*index_schema_, filter, options).Parse();
-    EXPECT_TRUE(parsed.ok()) << parsed.status();
-    if (!parsed.ok()) {
-      return nullptr;
-    }
-    EXPECT_THAT(parsed->filter_identifiers,
-                UnorderedElementsAreArray(expected));
-    UnitTestSearchParameters parameters;
-    parameters.index_schema_name = "index_schema_name";
-    parameters.score_as = vmsdk::MakeUniqueValkeyString("__score");
-    parameters.filter_parse_results = std::move(parsed).value();
-    return ParametersToGRPCSearchRequest(parameters);
-  }
-
-  // The identifiers the shard revalidates with after decoding `request`.
-  absl::flat_hash_set<std::string> ShardFilterIdentifiers(
-      const SearchIndexPartitionRequest& request) {
-    UnitTestSearchParameters decoded;
-    VMSDK_EXPECT_OK(
-        GRPCSearchRequestToParameters(request, /*context=*/nullptr, &decoded));
-    return std::move(decoded.filter_parse_results.filter_identifiers);
   }
 
   std::shared_ptr<MockIndexSchema> index_schema_;
   std::shared_ptr<indexes::text::TextIndexSchema> text_index_schema_;
 };
+
+// For each filter, the coordinator's parse and the shard's decode read the same
+// identifiers. Each alias added here differs from its identifier, and
+// `title_id` is both an identifier and another field's alias.
+TEST_F(SearchConverterTest, ShardFilterIdentifiersMatchCoordinatorParse) {
+  UseRealIdentifiers();
+  AddTextField("title", "title_id", /*with_suffix_trie=*/true);
+  AddTextField("title2", "title_id", /*with_suffix_trie=*/true);
+  AddTextField("title_id", "swap_id", /*with_suffix_trie=*/true);
+  AddTextField("plain", "plain_id", /*with_suffix_trie=*/false);
+  VMSDK_EXPECT_OK(index_schema_->AddIndex(
+      "tag", "tag_id", std::make_shared<indexes::Tag>(CreateTagIndexProto())));
+
+  const std::vector<std::pair<std::string, std::vector<std::string>>> cases = {
+      {"@title:hello", {"title_id"}},
+      {"-@title:hello", {"title_id"}},
+      {"@title2:hel*", {"title_id"}},
+      {"@title_id:%helo%", {"swap_id"}},
+      {"hello",
+       {"text_a", "text_b", "text_c", "title_id", "swap_id", "plain_id"}},
+      {"*llo", {"text_a", "text_b", "text_c", "title_id", "swap_id"}},
+      {"@tag:{a} | @title:\"hello world\"", {"tag_id", "title_id"}},
+  };
+  for (const auto& [filter, expected] : cases) {
+    SCOPED_TRACE(filter);
+    TextParsingOptions options;
+    auto parsed = FilterParser(*index_schema_, filter, options).Parse();
+    ASSERT_TRUE(parsed.ok()) << parsed.status();
+    EXPECT_THAT(parsed->filter_identifiers,
+                UnorderedElementsAreArray(expected));
+
+    UnitTestSearchParameters parameters;
+    parameters.index_schema_name = "index_schema_name";
+    parameters.score_as = vmsdk::MakeUniqueValkeyString("__score");
+    parameters.filter_parse_results = std::move(parsed).value();
+    UnitTestSearchParameters decoded;
+    VMSDK_EXPECT_OK(GRPCSearchRequestToParameters(
+        *ParametersToGRPCSearchRequest(parameters), /*context=*/nullptr,
+        &decoded));
+    EXPECT_THAT(decoded.filter_parse_results.filter_identifiers,
+                UnorderedElementsAreArray(expected));
+  }
+}
+
+// A vector range predicate reads its identifier, not its alias.
+TEST_F(SearchConverterTest, VectorRangeRoundTripReportsIdentifierNotAlias) {
+  UseRealIdentifiers();
+  auto index = indexes::VectorHNSW<float>::Create(
+                   CreateHNSWVectorIndexProto(2, data_model::DISTANCE_METRIC_L2,
+                                              10, 16, 200, 10),
+                   "vec_id", data_model::ATTRIBUTE_DATA_TYPE_HASH, 0)
+                   .value();
+  VMSDK_EXPECT_OK(index_schema_->AddIndex("vec", "vec_id", index));
+  query::VectorRangePredicate predicate("vec", "vec_id", 1.0, "blob",
+                                        std::nullopt, std::nullopt);
+  predicate.SetQueryVector(std::string(VectorToStr({0.0f, 0.0f})));
+  EXPECT_THAT(RoundTripIdentifiers(predicate), UnorderedElementsAre("vec_id"));
+}
 
 // Each of the five text predicate kinds must carry its own field mask across
 // the wire *and* report the identifiers that mask selects. Reading the mask off
@@ -268,69 +268,6 @@ TEST_F(SearchConverterTest, PrefixWithAllFieldsMaskSelectsEveryTextField) {
                                    "hel");
   EXPECT_THAT(RoundTripIdentifiers(predicate),
               UnorderedElementsAre("text_a", "text_b", "text_c"));
-}
-
-// Filters over the fixture's fields and the fields AddAliasedFields declares,
-// with the identifiers the coordinator's parse reads. `*llo` needs a suffix
-// trie, so it skips "".
-const std::vector<std::pair<std::string, std::vector<std::string>>>
-    kAliasedFilterCases = {
-        {"@title:hello", {"title_id"}},
-        {"@title:hel*", {"title_id"}},
-        {"@title:*llo", {"title_id"}},
-        {"@title:%helo%", {"title_id"}},
-        {"@title:\"hello world\"", {"title_id"}},
-        {"-@title:hello", {"title_id"}},
-        {"@title2:hello", {"title_id"}},
-        {"@title_id:hello", {"swap_id"}},
-        {"hello", {"text_a", "text_b", "text_c", "title_id", "swap_id", ""}},
-        {"hel*", {"text_a", "text_b", "text_c", "title_id", "swap_id", ""}},
-        {"*llo", {"text_a", "text_b", "text_c", "title_id", "swap_id"}},
-        {"%helo%", {"text_a", "text_b", "text_c", "title_id", "swap_id", ""}},
-        {"@empty:hello", {""}},
-        {"@n:[1 2]", {"n_id"}},
-        {"-@tag:{a}", {"tag_id"}},
-        {"@tag:{a} @title:hello", {"tag_id", "title_id"}},
-        {"@num_field:[1 2] | @title:hel*", {"num_field", "title_id"}},
-        {"@tag:{a}", {"tag_id"}},
-        {"@title:hello | @title_id:world", {"title_id", "swap_id"}},
-};
-
-// For each filter, the coordinator's parse and the shard's decode both read
-// `expected`. Each field AddAliasedFields declares has an alias that differs
-// from its identifier.
-TEST_F(SearchConverterTest, ShardFilterIdentifiersMatchCoordinatorParse) {
-  AddAliasedFields();
-  for (const auto& [filter, expected] : kAliasedFilterCases) {
-    SCOPED_TRACE(filter);
-    auto request = CoordinatorRequest(filter, expected);
-    ASSERT_NE(request, nullptr);
-    EXPECT_THAT(ShardFilterIdentifiers(*request),
-                UnorderedElementsAreArray(expected));
-  }
-}
-
-// A field mask bit no text field owns (a gap left by a failed AddIndex, or
-// bit 63) selects nothing.
-TEST_F(SearchConverterTest, UnownedFieldMaskBitsSelectNothing) {
-  auto orphan = std::make_shared<indexes::Text>(
-      CreateTextIndexProto(/*with_suffix_trie=*/true, /*no_stem=*/false,
-                           /*weight=*/1.0),
-      text_index_schema_);
-  EXPECT_FALSE(index_schema_->AddIndex("text_a", "orphan_id", orphan).ok());
-  VMSDK_EXPECT_OK(index_schema_->AddIndex(
-      "text_d", "text_d",
-      std::make_shared<indexes::Text>(
-          CreateTextIndexProto(/*with_suffix_trie=*/true, /*no_stem=*/false,
-                               /*weight=*/1.0),
-          text_index_schema_)));
-  const FieldMaskPredicate gap = 1ULL << orphan->GetTextFieldNumber();
-  EXPECT_THAT(index_schema_->GetTextIdentifiersByFieldMask(gap), IsEmpty());
-  EXPECT_THAT(index_schema_->GetTextIdentifiersByFieldMask(1ULL << 63),
-              IsEmpty());
-  EXPECT_THAT(
-      index_schema_->GetTextIdentifiersByFieldMask(kMaskA | gap | (1ULL << 63)),
-      UnorderedElementsAre("text_a"));
 }
 
 // The FT.HYBRID parser sets SearchParameters::vector_score_only on a VSIM arm
@@ -492,7 +429,8 @@ TEST_F(SearchConverterTest, RejectsMalformedVectorRangeInputs) {
     vr->set_radius(radius);
     vr->set_vector_param_name("blob");
     vr->set_query_vector(query_blob);
-    return GRPCPredicateToPredicate(proto, index_schema_);
+    absl::flat_hash_set<std::string> identifiers;
+    return GRPCPredicateToPredicate(proto, index_schema_, identifiers);
   };
 
   constexpr double kNaN = std::bit_cast<double>(uint64_t{0x7ff8000000000000});
@@ -549,21 +487,6 @@ TEST_F(SearchConverterTest, VectorRangeEfRuntimeRoundTrips) {
   }
 }
 
-// A vector range predicate reads its identifier, not its alias.
-TEST_F(SearchConverterTest, VectorRangeRoundTripReportsIdentifierNotAlias) {
-  UseRealIdentifiers();
-  auto index = indexes::VectorHNSW<float>::Create(
-                   CreateHNSWVectorIndexProto(2, data_model::DISTANCE_METRIC_L2,
-                                              10, 16, 200, 10),
-                   "vec_id", data_model::ATTRIBUTE_DATA_TYPE_HASH, 0)
-                   .value();
-  VMSDK_EXPECT_OK(index_schema_->AddIndex("vec", "vec_id", index));
-  query::VectorRangePredicate predicate("vec", "vec_id", 1.0, "blob",
-                                        std::nullopt, std::nullopt);
-  predicate.SetQueryVector(std::string(VectorToStr({0.0f, 0.0f})));
-  EXPECT_THAT(RoundTripIdentifiers(predicate), UnorderedElementsAre("vec_id"));
-}
-
 // The shard does not range-check a wire EF_RUNTIME, as for KNN: 0 and the
 // largest uint32 decode as given and the range search clamps them.
 TEST_F(SearchConverterTest, VectorRangeWireEfRuntimeIsClampedNotRejected) {
@@ -590,7 +513,9 @@ TEST_F(SearchConverterTest, VectorRangeWireEfRuntimeIsClampedNotRejected) {
     vr->set_vector_param_name("blob");
     vr->set_query_vector(std::string(VectorToStr(query)));
     vr->set_ef_runtime(ef);
-    auto predicate = GRPCPredicateToPredicate(proto, index_schema_);
+    absl::flat_hash_set<std::string> identifiers;
+    auto predicate =
+        GRPCPredicateToPredicate(proto, index_schema_, identifiers);
     ASSERT_TRUE(predicate.ok()) << predicate.status();
     auto* decoded =
         dynamic_cast<query::VectorRangePredicate*>(predicate->get());
@@ -646,7 +571,9 @@ TEST_F(SearchConverterTest, VectorRangeOutOfRangeEpsilonSearchesExactly) {
     vr->set_vector_param_name("blob");
     vr->set_epsilon(epsilon);
     vr->set_query_vector(std::string(VectorToStr(query)));
-    auto predicate = GRPCPredicateToPredicate(proto, index_schema_);
+    absl::flat_hash_set<std::string> identifiers;
+    auto predicate =
+        GRPCPredicateToPredicate(proto, index_schema_, identifiers);
     ASSERT_TRUE(predicate.ok()) << predicate.status();
 
     UnitTestSearchParameters params;

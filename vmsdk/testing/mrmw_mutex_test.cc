@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -503,12 +504,12 @@ TEST_F(MRMWMutexTest, TimingAccuracy) {
 
 }  // namespace
 
-// Regression for #1783: a writer parked on the exceeded write quota, before a
-// quota-ignoring writer (ProcessMultiQueue) took the lock, must join that
+// Regression for #1783: writers parked on the exceeded write quota, before a
+// quota-ignoring writer (ProcessMultiQueue) took the lock, must all join that
 // writer rather than wait for a switch it blocks. Defined outside the
 // anonymous namespace so the FRIEND_TEST in TimeSlicedMRMWMutex applies.
 TEST_F(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter) {
-  ThreadPool thread_pool("test-pool-", 3);
+  ThreadPool thread_pool("test-pool-", 4);
   thread_pool.StartWorkers();
   MRMWMutexOptions options;
   options.read_quota_duration = absl::Seconds(1);
@@ -517,10 +518,11 @@ TEST_F(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter) {
   options.write_switch_grace_period = absl::Microseconds(100);
   TimeSlicedMRMWMutex mrmw_mutex(options);
   // Polls until `n` threads wait for `mode`, so each step starts from the
-  // state it needs.
+  // state it needs. Does not abort on timeout, so the threads still finish.
   auto wait_for_waiters = [&mrmw_mutex](TimeSlicedMRMWMutex::Mode mode,
                                         uint32_t n) {
-    while (true) {
+    const absl::Time deadline = absl::Now() + absl::Seconds(5);
+    while (absl::Now() < deadline) {
       {
         absl::MutexLock lock(&mrmw_mutex.mutex_);
         if (mrmw_mutex.GetWaitersConst(mode) == n) {
@@ -529,11 +531,12 @@ TEST_F(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter) {
       }
       absl::SleepFor(absl::Milliseconds(1));
     }
+    ADD_FAILURE() << "Timed out waiting for " << n << " parked threads";
   };
   absl::Notification holder_locked;
   absl::Notification release_holder;
-  absl::Notification parked_writer_locked;
-  absl::BlockingCounter done(3);
+  std::array<absl::Notification, 2> parked_writers_locked;
+  absl::BlockingCounter done(4);
   thread_pool.Schedule(
       [&]() {
         {
@@ -552,23 +555,31 @@ TEST_F(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter) {
       },
       ThreadPool::Priority::kHigh);
   wait_for_waiters(TimeSlicedMRMWMutex::Mode::kLockRead, 1);
-  // Let the write quota expire with the reader waiting, so the next writer
-  // parks until a switch to read mode and back.
+  // Let the write quota expire with the reader waiting, so the next writers
+  // park until a switch to read mode and back.
   absl::SleepFor(2 * options.write_quota_duration);
-  thread_pool.Schedule(
-      [&]() {
-        { WriterMutexLock lock(&mrmw_mutex); }
-        parked_writer_locked.Notify();
-        done.DecrementCount();
-      },
-      ThreadPool::Priority::kHigh);
-  wait_for_waiters(TimeSlicedMRMWMutex::Mode::kLockWrite, 1);
+  // Only the first parked writer waits with a timer. The second one depends on
+  // the quota-ignoring lock to wake it.
+  for (auto& locked : parked_writers_locked) {
+    thread_pool.Schedule(
+        [&]() {
+          { WriterMutexLock lock(&mrmw_mutex); }
+          locked.Notify();
+          done.DecrementCount();
+        },
+        ThreadPool::Priority::kHigh);
+  }
+  wait_for_waiters(TimeSlicedMRMWMutex::Mode::kLockWrite, 2);
   {
     WriterMutexLock lock(&mrmw_mutex, false, /*ignore_time_quota=*/true);
-    EXPECT_TRUE(
-        parked_writer_locked.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    for (auto& locked : parked_writers_locked) {
+      EXPECT_TRUE(locked.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    }
     release_holder.Notify();
   }
+  // Wakes a writer left parked by a missing signal, so the test fails instead
+  // of hanging.
+  { WriterMutexLock rescue(&mrmw_mutex); }
   done.Wait();
   EXPECT_TRUE(thread_pool.MarkForStop(ThreadPool::StopMode::kGraceful).ok());
   thread_pool.JoinWorkers();

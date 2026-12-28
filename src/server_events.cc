@@ -13,6 +13,7 @@
 #include "src/coordinator/metadata_manager.h"
 #include "src/cursor.h"
 #include "src/index_schema.h"
+#include "src/indexes/vector_svs.h"
 #include "src/schema_manager.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search.h"
@@ -103,6 +104,9 @@ void OnShutdownCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
   if (CursorTable::HasInstance()) {
     CursorTable::Instance().Clear();
   }
+  // A background SVS consolidation can't be interrupted and can outlast the
+  // pools' join deadline; skip queued ones and wait for the running one.
+  indexes::SvsMaintenance::Stop();
   ValkeySearch::Instance().JoinAllThreadPools();
   vmsdk::MarkAsShuttingDown();
   vmsdk::DrainPendingMainCallbacks();

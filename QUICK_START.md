@@ -5,6 +5,8 @@ Follow these steps to set up, build, and run the Valkey server with the valkey-s
 ## Step 1: Install Valkey and valkey-search
 
 1. Follow the [instructions to build Valkey from source](https://github.com/valkey-io/valkey?tab=readme-ov-file#building-valkey-using-makefile). Make sure to use Valkey version 9.1.0 or later.
+
+   For `SVS_VAMANA` vector indexes, use Valkey 9.2.0-rc1 or later for huge-page allocation and external-memory reporting (`used_memory_module_external`). On 9.1, SVS memory is still counted in `used_memory` and enforced by `maxmemory`, but huge pages aren't used. See [SVS_VAMANA behavior](docs/topics/search-svs-vamana.md#behavior).
 2. Follow the [instructions to build the valkey-search module from source](https://github.com/valkey-io/valkey-search/tree/main?tab=readme-ov-file#build-instructions).
 
 ## Step 2: Run the Valkey Server
@@ -38,7 +40,7 @@ FT.CREATE myIndex SCHEMA embedding VECTOR HNSW 6 TYPE FLOAT32 DIM 3 DISTANCE_MET
 ```
 
 - `embedding` is the field name for storing vectors.
-- `VECTOR HNSW` uses the Hierarchical Navigable Small World algorithm for approximate nearest neighbor search. The other option is `VECTOR FLAT` for exact brute-force search.
+- `VECTOR HNSW` uses the Hierarchical Navigable Small World algorithm for approximate nearest neighbor search. The other options are `VECTOR FLAT` for exact brute-force search and `VECTOR SVS_VAMANA`, a graph index from Intel's Scalable Vector Search that can store the vectors compressed (see [FT.CREATE](docs/commands/ft.create.md)).
 - `DIM 3` sets the vector dimensionality to 3.
 - `DISTANCE_METRIC COSINE` sets the distance metric to cosine similarity. Other options are `L2` and `IP`.
 - `category` is a TAG field, used below to filter a vector query.

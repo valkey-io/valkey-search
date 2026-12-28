@@ -7,11 +7,31 @@ import os
 import platform
 import shutil
 import threading
+
+import pytest
 from typing import Dict, Any, Optional
 from valkey.client import Valkey
 from valkey import ResponseError
 from ft_info_parser import FTInfoParser
 from valkeytestframework.util import waiters
+
+
+def server_threads(pid: int) -> int:
+    """Threads of the server process, without jemalloc's background threads.
+
+    jemalloc starts one when an allocation first touches a new arena, which
+    can be a module's first write from a worker thread, so they would make a
+    "no new threads" check depend on allocation timing.
+    """
+    count = 0
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        try:
+            with open(f"/proc/{pid}/task/{tid}/comm") as comm:
+                if comm.read().strip() != "jemalloc_bg_thd":
+                    count += 1
+        except FileNotFoundError:
+            pass  # The thread exited while we listed them.
+    return count
 
 
 def wait_for_background_tasks(timeout=30):
@@ -172,6 +192,16 @@ def cleanup_module_binary(module_path):
     """Remove an extracted module binary."""
     if module_path and os.path.exists(module_path):
         os.remove(module_path)
+
+
+# SVS_VAMANA is built on x86_64 and aarch64 Linux only (src/indexes/CMakeLists.txt);
+# elsewhere FT.CREATE with it returns an error, so its tests are skipped.
+SVS_AVAILABLE = platform.system() == "Linux" and platform.machine() in (
+    "x86_64", "amd64", "aarch64", "arm64")
+requires_svs = pytest.mark.skipif(
+    not SVS_AVAILABLE, reason="SVS_VAMANA is not built on this platform")
+# For algorithm parameter lists that include SVS_VAMANA.
+SVS_VAMANA_PARAM = pytest.param("SVS_VAMANA", marks=requires_svs)
 
 
 def skip_if_san_build():

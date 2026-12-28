@@ -10,7 +10,7 @@ support for hybrid / pure non vector workloads including Numeric, Tag, and Full-
 
 Valkey-Search allows users to create indexes and perform searches, incorporating complex filters.
 Users can index data using either **[Valkey Hash](https://valkey.io/topics/hashes/)** or **[Valkey-JSON](https://valkey.io/topics/valkey-json/)** data types.
-The vector queries support Approximate Nearest Neighbor (ANN) search with HNSW and exact matching using K-Nearest Neighbors (KNN).
+The vector queries support Approximate Nearest Neighbor (ANN) search with HNSW and [SVS_VAMANA](search-svs-vamana.md), and exact matching using K-Nearest Neighbors (KNN).
 
 ## Use-Cases Where **Valkey-Search** Shines
 

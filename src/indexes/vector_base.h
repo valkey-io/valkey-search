@@ -359,6 +359,8 @@ const absl::NoDestructor<absl::flat_hash_map<
     kVectorAlgoByStr({
         {"HNSW", data_model::VectorIndex::AlgorithmCase::kHnswAlgorithm},
         {"FLAT", data_model::VectorIndex::AlgorithmCase::kFlatAlgorithm},
+        {"SVS_VAMANA",
+         data_model::VectorIndex::AlgorithmCase::kSvsVamanaAlgorithm},
     });
 
 const absl::NoDestructor<
@@ -564,6 +566,10 @@ class VectorBase : public IndexBase {
   }
   bool IsVectorIndex() const override { return true; }
   virtual uint64_t GetMaxLoadedLabel() const { return 0; }
+  // Called at the end of LoadTrackedKeys, once every tracked key's vector has
+  // been read back from the keyspace. Lets an index that skipped its saved
+  // payload rebuild from those vectors.
+  virtual absl::Status OnTrackedKeysLoaded() { return absl::OkStatus(); }
   virtual size_t GetLabelCount() const { return 0; }
   FixedSizeAllocator *GetVectorAllocator() const {
     return vector_allocator_.get();
@@ -598,6 +604,12 @@ class VectorBase : public IndexBase {
   bool IsValidSizeVector(absl::string_view record) const {
     return IsValidSizeVector(record.size());
   }
+  // Lets an index reject vector contents it can't store, such as non-finite
+  // components. Rejected input is treated like a wrong-size vector.
+  virtual bool IsValidVectorData(absl::string_view /*record*/) const {
+    return true;
+  }
+
   // Validates the query blob, radius and epsilon at a SearchRange boundary.
   // Returns a finite, non-negative radius: positive infinity is normalized to
   // FLT_MAX, matching command parsing. Malformed input returns a status rather
@@ -743,15 +755,25 @@ class VectorBase : public IndexBase {
       RDBChunkOutputStream chunked_out) const = 0;
 
   virtual VectorRecord &GetVectorLockFree(uint64_t internal_id) const = 0;
+
+  // During LoadTrackedKeys, allow an index implementation to create missing
+  // labels instead of crashing on the CHECK in GetVectorLockFree.
+  virtual VectorRecord &GetOrCreateVectorLockFree(uint64_t internal_id) {
+    return GetVectorLockFree(internal_id);
+  }
+
   // Returns a copy taken under the index lock: a concurrent remove can move
   // the slot once the lock is released.
   virtual VectorRecord GetVector(uint64_t internal_id) const = 0;
 
   // The keyspace's shared copy of `key`'s vector if it still equals `saved`,
   // the vector the RDB holds for the key; nullopt if the key changed since.
+  // With no `saved` (an index whose RDB payload doesn't hold its records),
+  // any valid vector the key still holds is shared.
   std::optional<VectorRecord> ShareIfUnchangedSinceSave(
       ValkeyModuleCtx *ctx, const AttributeDataType *attribute_data_type,
-      const InternedStringPtr &key, absl::string_view saved) const;
+      const InternedStringPtr &key,
+      std::optional<absl::string_view> saved) const;
   void AdoptTrackedKeys(TrackedKeys &&tracked_keys)
       ABSL_LOCKS_EXCLUDED(key_to_metadata_mutex_);
   // Set by a load that took the key maps from the key labels section and

@@ -40,7 +40,7 @@ Where:
 - `field` (required): The name of a vector field within the specified index.
 - `parameter` (required): A `PARAM` name whose corresponding value provides the query vector for the KNN algorithm.
   Note that this parameter must be encoded in little-endian byte order using the element type declared by the index (`TYPE FLOAT32`, `FLOAT16` or `BFLOAT16`); see [Supported Data Types](search-data-formats.md#supported-data-types). Its length must therefore be `DIM * 4` bytes for `FLOAT32` and `DIM * 2` bytes for the 16-bit types.
-- `EF_RUNTIME <ef-value>` (optional): Overrides the default value of `EF_RUNTIME` specified when the index was created. `EF_RUNTIME` is valid with the automatic policy and `HYBRID_POLICY BATCHES`. It is rejected with `HYBRID_POLICY ADHOC_BF`, which performs an exact search over the filtered candidates and does not use the HNSW runtime candidate limit.
+- `EF_RUNTIME <ef-value>` (optional): Overrides the default value of `EF_RUNTIME` (`SEARCH_WINDOW_SIZE` for `SVS_VAMANA`) specified when the index was created. `EF_RUNTIME` is valid with the automatic policy and `HYBRID_POLICY BATCHES`. It is rejected with `HYBRID_POLICY ADHOC_BF`, which performs an exact search over the filtered candidates and does not use the runtime candidate limit.
 - `HYBRID_POLICY <policy>` (optional; requires a filter expression or `INKEYS`): Overrides the automatic choice between the two filtered-vector execution paths:
   - `ADHOC_BF` evaluates the filter first, then computes exact distances for the matching vectors.
   - `BATCHES` searches the vector index first and applies the filter while traversing vector candidates. An explicit `BATCHES` also takes precedence when `INKEYS` is supplied; the named keys remain part of the inline candidate filter. With the automatic policy, `INKEYS` uses filter-first execution.
@@ -179,9 +179,9 @@ A `VECTOR_RANGE` matcher selects keys whose vector is within a specified radius 
 - `field-name` (required): A `VECTOR` field of the index.
 - `radius` (required): A non-negative floating-point number, or `$<name>` to read the radius from `PARAMS`. A key matches when its distance is less than or equal to the radius.
 - `parameter` (required): The name of a `PARAMS` entry containing the query vector, encoded as for a KNN query.
-- `EF_RUNTIME <ef>` (optional): Overrides the HNSW field's `EF_RUNTIME` for this query. `<ef>` is a literal or `$<name>` to read the value from `PARAMS`. It must be an integer from 1 through `search.max-vector-ef-runtime`. It is ignored for `FLAT` fields.
+- `EF_RUNTIME <ef>` (optional): Overrides the HNSW field's `EF_RUNTIME` for this query. `<ef>` is a literal or `$<name>` to read the value from `PARAMS`. It must be an integer from 1 through `search.max-vector-ef-runtime`. For `SVS_VAMANA` fields it overrides `SEARCH_WINDOW_SIZE`, and it can't exceed 4096. It is ignored for `FLAT` fields.
 - `AS <name>` or `$YIELD_DISTANCE_AS: <name>` (optional): Makes the distance available as `<name>`. When `RETURN` is used, it must list `<name>` to return the distance. `SORTBY` and `FT.AGGREGATE` stages can also use the name. `FT.SEARCH` rejects a name that is already an index attribute; `FT.AGGREGATE` accepts it and resolves `@<name>` to the distance.
-- `$EPSILON: <epsilon>` (optional): Controls how far an HNSW search explores beyond the radius. Use a value greater than 0. It is rejected for `FLAT` fields.
+- `$EPSILON: <epsilon>` (optional): Controls how far an HNSW search explores beyond the radius. Use a value greater than 0. It is accepted and ignored for `SVS_VAMANA` fields, and rejected for `FLAT` fields.
 
 The keyword and attribute names are case-insensitive.
 
@@ -217,11 +217,15 @@ A limit of 0 returns no keys. The `search_vector_range_results_fetched_limited_c
 
 #### HNSW search
 
-`FLAT` evaluates vector distances exactly. `HNSW` uses the graph and can miss keys that are within the radius.
+`FLAT` evaluates vector distances exactly. `HNSW` and `SVS_VAMANA` use the graph and can miss keys that are within the radius.
 
 A larger `EF_RUNTIME` can improve HNSW recall by examining more graph candidates, at the cost of more distance calculations. If the query does not provide `EF_RUNTIME`, the field's configured value is used.
 
 HNSW also explores vectors within `radius × (1 + epsilon)` so it can reach matching vectors through nearby graph nodes outside the radius. Only vectors within the original radius are returned. The default epsilon is `0.01`; a larger value can improve recall but performs more work. With `INKEYS`, the listed keys are checked directly, so `EF_RUNTIME` and `$EPSILON` do not affect execution.
+
+#### SVS_VAMANA search
+
+`SVS_VAMANA` runs a nearest-neighbor search for up to `search.max-nonvector-search-results-fetched` candidates and keeps those within the radius. If it fetches the full limit and its farthest candidate is still within the radius, keys may be missing, so the shard scans every vector exactly instead, retaining at most the limit. A larger `EF_RUNTIME` (the field's `SEARCH_WINDOW_SIZE` by default) can improve recall.
 
 #### Compound queries
 

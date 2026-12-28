@@ -2582,8 +2582,10 @@ def compute_hybrid_data_sets():
         "json": "FT.CREATE json_idx1 ON JSON PREFIX 1 json: SCHEMA {}",
     }
     def vector_def(metric):
-        return (f"VECTOR HNSW 6 TYPE FLOAT32 DIM {HYBRID_VECTOR_DIM} "
-                f"DISTANCE_METRIC {metric}")
+        # EF_RUNTIME covers the whole corpus, so every KNN is exact. A narrower
+        # walk answers from a graph that depends on the order of insertion.
+        return (f"VECTOR HNSW 8 TYPE FLOAT32 DIM {HYBRID_VECTOR_DIM} "
+                f"DISTANCE_METRIC {metric} EF_RUNTIME {HYBRID_NUM_KEYS}")
 
     # Three vector fields over the same vectors, one per distance metric. The
     # similarity a vector arm reports is a different function of the distance

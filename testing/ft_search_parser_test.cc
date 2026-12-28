@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -229,6 +230,7 @@ void DoVectorSearchParserTest(const FTSearchParserTestCase &test_case,
     search_params = this_index_schema.status();
   } else {
     (*search_params)->index_schema = *this_index_schema;
+    (*search_params)->PreParseCommand(itr);
     auto sts = (*search_params)->ParseCommand(itr);
     if (!sts.ok()) {
       search_params = sts;
@@ -437,6 +439,89 @@ TEST_P(FTSearchParserTest, Parse) {
       }
     }
   }
+}
+
+class SearchPreParseTest : public ValkeySearchTest {};
+
+// A skipper that stops short of, or past, where its parser stops makes the
+// pre-parse miss or misread a PARAMS clause written after the clause.
+TEST_F(SearchPreParseTest, SkipsEachClauseAsItsParserReadsIt) {
+  const char *clauses[] = {
+      "DIALECT 2",
+      "LOCALONLY",
+      "ALLSHARDS",
+      "SOMESHARDS",
+      "CONSISTENT",
+      "INCONSISTENT",
+      "TIMEOUT 10",
+      "LIMIT 0 5",
+      "NOCONTENT",
+      "WITHSORTKEYS",
+      "WITHSCORES",
+      "RETURN 3 PARAMS AS PARAMS",
+      "RETURN 2 PARAMS PARAMS",
+      "SORTBY PARAMS DESC",
+      "SORTBY PARAMS",
+      "INORDER",
+      "VERBATIM",
+      "SLOP 1",
+      "SCORER BM25STD",
+      "WITHCURSOR COUNT 5 MAXIDLE 100",
+      "INKEYS 2 PARAMS k",
+  };
+  auto parser = CreateSearchParser();
+  auto schema = CreateIndexSchema("idx", &fake_ctx_).value();
+  for (auto clause : clauses) {
+    auto text = absl::StrCat(clause, " PARAMS 2 x 1");
+    auto argv = vmsdk::ToValkeyStringVector(text);
+    vmsdk::ArgsIterator itr(argv.data(), argv.size());
+    SearchCommand params(0);
+    params.index_schema = schema;
+    vmsdk::ArgsIterator pre_itr = itr;
+    auto pre_parsed = parser.PreParse(params, pre_itr);
+    EXPECT_TRUE(pre_parsed.status.ok()) << text << ": " << pre_parsed.status;
+    EXPECT_EQ(pre_itr.DistanceEnd(), 0) << text;
+    EXPECT_TRUE(params.parse_vars.params.contains("x")) << text;
+    auto status = parser.Parse(params, itr, true, pre_parsed);
+    EXPECT_TRUE(status.ok()) << text << ": " << status;
+    EXPECT_EQ(itr.DistanceEnd(), 0) << text;
+    for (auto arg : argv) {
+      TestValkeyModule_FreeString(nullptr, arg);
+    }
+  }
+}
+
+// Redis takes one PARAMS clause. From 1.3.0 a second one is an error; before,
+// its parameters were added to the first's.
+TEST_F(SearchPreParseTest, RepeatedParamsFollowsEmulateRelease) {
+  auto parser = CreateSearchParser();
+  auto run = [&](absl::string_view text, SearchCommand &params) {
+    auto argv = vmsdk::ToValkeyStringVector(text);
+    vmsdk::ArgsIterator itr(argv.data(), argv.size());
+    vmsdk::ArgsIterator pre_itr = itr;
+    auto pre_parsed = parser.PreParse(params, pre_itr);
+    auto status = parser.Parse(params, itr, true, pre_parsed);
+    for (auto arg : argv) {
+      TestValkeyModule_FreeString(nullptr, arg);
+    }
+    return status;
+  };
+  const auto saved = options::GetEmulateRelease().GetValue();
+  VMSDK_EXPECT_OK(options::GetEmulateRelease().SetValue({1, 2, 0}));
+  {
+    SearchCommand params(0);
+    VMSDK_EXPECT_OK(run("PARAMS 2 a 1 PARAMS 2 b 2", params));
+    EXPECT_EQ(params.parse_vars.params.size(), 2);
+  }
+  VMSDK_EXPECT_OK(options::GetEmulateRelease().SetValue({1, 3, 0}));
+  for (auto text : {"PARAMS 2 a 1 PARAMS 2 b 2", "PARAMS 0 PARAMS 2 b 2"}) {
+    SearchCommand params(0);
+    EXPECT_EQ(run(text, params).message(),
+              "Error parsing value for the parameter `PARAMS` - Multiple "
+              "PARAMS are not allowed. Parameters can be defined only once")
+        << text;
+  }
+  VMSDK_EXPECT_OK(options::GetEmulateRelease().SetValue(saved));
 }
 
 class MaxTimeoutConfigTest : public vmsdk::ValkeyTest {};

@@ -49,7 +49,8 @@ MODULES = [
         False,
         {"timefmt_empty_format_to_nil", "parsetime_format_mismatch_to_nil"},
     ),
-    ("1.3", "1.3.0", True, set()),
+    # Fixed after the 1.3.0 release, so that module does not count it.
+    ("1.3", "1.3.0", True, {"repeated_params_merged"}),
     ("main", None, True, set()),
 ]
 
@@ -428,6 +429,11 @@ class TestEmulateRelease1_2(ValkeySearchTestCaseBase):
             "expr_numeric_params",
             lambda: apply("$p", "PARAMS", "2", "p", "1.50"),
             "1.50",
+        )
+        check(
+            "repeated_params_merged",
+            lambda: apply("$a + $b", "PARAMS", "2", "a", "1", "PARAMS", "2", "b", "2"),
+            "3",
         )
         # At 1.2.0 nothing on the right of `||` can raise an error (the typed
         # comparisons and string functions that do are 1.3.0 fixes too), so

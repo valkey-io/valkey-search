@@ -145,8 +145,8 @@ CONTROLLED_BOOLEAN(ForceInvalidIndexFingerprint, false);
 CONTROLLED_BOOLEAN(ForceQueueDepthExceeded, false);
 
 // Generic dispatch shared by FT.SEARCH, FT.AGGREGATE, FT.HYBRID. Cmd-specific
-// behavior lives in the static hooks: Cmd::ParseAfterIndex, ExecuteSyncLocal,
-// DispatchLocalAsync, DispatchFanoutAsync.
+// behavior lives in the static hooks: Cmd::PreParse, ParseAfterIndex,
+// ExecuteSyncLocal, DispatchLocalAsync, DispatchFanoutAsync.
 template <typename Cmd>
 absl::Status ExecuteCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
                             int argc, std::unique_ptr<Cmd> parameters) {
@@ -165,6 +165,8 @@ absl::Status ExecuteCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
     parameters->timeout_ms =
         parameters->index_schema->GetQueryTimeoutMs().value_or(
             options::GetDefaultTimeoutMs().GetValue());
+    // PARAMS may be written after the clauses that use it.
+    Cmd::PreParse(*parameters, itr);
     VMSDK_RETURN_IF_ERROR(Cmd::ParseAfterIndex(*parameters, itr));
     parameters->cancellation_token =
         cancel::Make(parameters->timeout_ms, nullptr);
@@ -254,6 +256,15 @@ void QueryCommand::ReleaseMainThreadState() {
 }
 
 // ----- Static hooks on QueryCommand consumed by ExecuteCommand -----
+
+void QueryCommand::PreParse(QueryCommand &cmd, vmsdk::ArgsIterator itr) {
+  // A missing query string is reported by ParseAfterIndex.
+  if (!itr.HasNext()) {
+    return;
+  }
+  itr.Next();
+  cmd.PreParseCommand(itr);
+}
 
 absl::Status QueryCommand::ParseAfterIndex(QueryCommand &cmd,
                                            vmsdk::ArgsIterator &itr) {

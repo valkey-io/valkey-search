@@ -253,6 +253,7 @@ ConstructParamsParser() {
   return std::make_unique<vmsdk::ParamParser<AggregateParameters>>(
       [](AggregateParameters &parameters,
          vmsdk::ArgsIterator &itr) -> absl::Status {
+        VMSDK_RETURN_IF_ERROR(query::CheckParamsNotRepeated(parameters));
         uint32_t cnt{0};
         VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, cnt));
         if (cnt & 1) {
@@ -380,32 +381,99 @@ ConstructWithCursorParser() {
       });
 }
 
-// FindParam in ft_aggregate.cc skips these clauses by arity; keep it in step.
+namespace {
+
+// Each skipper below mirrors the parser of the same clause.
+absl::Status SkipLoad(vmsdk::ArgsIterator &itr) {
+  VMSDK_ASSIGN_OR_RETURN(auto count, itr.GetStringView());
+  if (count == "*") {
+    itr.Next();
+    return absl::OkStatus();
+  }
+  return vmsdk::SkipCountedArgs(itr);
+}
+
+absl::Status SkipApply(vmsdk::ArgsIterator &itr) {
+  VMSDK_RETURN_IF_ERROR(vmsdk::SkipArgs(itr, 1));
+  if (!itr.PopIfNextIgnoreCase(kAsParam)) {
+    return absl::InvalidArgumentError("Missing AS");
+  }
+  return vmsdk::SkipArgs(itr, 1);
+}
+
+// Every reducer reads `<nargs> <arg>... [AS <name>]`.
+absl::Status SkipGroupBy(vmsdk::ArgsIterator &itr) {
+  VMSDK_RETURN_IF_ERROR(vmsdk::SkipCountedArgs(itr));
+  while (itr.PopIfNextIgnoreCase(kReduceParam)) {
+    VMSDK_RETURN_IF_ERROR(vmsdk::SkipArgs(itr, 1));
+    VMSDK_RETURN_IF_ERROR(vmsdk::SkipCountedArgs(itr));
+    if (itr.PopIfNextIgnoreCase(kAsParam)) {
+      VMSDK_RETURN_IF_ERROR(vmsdk::SkipArgs(itr, 1));
+    }
+  }
+  return absl::OkStatus();
+}
+
+// ASC and DESC count against <count>.
+absl::Status SkipSortBy(vmsdk::ArgsIterator &itr) {
+  uint32_t cnt{0};
+  VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, cnt));
+  for (uint32_t i = 0; i < cnt; ++i) {
+    VMSDK_RETURN_IF_ERROR(vmsdk::SkipArgs(itr, 1));
+    if (itr.PopIfNextIgnoreCase(kAscParam) ||
+        itr.PopIfNextIgnoreCase(kDescParam)) {
+      ++i;
+    }
+  }
+  if (itr.PopIfNextIgnoreCase(kMaxParam)) {
+    return vmsdk::SkipArgs(itr, 1);
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 vmsdk::KeyValueParser<AggregateParameters> CreateAggregateParser() {
   vmsdk::KeyValueParser<AggregateParameters> parser;
   parser.AddParamParser(kDialectParam,
-                        GENERATE_VALUE_PARSER(AggregateParameters, dialect));
+                        GENERATE_VALUE_PARSER(AggregateParameters, dialect),
+                        vmsdk::SkipArgs(1));
   parser.AddParamParser(kTimeoutParam,
-                        GENERATE_VALUE_PARSER(AggregateParameters, timeout_ms));
+                        GENERATE_VALUE_PARSER(AggregateParameters, timeout_ms),
+                        vmsdk::SkipArgs(1));
   parser.AddParamParser(kAddScoresParam,
-                        GENERATE_FLAG_PARSER(AggregateParameters, addscores_));
+                        GENERATE_FLAG_PARSER(AggregateParameters, addscores_),
+                        vmsdk::SkipArgs(0));
   parser.AddParamParser(kSlopParam,
-                        GENERATE_VALUE_PARSER(AggregateParameters, slop));
+                        GENERATE_VALUE_PARSER(AggregateParameters, slop),
+                        vmsdk::SkipArgs(1));
   parser.AddParamParser(kInorder,
-                        GENERATE_FLAG_PARSER(AggregateParameters, inorder));
+                        GENERATE_FLAG_PARSER(AggregateParameters, inorder),
+                        vmsdk::SkipArgs(0));
   parser.AddParamParser(kVerbatim,
-                        GENERATE_FLAG_PARSER(AggregateParameters, verbatim));
+                        GENERATE_FLAG_PARSER(AggregateParameters, verbatim),
+                        vmsdk::SkipArgs(0));
   parser.AddParamParser(kScorerParam,
                         GENERATE_ENUM_PARSER(AggregateParameters, scorer,
-                                             *indexes::scoring::kScorerByStr));
-  parser.AddParamParser(kLoadParam, ConstructLoadParser());
-  parser.AddParamParser(kApplyParam, ConstructApplyParser());
-  parser.AddParamParser(kFilterParam, ConstructFilterParser());
-  parser.AddParamParser(kGroupByParam, ConstructGroupByParser());
-  parser.AddParamParser(kLimitParam, ConstructLimitParser());
-  parser.AddParamParser(kParamsParam, ConstructParamsParser());
-  parser.AddParamParser(kSortByParam, ConstructSortByParser());
-  parser.AddParamParser(kWithCursorParam, ConstructWithCursorParser());
+                                             *indexes::scoring::kScorerByStr),
+                        vmsdk::SkipArgs(1));
+  parser.AddParamParser(kLoadParam, ConstructLoadParser(), SkipLoad);
+  parser.AddParamParser(kApplyParam, ConstructApplyParser(), SkipApply);
+  parser.AddParamParser(kFilterParam, ConstructFilterParser(),
+                        vmsdk::SkipArgs(1));
+  parser.AddParamParser(kGroupByParam, ConstructGroupByParser(), SkipGroupBy);
+  parser.AddParamParser(kLimitParam, ConstructLimitParser(),
+                        vmsdk::SkipArgs(2));
+  parser.AddPreParser(kParamsParam, ConstructParamsParser(),
+                      vmsdk::SkipCountedArgs);
+  parser.AddParamParser(kSortByParam, ConstructSortByParser(), SkipSortBy);
+  parser.AddParamParser(kWithCursorParam, ConstructWithCursorParser(),
+                        SkipCursorOptions);
+  return parser;
+}
+
+const vmsdk::KeyValueParser<AggregateParameters> &AggregateParser() {
+  static const auto parser = CreateAggregateParser();
   return parser;
 }
 

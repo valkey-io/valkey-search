@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "src/index_schema.pb.h"
@@ -592,14 +593,18 @@ TEST_F(AggregateTest, ParamsClauseTakesWholePairs) {
       {"PARAMS 3 a 1 b", false, 0, 0},
       {"PARAMS 3 a 1 b 2", false, 0, 0},
       {"PARAMS 3 a b c LIMIT 0 10", false, 0, 0},
+      // The error is reported where PARAMS is written.
       {"LIMIT 0 5 PARAMS 5 a 1 b 2 c", false, 0, 1},
   };
+  auto parser = CreateAggregateParser();
   for (auto &tc : test_cases) {
     auto argv = vmsdk::ToValkeyStringVector(tc.text);
     vmsdk::ArgsIterator itr(argv.data(), argv.size());
     AggregateParameters params(0);
     params.parse_vars_.index_interface_ = &fake_index;
-    auto result = CreateAggregateParser().Parse(params, itr);
+    vmsdk::ArgsIterator pre_itr = itr;
+    auto pre_parsed = parser.PreParse(params, pre_itr);
+    auto result = parser.Parse(params, itr, true, pre_parsed);
     EXPECT_EQ(result.ok(), tc.ok) << tc.text << " Status: " << result;
     if (!tc.ok) {
       EXPECT_EQ(result.message(), kOddError) << tc.text;
@@ -610,6 +615,97 @@ TEST_F(AggregateTest, ParamsClauseTakesWholePairs) {
       ValkeyModule_FreeString(nullptr, arg);
     }
   }
+}
+
+// A skipper that stops short of, or past, where its parser stops makes the
+// pre-parse miss or misread a PARAMS clause written after the clause.
+TEST_F(AggregateTest, PreParseSkipsEachClauseAsItsParserReadsIt) {
+  const char *clauses[] = {
+      "DIALECT 2",
+      "TIMEOUT 10",
+      "ADDSCORES",
+      "SLOP 1",
+      "INORDER",
+      "VERBATIM",
+      "SCORER BM25STD",
+      "LOAD *",
+      "LOAD 3 @n1 AS PARAMS",
+      "APPLY @n1+1 AS PARAMS",
+      "FILTER @n1>0",
+      "GROUPBY 1 @n1 REDUCE COUNT 0 AS PARAMS REDUCE SUM 1 @n2",
+      "LIMIT 0 5",
+      "SORTBY 2 @n1 DESC MAX 3",
+      "SORTBY 1 @n1 ASC",
+      "WITHCURSOR COUNT 5 MAXIDLE 100",
+  };
+  auto parser = CreateAggregateParser();
+  for (auto clause : clauses) {
+    auto text = absl::StrCat(clause, " PARAMS 2 x 1");
+    auto argv = vmsdk::ToValkeyStringVector(text);
+    vmsdk::ArgsIterator itr(argv.data(), argv.size());
+    AggregateParameters params(0);
+    params.parse_vars_.index_interface_ = &fake_index;
+    vmsdk::ArgsIterator pre_itr = itr;
+    auto pre_parsed = parser.PreParse(params, pre_itr);
+    EXPECT_TRUE(pre_parsed.status.ok()) << text << ": " << pre_parsed.status;
+    EXPECT_EQ(pre_itr.DistanceEnd(), 0) << text;
+    EXPECT_TRUE(params.parse_vars.params.contains("x")) << text;
+    auto status = parser.Parse(params, itr, true, pre_parsed);
+    EXPECT_TRUE(status.ok()) << text << ": " << status;
+    EXPECT_EQ(itr.DistanceEnd(), 0) << text;
+    for (auto arg : argv) {
+      ValkeyModule_FreeString(nullptr, arg);
+    }
+  }
+}
+
+// Redis takes one PARAMS clause. From 1.3.0 a second one is an error, reported
+// where it is written; before, its parameters were added to the first's.
+TEST_F(AggregateTest, RepeatedParamsFollowsEmulateRelease) {
+  auto parser = CreateAggregateParser();
+  auto run = [&](absl::string_view text, AggregateParameters &params) {
+    auto argv = vmsdk::ToValkeyStringVector(text);
+    vmsdk::ArgsIterator itr(argv.data(), argv.size());
+    params.parse_vars_.index_interface_ = &fake_index;
+    vmsdk::ArgsIterator pre_itr = itr;
+    auto pre_parsed = parser.PreParse(params, pre_itr);
+    auto status = parser.Parse(params, itr, true, pre_parsed);
+    for (auto arg : argv) {
+      ValkeyModule_FreeString(nullptr, arg);
+    }
+    return status;
+  };
+  const auto saved = options::GetEmulateRelease().GetValue();
+  VMSDK_EXPECT_OK(options::GetEmulateRelease().SetValue({1, 2, 0}));
+  {
+    AggregateParameters params(0);
+    VMSDK_EXPECT_OK(run("PARAMS 2 a 1 PARAMS 2 b 2", params));
+    EXPECT_EQ(params.parse_vars.params.size(), 2);
+  }
+  VMSDK_EXPECT_OK(options::GetEmulateRelease().SetValue({1, 3, 0}));
+  struct {
+    absl::string_view text;
+    absl::string_view error;
+  } test_cases[] = {
+      {"PARAMS 2 a 1 PARAMS 2 b 2",
+       "Error parsing value for the parameter `PARAMS` - Multiple PARAMS "
+       "are not allowed. Parameters can be defined only once"},
+      {"PARAMS 0 PARAMS 2 b 2",
+       "Error parsing value for the parameter `PARAMS` - Multiple PARAMS "
+       "are not allowed. Parameters can be defined only once"},
+      {"PARAMS 2 a 1 LIMIT a b PARAMS 2 b 2",
+       "Error parsing value for the parameter `LIMIT` - `a` is not a "
+       "valid numeric value"},
+      // The error of a PARAMS that fails part way is its own.
+      {"PARAMS 4 a 1 b- 2",
+       "Error parsing value for the parameter `PARAMS` - Parameter name "
+       "`b-` contains an invalid character."},
+  };
+  for (auto &tc : test_cases) {
+    AggregateParameters params(0);
+    EXPECT_EQ(run(tc.text, params).message(), tc.error) << tc.text;
+  }
+  VMSDK_EXPECT_OK(options::GetEmulateRelease().SetValue(saved));
 }
 
 // GetParam must return a value that owns its bytes: the params map views the
@@ -787,6 +883,7 @@ class ParseCommandRegistrationTest : public ValkeySearchTest {
   // Runs ParseCommand on `params` and returns whether it succeeded.
   bool RunParseCommand(AggregateParameters &params) {
     vmsdk::ArgsIterator itr(nullptr, 0);
+    params.PreParseCommand(itr);
     auto status = params.ParseCommand(itr);
     if (!status.ok()) {
       ADD_FAILURE() << "ParseCommand failed: " << status;
@@ -797,9 +894,16 @@ class ParseCommandRegistrationTest : public ValkeySearchTest {
 
   // Runs ParseCommand and returns the resulting status without adding a test
   // failure on error — used to assert that a query is rejected.
-  absl::Status RunParseCommandStatus(AggregateParameters &params) {
-    vmsdk::ArgsIterator itr(nullptr, 0);
-    return params.ParseCommand(itr);
+  absl::Status RunParseCommandStatus(AggregateParameters &params,
+                                     absl::string_view args = "") {
+    auto argv = vmsdk::ToValkeyStringVector(args);
+    vmsdk::ArgsIterator itr(argv.data(), argv.size());
+    params.PreParseCommand(itr);
+    auto status = params.ParseCommand(itr);
+    for (auto arg : argv) {
+      ValkeyModule_FreeString(nullptr, arg);
+    }
+    return status;
   }
 };
 
@@ -823,6 +927,49 @@ TEST_F(ParseCommandRegistrationTest, NonVectorOneVrPredicate) {
   EXPECT_EQ(it->second, 1u);
 
   EXPECT_EQ(params.vr_score_field_name_, "my_dist");
+}
+
+// A `$name` score alias whose value is `__key` is rejected, with the error
+// #1806 gives the literal `AS __key` (#1775); until #1806 merges, the literal
+// form still aborts. Before, seeding the columns aborted.
+TEST_F(ParseCommandRegistrationTest, ParamScoreAliasNamedKeyIsRejected) {
+  auto schema = MakeSchemaWithVec("vec");
+  AggregateParameters params(0);
+  params.index_schema = schema;
+  params.parse_vars.query_string = "*=>[KNN 3 @vec $blob AS $a]";
+  std::string blob = MakeBlob3();
+  params.parse_vars.params["blob"] = {1, absl::string_view(blob)};
+  params.parse_vars.params["a"] = {1, "__key"};
+  EXPECT_EQ(RunParseCommandStatus(params).message(),
+            "Score name `__key` attempts to redefine the reserved `__key` "
+            "field");
+}
+
+// The `$name` alias is looked up only once every PARAMS clause is read, so a
+// bad clause that stops the pre-parse ahead of PARAMS is what is reported.
+TEST_F(ParseCommandRegistrationTest, ParamScoreAliasWaitsForBadClause) {
+  auto schema = MakeSchemaWithVec("vec");
+  std::string blob = MakeBlob3();
+  struct {
+    absl::string_view args;
+    absl::string_view error;
+  } test_cases[] = {
+      {"FOO PARAMS 2 al d", "Unexpected argument `FOO`"},
+      {"TIMEOUT PARAMS 2 al d",
+       "Error parsing value for the parameter `TIMEOUT` - `PARAMS` is not a "
+       "valid numeric value"},
+      {"",
+       "Error parsing vector similarity parameters: Parameter al not "
+       "found."},
+  };
+  for (auto &tc : test_cases) {
+    AggregateParameters params(0);
+    params.index_schema = schema;
+    params.parse_vars.query_string = "*=>[KNN 3 @vec $blob AS $al]";
+    params.parse_vars.params["blob"] = {1, absl::string_view(blob)};
+    EXPECT_EQ(RunParseCommandStatus(params, tc.args).message(), tc.error)
+        << tc.args;
+  }
 }
 
 // Non-vector query with two VR predicates: rejected in the single-VR model.

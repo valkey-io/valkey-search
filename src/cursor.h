@@ -39,6 +39,8 @@ struct CursorOptions {
 absl::StatusOr<int64_t> ParseCursorCount(vmsdk::ArgsIterator &itr);
 // Parses the optional COUNT and MAXIDLE clauses that follow WITHCURSOR.
 absl::StatusOr<CursorOptions> ParseCursorOptions(vmsdk::ArgsIterator &itr);
+// Steps over the arguments ParseCursorOptions reads.
+absl::Status SkipCursorOptions(vmsdk::ArgsIterator &itr);
 
 //
 // The saved output of a query (FT.AGGREGATE / FT.SEARCH ... WITHCURSOR) that

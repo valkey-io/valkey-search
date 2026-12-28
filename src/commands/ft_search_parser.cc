@@ -86,6 +86,7 @@ std::unique_ptr<vmsdk::ParamParser<SearchCommand>> ConstructLimitParser() {
 std::unique_ptr<vmsdk::ParamParser<SearchCommand>> ConstructParamsParser() {
   return std::make_unique<vmsdk::ParamParser<SearchCommand>>(
       [](SearchCommand &parameters, vmsdk::ArgsIterator &itr) -> absl::Status {
+        VMSDK_RETURN_IF_ERROR(query::CheckParamsNotRepeated(parameters));
         unsigned count{0};
         VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, count));
         if (count & 1) {
@@ -214,42 +215,83 @@ std::unique_ptr<vmsdk::ParamParser<SearchCommand>> ConstructInkeysParser() {
       });
 }
 
+// Mirrors ConstructSortByParser.
+absl::Status SkipSortBy(vmsdk::ArgsIterator &itr) {
+  VMSDK_RETURN_IF_ERROR(vmsdk::SkipArgs(itr, 1));
+  if (!itr.PopIfNextIgnoreCase("ASC")) {
+    itr.PopIfNextIgnoreCase("DESC");
+  }
+  return absl::OkStatus();
+}
+
+// Mirrors ConstructReturnParser, which counts each `AS <name>` in <count>.
+absl::Status SkipReturn(vmsdk::ArgsIterator &itr) {
+  uint32_t cnt{0};
+  VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, cnt));
+  for (uint32_t i = 0; i < cnt; ++i) {
+    VMSDK_RETURN_IF_ERROR(vmsdk::SkipArgs(itr, 1));
+    if (itr.PopIfNextIgnoreCase(query::kAsParam)) {
+      VMSDK_RETURN_IF_ERROR(vmsdk::SkipArgs(itr, 1));
+      i += 2;
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 vmsdk::KeyValueParser<SearchCommand> CreateSearchParser() {
   vmsdk::KeyValueParser<SearchCommand> parser;
   parser.AddParamParser(query::kDialectParam,
-                        GENERATE_VALUE_PARSER(SearchCommand, dialect));
+                        GENERATE_VALUE_PARSER(SearchCommand, dialect),
+                        vmsdk::SkipArgs(1));
   parser.AddParamParser(query::kLocalOnly,
-                        GENERATE_FLAG_PARSER(SearchCommand, local_only));
+                        GENERATE_FLAG_PARSER(SearchCommand, local_only),
+                        vmsdk::SkipArgs(0));
   parser.AddParamParser(
       query::kAllShards,
-      GENERATE_NEGATIVE_FLAG_PARSER(SearchCommand, enable_partial_results));
+      GENERATE_NEGATIVE_FLAG_PARSER(SearchCommand, enable_partial_results),
+      vmsdk::SkipArgs(0));
   parser.AddParamParser(
       query::kSomeShards,
-      GENERATE_FLAG_PARSER(SearchCommand, enable_partial_results));
-  parser.AddParamParser(
-      query::kConsistent,
-      GENERATE_FLAG_PARSER(SearchCommand, enable_consistency));
+      GENERATE_FLAG_PARSER(SearchCommand, enable_partial_results),
+      vmsdk::SkipArgs(0));
+  parser.AddParamParser(query::kConsistent,
+                        GENERATE_FLAG_PARSER(SearchCommand, enable_consistency),
+                        vmsdk::SkipArgs(0));
   parser.AddParamParser(
       query::kInconsistent,
-      GENERATE_NEGATIVE_FLAG_PARSER(SearchCommand, enable_consistency));
+      GENERATE_NEGATIVE_FLAG_PARSER(SearchCommand, enable_consistency),
+      vmsdk::SkipArgs(0));
   parser.AddParamParser(query::kTimeoutParam,
-                        GENERATE_VALUE_PARSER(SearchCommand, timeout_ms));
-  parser.AddParamParser(query::kLimitParam, ConstructLimitParser());
+                        GENERATE_VALUE_PARSER(SearchCommand, timeout_ms),
+                        vmsdk::SkipArgs(1));
+  parser.AddParamParser(query::kLimitParam, ConstructLimitParser(),
+                        vmsdk::SkipArgs(2));
   parser.AddParamParser(query::kNoContentParam,
-                        GENERATE_FLAG_PARSER(SearchCommand, no_content));
+                        GENERATE_FLAG_PARSER(SearchCommand, no_content),
+                        vmsdk::SkipArgs(0));
   parser.AddParamParser(query::kWithSortKeysParam,
-                        GENERATE_FLAG_PARSER(SearchCommand, with_sort_keys));
+                        GENERATE_FLAG_PARSER(SearchCommand, with_sort_keys),
+                        vmsdk::SkipArgs(0));
   parser.AddParamParser(query::kWithScoresParam,
-                        GENERATE_FLAG_PARSER(SearchCommand, with_scores));
-  parser.AddParamParser(query::kReturnParam, ConstructReturnParser());
-  parser.AddParamParser(query::kSortByParam, ConstructSortByParser());
-  parser.AddParamParser(query::kParamsParam, ConstructParamsParser());
+                        GENERATE_FLAG_PARSER(SearchCommand, with_scores),
+                        vmsdk::SkipArgs(0));
+  parser.AddParamParser(query::kReturnParam, ConstructReturnParser(),
+                        SkipReturn);
+  parser.AddParamParser(query::kSortByParam, ConstructSortByParser(),
+                        SkipSortBy);
+  parser.AddPreParser(query::kParamsParam, ConstructParamsParser(),
+                      vmsdk::SkipCountedArgs);
   parser.AddParamParser(query::kInorder,
-                        GENERATE_FLAG_PARSER(SearchCommand, inorder));
+                        GENERATE_FLAG_PARSER(SearchCommand, inorder),
+                        vmsdk::SkipArgs(0));
   parser.AddParamParser(query::kVerbatim,
-                        GENERATE_FLAG_PARSER(SearchCommand, verbatim));
+                        GENERATE_FLAG_PARSER(SearchCommand, verbatim),
+                        vmsdk::SkipArgs(0));
   parser.AddParamParser(query::kSlop,
-                        GENERATE_VALUE_PARSER(SearchCommand, slop));
+                        GENERATE_VALUE_PARSER(SearchCommand, slop),
+                        vmsdk::SkipArgs(1));
   // Not GENERATE_ENUM_PARSER: the token goes through the shared
   // indexes::scoring::ParseScorerType so FT.SEARCH and FT.HYBRID accept and
   // reject exactly the same scorer names. The value-parse step, and so the
@@ -263,16 +305,17 @@ vmsdk::KeyValueParser<SearchCommand> CreateSearchParser() {
             VMSDK_ASSIGN_OR_RETURN(value.scorer,
                                    indexes::scoring::ParseScorerType(str));
             return absl::OkStatus();
-          }));
-  parser.AddParamParser(kWithCursorParam, ConstructWithCursorParser());
-  parser.AddParamParser(query::kInkeysParam, ConstructInkeysParser());
+          }),
+      vmsdk::SkipArgs(1));
+  parser.AddParamParser(kWithCursorParam, ConstructWithCursorParser(),
+                        SkipCursorOptions);
+  parser.AddParamParser(query::kInkeysParam, ConstructInkeysParser(),
+                        vmsdk::SkipCountedArgs);
 
   return parser;
 }
 
 static vmsdk::KeyValueParser<SearchCommand> SearchParser = CreateSearchParser();
-
-}  // namespace
 
 absl::Status SearchCommand::PostParseQueryString() {
   VMSDK_RETURN_IF_ERROR(query::SearchParameters::PostParseQueryString());
@@ -374,8 +417,12 @@ absl::Status VerifyQueryString(query::SearchParameters &parameters) {
   return absl::OkStatus();
 }
 
+void SearchCommand::PreParseCommand(vmsdk::ArgsIterator itr) {
+  pre_parsed_ = SearchParser.PreParse(*this, itr);
+}
+
 absl::Status SearchCommand::ParseCommand(vmsdk::ArgsIterator &itr) {
-  VMSDK_RETURN_IF_ERROR(SearchParser.Parse(*this, itr));
+  VMSDK_RETURN_IF_ERROR(SearchParser.Parse(*this, itr, true, pre_parsed_));
   if (itr.DistanceEnd() > 0) {
     return absl::InvalidArgumentError(
         absl::StrCat("Unexpected parameter at position ", (itr.Position() + 1),

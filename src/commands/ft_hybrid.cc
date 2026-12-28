@@ -713,6 +713,13 @@ void FreeMulti([[maybe_unused]] ValkeyModuleCtx *ctx, void *privdata) {
 
 namespace query {
 
+void MultiSearchParameters::PreParse(
+    [[maybe_unused]] MultiSearchParameters &cmd,
+    [[maybe_unused]] vmsdk::ArgsIterator itr) {
+  // SEARCH, VSIM and COMBINE do not read PARAMS while they parse, so
+  // ParseFtHybridCommand pre-parses the aggregate suffix once it has read them.
+}
+
 absl::Status MultiSearchParameters::ParseAfterIndex(MultiSearchParameters &cmd,
                                                     vmsdk::ArgsIterator &itr) {
   // FT.HYBRID is new in 1.3.0, so it emulates at least 1.3.0.

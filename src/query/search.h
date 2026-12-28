@@ -372,6 +372,8 @@ struct SearchParameters {
     mutable absl::flat_hash_map<absl::string_view,
                                 std::pair<int, absl::string_view>>
         params;
+    // Whether a PARAMS clause has been read, `PARAMS 0` included.
+    bool params_clause_read{false};
     void ClearAtEndOfParse() {
       query_string = absl::string_view();
       filter_expression = absl::string_view();
@@ -381,6 +383,7 @@ struct SearchParameters {
       ef_string = absl::string_view();
       hybrid_policy_string = absl::string_view();
       params.clear();
+      params_clause_read = false;
     }
   } parse_vars;
   // Set for a VSIM arm carrying a FILTER: the filter decides which documents
@@ -550,6 +553,14 @@ const VectorRangePredicate *GetVectorRangePredicate(
 // suppresses the field wherever emission is gated on a non-empty name. Also
 // returns "" when the query has no VR predicate.
 std::string GetVrScoreFieldName(const SearchParameters &parameters);
+
+// Returns `source`, or the value of the parameter it names as `$name`.
+absl::StatusOr<absl::string_view> SubstituteParam(SearchParameters &parameters,
+                                                  absl::string_view source);
+
+// Redis takes one PARAMS clause. Called as each PARAMS clause is read; returns
+// the error for a second one.
+absl::Status CheckParamsNotRepeated(SearchParameters &parameters);
 
 // The name to re-file an older shard's SORTBY values under, or nullopt. A whole
 // hash, or a RETURN of the sort field, already has the field, and an

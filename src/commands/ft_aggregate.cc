@@ -5,7 +5,6 @@
  */
 
 #include <algorithm>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,7 +13,6 @@
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "ft_search_parser.h"
 #include "src/commands/commands.h"
@@ -23,7 +21,6 @@
 #include "src/indexes/index_base.h"
 #include "src/metrics.h"
 #include "src/valkey_search_options.h"
-#include "vmsdk/src/type_conversions.h"
 
 namespace valkey_search {
 namespace aggregate {
@@ -112,120 +109,6 @@ bool LoadAllFetchChangesReply(const AggregateParameters &params) {
     }
   }
   return false;
-}
-
-// Stages resolve `@name` before PARAMS is read, so a `$name` KNN alias is
-// looked up first. Clause arguments are skipped by the arity the stage parser
-// gives them, so a field or expression spelled `PARAMS` is not taken for the
-// clause. Anything that does not fit the grammar ends the scan, and the stage
-// parser reports it.
-std::optional<absl::string_view> FindParam(vmsdk::ArgsIterator itr,
-                                           absl::string_view name) {
-  std::optional<absl::string_view> value;
-  auto pop = [&]() -> std::optional<absl::string_view> {
-    auto word = itr.GetStringView();
-    if (!word.ok()) {
-      return std::nullopt;
-    }
-    itr.Next();
-    return *word;
-  };
-  // Pops a count and checks that many arguments follow. They are left in place.
-  auto pop_count = [&]() -> std::optional<uint32_t> {
-    auto word = pop();
-    if (!word) {
-      return std::nullopt;
-    }
-    auto cnt = vmsdk::To<uint32_t>(*word);
-    if (!cnt.ok() || itr.DistanceEnd() < *cnt) {
-      return std::nullopt;
-    }
-    return *cnt;
-  };
-  while (auto word = pop()) {
-    const std::string clause = absl::AsciiStrToUpper(*word);
-    if (clause == "PARAMS") {
-      auto cnt = pop_count();
-      if (!cnt || *cnt % 2 != 0) {
-        return value;
-      }
-      for (uint32_t i = 0; i < *cnt; i += 2) {
-        auto key = pop();
-        auto param = pop();
-        if (*key == name) {
-          value = *param;
-        }
-      }
-    } else if (clause == "ADDSCORES" || clause == "INORDER" ||
-               clause == "VERBATIM") {
-      // Flags take no arguments.
-    } else if (clause == "DIALECT" || clause == "TIMEOUT" || clause == "SLOP" ||
-               clause == "SCORER" || clause == "FILTER") {
-      if (!pop()) {
-        return value;
-      }
-    } else if (clause == "LIMIT") {
-      if (!pop() || !pop()) {
-        return value;
-      }
-    } else if (clause == "LOAD") {
-      auto count = itr.GetStringView();
-      if (count.ok() && *count == "*") {
-        itr.Next();
-      } else if (auto cnt = pop_count()) {
-        itr.Next(*cnt);
-      } else {
-        return value;
-      }
-    } else if (clause == "APPLY") {
-      if (!pop() || !itr.PopIfNextIgnoreCase(kAsParam) || !pop()) {
-        return value;
-      }
-    } else if (clause == "GROUPBY") {
-      auto cnt = pop_count();
-      if (!cnt) {
-        return value;
-      }
-      itr.Next(*cnt);
-      while (itr.PopIfNextIgnoreCase("REDUCE")) {
-        auto nargs = pop() ? pop_count() : std::nullopt;
-        if (!nargs) {
-          return value;
-        }
-        itr.Next(*nargs);
-        if (itr.PopIfNextIgnoreCase(kAsParam) && !pop()) {
-          return value;
-        }
-      }
-    } else if (clause == "SORTBY") {
-      auto cnt = pop_count();
-      if (!cnt) {
-        return value;
-      }
-      // ASC and DESC count against the number of arguments.
-      for (uint32_t i = 0; i < *cnt; ++i) {
-        if (!pop()) {
-          return value;
-        }
-        if (itr.PopIfNextIgnoreCase("ASC") || itr.PopIfNextIgnoreCase("DESC")) {
-          ++i;
-        }
-      }
-      if (itr.PopIfNextIgnoreCase("MAX") && !pop()) {
-        return value;
-      }
-    } else if (clause == "WITHCURSOR") {
-      while (itr.PopIfNextIgnoreCase("COUNT") ||
-             itr.PopIfNextIgnoreCase("MAXIDLE")) {
-        if (!pop()) {
-          return value;
-        }
-      }
-    } else {
-      return value;
-    }
-  }
-  return value;
 }
 
 }  // namespace
@@ -377,17 +260,36 @@ absl::Status ManipulateReturnsClause(AggregateParameters &params) {
   return absl::OkStatus();
 }
 
+void AggregateParameters::PreParseCommand(vmsdk::ArgsIterator itr) {
+  pre_parsed_ = AggregateParser().PreParse(*this, itr);
+}
+
 absl::Status AggregateParameters::ParseCommand(vmsdk::ArgsIterator &itr) {
-  static vmsdk::KeyValueParser<AggregateParameters> parser =
-      CreateAggregateParser();
   RealIndexInterface real_index_interface(index_schema);
   parse_vars_.index_interface_ = &real_index_interface;
 
-  VMSDK_RETURN_IF_ERROR(PreParseQueryString());
-  if (absl::StartsWith(parse_vars.score_as_string, "$")) {
-    if (auto value = FindParam(itr, parse_vars.score_as_string.substr(1))) {
-      score_as = vmsdk::MakeUniqueValkeyString(*value);
+  // Redis reads PARAMS before the query string. Parse reports a bad PARAMS
+  // after any bad clause ahead of it. Redis does so for malformed clause
+  // arguments, but a stage that fails on its meaning (an unknown field) loses
+  // to a bad PARAMS there.
+  if (auto status = PreParseQueryString(); !status.ok()) {
+    VMSDK_RETURN_IF_ERROR(pre_parsed_.status);
+    return status;
+  }
+  // PreParseCommand has read PARAMS, so a `$name` score alias is named before
+  // the stages look the score column up. If it stopped short of the end,
+  // Parse reports why.
+  if (pre_parsed_.complete &&
+      absl::StartsWith(parse_vars.score_as_string, "$")) {
+    VMSDK_ASSIGN_OR_RETURN(
+        auto alias, query::SubstituteParam(*this, parse_vars.score_as_string),
+        _.SetPrepend() << "Error parsing vector similarity parameters: ");
+    if (alias == "__key") {
+      return absl::InvalidArgumentError(
+          "Score name `__key` attempts to redefine the reserved `__key` "
+          "field");
     }
+    score_as = vmsdk::MakeUniqueValkeyString(alias);
   }
   // Resolve the single VR predicate's distance field name (if any).
   if (has_vector_range) {
@@ -415,7 +317,7 @@ absl::Status AggregateParameters::ParseCommand(vmsdk::ArgsIterator &itr) {
                            indexes::IndexerType::kNone,
                            expr::Expression::Type::kNumber) == kScoreColumn);
 
-  VMSDK_RETURN_IF_ERROR(parser.Parse(*this, itr, true));
+  VMSDK_RETURN_IF_ERROR(AggregateParser().Parse(*this, itr, true, pre_parsed_));
   if (itr.DistanceEnd() > 0) {
     return absl::InvalidArgumentError(
         absl::StrCat("Unexpected parameter at position ", (itr.Position() + 1),

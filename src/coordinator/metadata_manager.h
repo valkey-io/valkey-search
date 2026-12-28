@@ -91,10 +91,10 @@ class MetadataManager {
 
   // ComputeMinVersion for a write whose update callbacks have run. On failure
   // the write stores nothing, and the rebuild callbacks put each type's state
-  // back to the stored entries; a type without one (the index type) keeps
-  // what its update callback did.
+  // back to the stored entries; for a written type without one (the index
+  // type), its update callback is run again with the stored entry.
   absl::StatusOr<vmsdk::ValkeyVersion> FloorAfterCallbacks(
-      absl::string_view type_name, absl::string_view id,
+      absl::string_view type_name, const ObjName &obj_name,
       const GlobalMetadataEntry &new_entry);
 
   absl::Status TriggerCallbacks(absl::string_view type_name,

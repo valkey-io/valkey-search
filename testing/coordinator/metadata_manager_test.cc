@@ -844,6 +844,56 @@ TEST_F(EntryOperationTest, FloorFailureRebuildsTypeState) {
   EXPECT_EQ(state, before);
 }
 
+// A type without a rebuild callback (the index type) gets its update callback
+// again with the stored entry, or a tombstone if there is none.
+TEST_F(EntryOperationTest, FloorFailureUndoesUpdateWithoutRebuild) {
+  bool fail = false;
+  absl::flat_hash_map<std::string, std::string> state;
+  const absl::flat_hash_map<std::string, std::string> before = {
+      {ObjName(0, "a").Encode(), "x"}};
+  test_metadata_manager_->RegisterType(
+      "stateful",
+      [](const google::protobuf::Any&) -> absl::StatusOr<uint64_t> {
+        return 1;
+      },
+      [&state](const ObjName& obj_name, const google::protobuf::Any* content,
+               uint64_t, uint32_t) {
+        if (content == nullptr) {
+          state.erase(obj_name.Encode());
+        } else {
+          state[obj_name.Encode()] = content->value();
+        }
+        return absl::OkStatus();
+      },
+      // Like the index type's, the floor reads the state the update callback
+      // left, so it fails only once that callback has run.
+      [&fail, &state, &before](const google::protobuf::Any&)
+          -> absl::StatusOr<vmsdk::ValkeyVersion> {
+        if (fail && state != before) {
+          return absl::InternalError("no floor");
+        }
+        return vmsdk::ValkeyVersion(0);
+      },
+      [](absl::string_view, const google::protobuf::Any&) {
+        return absl::OkStatus();
+      },
+      vmsdk::ValkeyVersion{0, 0, 1});
+  EXPECT_CALL(*kMockValkeyModule, SendClusterMessage)
+      .WillRepeatedly(testing::Return(VALKEYMODULE_OK));
+  auto& manager = *test_metadata_manager_;
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("stateful", ObjName(0, "a"), FakeContent("x")));
+  ASSERT_EQ(state, before);
+
+  fail = true;
+  EXPECT_FALSE(
+      manager.CreateEntry("stateful", ObjName(0, "a"), FakeContent("y")).ok());
+  EXPECT_EQ(state, before);
+  EXPECT_FALSE(
+      manager.CreateEntry("stateful", ObjName(0, "b"), FakeContent("x")).ok());
+  EXPECT_EQ(state, before);
+}
+
 struct MetadataManagerReconciliationTestParam {
   std::string test_name;
   std::string existing_metadata_pbtxt;

@@ -297,7 +297,7 @@ absl::StatusOr<IndexFingerprintVersion> MetadataManager::CreateEntry(
   // After the callbacks, whose state a type's floor may read; before the
   // entry is stored, so a failure stores nothing.
   VMSDK_ASSIGN_OR_RETURN(auto top_level_min_version,
-                         FloorAfterCallbacks(type_name, encoded_id, new_entry));
+                         FloorAfterCallbacks(type_name, obj_name, new_entry));
 
   auto insert_result = metadata.mutable_type_namespace_map()->insert(
       {std::string(type_name), GlobalMetadataEntryMap()});
@@ -1073,11 +1073,33 @@ absl::Status MetadataManager::ShowMetadata(
 }
 
 absl::StatusOr<vmsdk::ValkeyVersion> MetadataManager::FloorAfterCallbacks(
-    absl::string_view type_name, absl::string_view id,
+    absl::string_view type_name, const ObjName &obj_name,
     const GlobalMetadataEntry &new_entry) {
+  auto id = obj_name.Encode();
   auto floor = ComputeMinVersion(type_name, id, &new_entry);
-  if (!floor.ok()) {
-    RunRebuildCallbacks();
+  if (floor.ok()) {
+    return floor;
+  }
+  RunRebuildCallbacks();
+  auto rt_it = registered_types_.Get().find(type_name);
+  if (rt_it != registered_types_.Get().end() &&
+      !rt_it->second.rebuild_callback) {
+    // Undo the update callback: replay the stored entry, or a tombstone if
+    // there is none.
+    GlobalMetadataEntry stored;
+    auto &namespace_map = metadata_.Get().type_namespace_map();
+    if (auto it = namespace_map.find(type_name); it != namespace_map.end()) {
+      if (auto inner_it = it->second.entries().find(id);
+          inner_it != it->second.entries().end()) {
+        stored = inner_it->second;
+      }
+    }
+    auto undo_status = TriggerCallbacks(type_name, obj_name, stored);
+    if (!undo_status.ok()) {
+      VMSDK_LOG(WARNING, detached_ctx_.get())
+          << "Failed to undo the update of " << type_name << " " << obj_name
+          << " after its floor failed: " << undo_status;
+    }
   }
   return floor;
 }

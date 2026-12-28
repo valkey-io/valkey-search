@@ -23,6 +23,7 @@
 #include "ft_create_parser.h"
 #include "ft_search_parser.h"
 #include "src/indexes/scoring/scorer.h"
+#include "src/indexes/vector_hnsw_algorithm.h"
 #include "src/query/search.h"
 #include "src/valkey_search_options.h"
 #include "vmsdk/src/command_parser.h"

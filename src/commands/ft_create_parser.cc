@@ -29,6 +29,8 @@
 #include "src/indexes/index_base.h"
 #include "src/indexes/text/language.h"
 #include "src/indexes/text/language_registry.h"
+#include "src/indexes/vector_algorithm.h"
+#include "src/indexes/vector_algorithm_registry.h"
 #include "src/indexes/vector_base.h"
 #include "src/valkey_search_options.h"
 #include "vmsdk/src/command_parser.h"
@@ -41,14 +43,6 @@
 namespace valkey_search {
 namespace {
 
-constexpr absl::string_view kInitialCapParam{"INITIAL_CAP"};
-constexpr absl::string_view kBlockSizeParam{"BLOCK_SIZE"};
-constexpr absl::string_view kMParam{"M"};
-constexpr absl::string_view kEfConstructionParam{"EF_CONSTRUCTION"};
-constexpr absl::string_view kEfRuntimeParam{"EF_RUNTIME"};
-constexpr absl::string_view kDimensionsParam{"DIM"};
-constexpr absl::string_view kDistanceMetricParam{"DISTANCE_METRIC"};
-constexpr absl::string_view kDataTypeParam{"TYPE"};
 constexpr absl::string_view kPrefixParam{"PREFIX"};
 constexpr absl::string_view kFilterParam{"FILTER"};
 constexpr absl::string_view kLanguageParam{"LANGUAGE"};
@@ -67,17 +61,10 @@ constexpr absl::string_view kSortableParam{"SORTABLE"};
 constexpr absl::string_view kUnfParam{"UNF"};
 constexpr absl::string_view kQueryTimeoutParam{"QUERY_TIMEOUT"};
 constexpr size_t kDefaultAttributesCountLimit{1000};
-constexpr int kDefaultDimensionsCountLimit{32768};
 constexpr int kDefaultPrefixesCountLimit{8};
 constexpr int kDefaultTagFieldLenLimit{256};
 constexpr int kDefaultNumericFieldLenLimit{128};
 constexpr size_t kMaxAttributesCount{10000};
-constexpr int kMaxDimensionsCount{64000};
-constexpr int kMaxInitialCap{10000000};
-constexpr int kMaxBlockSize{10000000};
-constexpr int kMaxM{2000000};
-constexpr int kMaxEfConstruction{1000000};
-constexpr int kMaxEfRuntime{1000000};
 constexpr int kMaxPrefixesCount{16};
 constexpr int kMaxTagFieldLen{10000};
 constexpr int kMaxNumericFieldLen{256};
@@ -92,11 +79,6 @@ constexpr absl::string_view kMaxNumericFieldLenConfig{
     "max-numeric-field-length"};
 constexpr absl::string_view kMaxAttributesConfig{"max-attributes"};
 constexpr absl::string_view kMaxVectorAttributesConfig{"max-vector-attributes"};
-constexpr absl::string_view kMaxDimensionsConfig{"max-vector-dimensions"};
-constexpr absl::string_view kMaxMConfig{"max-vector-m"};
-constexpr absl::string_view kMaxEfConstructionConfig{
-    "max-vector-ef-construction"};
-constexpr absl::string_view kMaxEfRuntimeConfig{"max-vector-ef-runtime"};
 constexpr absl::string_view kDefaultTimeoutMs{"default-timeout-ms"};
 
 // FullText variables
@@ -167,49 +149,6 @@ static auto max_vector_attributes =
                                  kMaxAttributesCount)           // max size
         .WithValidationCallback(
             CHECK_RANGE(1, kMaxAttributesCount, kMaxVectorAttributesConfig))
-        .Build();
-
-/// Register the "--max-dimensions" flag. Controls the max dimensions for vector
-/// indices.
-static auto max_dimensions =
-    vmsdk::config::NumberBuilder(kMaxDimensionsConfig,          // name
-                                 kDefaultDimensionsCountLimit,  // default size
-                                 1,                             // min size
-                                 kMaxDimensionsCount)           // max size
-        .WithValidationCallback(
-            CHECK_RANGE(1, kMaxDimensionsCount, kMaxDimensionsConfig))
-        .Build();
-
-/// Register the "--max-m" flag. Controls the max M parameter for HNSW
-/// algorithm.
-static auto max_m =
-    vmsdk::config::NumberBuilder(kMaxMConfig,  // name
-                                 kMaxM,        // default size
-                                 2,            // min size
-                                 kMaxM)        // max size
-        .WithValidationCallback(CHECK_RANGE(1, kMaxM, kMaxMConfig))
-        .Build();
-
-/// Register the "--max-ef-construction" flag. Controls the max EF construction
-/// parameter for HNSW algorithm.
-static auto max_ef_construction =
-    vmsdk::config::NumberBuilder(kMaxEfConstructionConfig,  // name
-                                 kMaxEfConstruction,        // default size
-                                 1,                         // min size
-                                 kMaxEfConstruction)        // max size
-        .WithValidationCallback(
-            CHECK_RANGE(1, kMaxEfConstruction, kMaxEfConstructionConfig))
-        .Build();
-
-/// Register the "--max-ef-runtime" flag. Controls the max EF runtime parameter
-/// for HNSW algorithm.
-static auto max_ef_runtime =
-    vmsdk::config::NumberBuilder(kMaxEfRuntimeConfig,  // name
-                                 kMaxEfRuntime,        // default size
-                                 1,                    // min size
-                                 kMaxEfRuntime)        // max size
-        .WithValidationCallback(
-            CHECK_RANGE(1, kMaxEfRuntime, kMaxEfRuntimeConfig))
         .Build();
 
 /// Register the "--default-timeout-ms" flag. Controls the default timeout
@@ -380,49 +319,13 @@ absl::Status ParseQueryTimeout(vmsdk::ArgsIterator &itr,
   return absl::OkStatus();
 }
 
-vmsdk::KeyValueParser<HNSWParameters> CreateHNSWParser() {
-  vmsdk::KeyValueParser<HNSWParameters> parser;
-  parser.AddParamParser(kDimensionsParam,
-                        GENERATE_VALUE_PARSER(HNSWParameters, dimensions));
-  parser.AddParamParser(kDataTypeParam,
-                        GENERATE_ENUM_PARSER(HNSWParameters, vector_data_type,
-                                             *indexes::kVectorDataTypeByStr));
-  parser.AddParamParser(kDistanceMetricParam,
-                        GENERATE_ENUM_PARSER(HNSWParameters, distance_metric,
-                                             *indexes::kDistanceMetricByStr));
-  parser.AddParamParser(kInitialCapParam,
-                        GENERATE_VALUE_PARSER(HNSWParameters, initial_cap));
-  parser.AddParamParser(kMParam, GENERATE_VALUE_PARSER(HNSWParameters, m));
-  parser.AddParamParser(kEfConstructionParam,
-                        GENERATE_VALUE_PARSER(HNSWParameters, ef_construction));
-  parser.AddParamParser(kEfRuntimeParam,
-                        GENERATE_VALUE_PARSER(HNSWParameters, ef_runtime));
-  return parser;
-}
-vmsdk::KeyValueParser<FlatParameters> CreateFlatParamParser() {
-  vmsdk::KeyValueParser<FlatParameters> parser;
-  parser.AddParamParser(kDimensionsParam,
-                        GENERATE_VALUE_PARSER(FlatParameters, dimensions));
-  parser.AddParamParser(kDataTypeParam,
-                        GENERATE_ENUM_PARSER(FlatParameters, vector_data_type,
-                                             *indexes::kVectorDataTypeByStr));
-  parser.AddParamParser(kDistanceMetricParam,
-                        GENERATE_ENUM_PARSER(FlatParameters, distance_metric,
-                                             *indexes::kDistanceMetricByStr));
-  parser.AddParamParser(kInitialCapParam,
-                        GENERATE_VALUE_PARSER(FlatParameters, initial_cap));
-  parser.AddParamParser(kBlockSizeParam,
-                        GENERATE_VALUE_PARSER(FlatParameters, block_size));
-  return parser;
-}
 absl::Status ParseVector(vmsdk::ArgsIterator &itr,
                          data_model::Index &index_proto) {
   absl::string_view algo_str;
   VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, algo_str));
-  data_model::VectorIndex::AlgorithmCase algo{
-      data_model::VectorIndex::ALGORITHM_NOT_SET};
-  VMSDK_ASSIGN_OR_RETURN(algo,
-                         vmsdk::ToEnum(algo_str, *indexes::kVectorAlgoByStr));
+  VMSDK_ASSIGN_OR_RETURN(
+      const indexes::VectorAlgorithm *algorithm,
+      indexes::VectorAlgorithmRegistry::Instance().Find(algo_str));
   uint32_t params_num;
   VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, params_num));
   if (params_num > static_cast<uint32_t>(itr.DistanceEnd() + 1)) {
@@ -432,19 +335,9 @@ absl::Status ParseVector(vmsdk::ArgsIterator &itr,
                      itr.DistanceEnd(), " parameters."));
   }
   VMSDK_ASSIGN_OR_RETURN(auto vector_itr, itr.SubIterator(params_num));
-  if (algo == data_model::VectorIndex::kHnswAlgorithm) {
-    static auto parser = CreateHNSWParser();
-    HNSWParameters parameters;
-    VMSDK_RETURN_IF_ERROR(parser.Parse(parameters, vector_itr));
-    VMSDK_RETURN_IF_ERROR(parameters.Verify());
-    index_proto.set_allocated_vector_index(parameters.ToProto().release());
-  } else {
-    static auto parser = CreateFlatParamParser();
-    FlatParameters parameters;
-    VMSDK_RETURN_IF_ERROR(parser.Parse(parameters, vector_itr));
-    VMSDK_RETURN_IF_ERROR(parameters.Verify());
-    index_proto.set_allocated_vector_index(parameters.ToProto().release());
-  }
+  VMSDK_ASSIGN_OR_RETURN(auto vector_index_proto,
+                         algorithm->ParseParameters(vector_itr));
+  index_proto.set_allocated_vector_index(vector_index_proto.release());
   itr.Next(params_num);
   return absl::OkStatus();
 }
@@ -879,88 +772,6 @@ absl::StatusOr<data_model::IndexSchema> ParseFTCreateArgs(
   }
   return index_schema_proto;
 }
-std::unique_ptr<data_model::VectorIndex> FTCreateVectorParameters::ToProto()
-    const {
-  auto vector_index_proto = std::make_unique<data_model::VectorIndex>();
-  vector_index_proto->set_dimension_count(dimensions.value());
-  vector_index_proto->set_distance_metric(distance_metric);
-  vector_index_proto->set_vector_data_type(vector_data_type);
-  vector_index_proto->set_initial_cap(initial_cap);
-  return vector_index_proto;
-}
-absl::Status FTCreateVectorParameters::Verify() const {
-  if (!dimensions) {
-    return absl::InvalidArgumentError("Missing dimensions parameter.");
-  }
-  const auto max_dimensions_value = options::GetMaxDimensions().GetValue();
-  VMSDK_RETURN_IF_ERROR(
-      vmsdk::VerifyRange(dimensions.value(), 1, max_dimensions_value))
-      << "The dimensions value must be a positive integer greater than 0 and "
-         "less than or equal to "
-      << max_dimensions_value << ".";
-
-  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(initial_cap, 1, kMaxInitialCap))
-      << kInitialCapParam
-      << " must be a positive integer greater than 0 and cannot exceed "
-      << kMaxInitialCap << ".";
-  FTCreateVectorParameters default_values;
-  if (vector_data_type == default_values.vector_data_type) {
-    return absl::InvalidArgumentError("Missing vector TYPE parameter.");
-  }
-  if (distance_metric == default_values.distance_metric) {
-    return absl::InvalidArgumentError("Missing DISTANCE_METRIC parameter.");
-  }
-  return absl::OkStatus();
-}
-std::unique_ptr<data_model::VectorIndex> HNSWParameters::ToProto() const {
-  auto vector_index_proto = FTCreateVectorParameters::ToProto();
-  auto hnsw_algorithm_proto = std::make_unique<data_model::HNSWAlgorithm>();
-  hnsw_algorithm_proto->set_m(m);
-  hnsw_algorithm_proto->set_ef_construction(ef_construction);
-  hnsw_algorithm_proto->set_ef_runtime(ef_runtime);
-  vector_index_proto->set_allocated_hnsw_algorithm(
-      hnsw_algorithm_proto.release());
-  return vector_index_proto;
-}
-absl::Status HNSWParameters::Verify() const {
-  VMSDK_RETURN_IF_ERROR(FTCreateVectorParameters::Verify());
-  const auto max_m_value = options::GetMaxM().GetValue();
-  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(m, 2, max_m_value))
-      << kMParam
-      << " must be a positive integer greater than 2 and cannot exceed "
-      << max_m_value << ".";
-
-  const auto max_ef_construction_value =
-      options::GetMaxEfConstruction().GetValue();
-  VMSDK_RETURN_IF_ERROR(
-      vmsdk::VerifyRange(ef_construction, 1, max_ef_construction_value))
-      << kEfConstructionParam
-      << " must be a positive integer greater than 0 and cannot exceed "
-      << max_ef_construction_value << ".";
-  const auto max_ef_runtime_value = options::GetMaxEfRuntime().GetValue();
-  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(ef_runtime, 1, max_ef_runtime_value))
-      << kEfRuntimeParam
-      << " must be a positive integer greater than 0 and cannot exceed "
-      << max_ef_runtime_value << ".";
-  return absl::OkStatus();
-}
-absl::Status FlatParameters::Verify() const {
-  VMSDK_RETURN_IF_ERROR(FTCreateVectorParameters::Verify());
-  VMSDK_RETURN_IF_ERROR(vmsdk::VerifyRange(block_size, 1, kMaxBlockSize))
-      << kBlockSizeParam
-      << " must be a positive integer greater than 0 and cannot exceed "
-      << kMaxBlockSize << ".";
-  return absl::OkStatus();
-}
-std::unique_ptr<data_model::VectorIndex> FlatParameters::ToProto() const {
-  auto vector_index_proto = FTCreateVectorParameters::ToProto();
-  auto flat_algorithm_proto = std::make_unique<data_model::FlatAlgorithm>();
-  flat_algorithm_proto->set_block_size(block_size);
-  vector_index_proto->set_allocated_flat_algorithm(
-      flat_algorithm_proto.release());
-  return vector_index_proto;
-}
-
 namespace options {
 
 vmsdk::config::Number &GetMaxPrefixes() {
@@ -981,22 +792,6 @@ vmsdk::config::Number &GetMaxAttributes() {
 
 vmsdk::config::Number &GetMaxVectorAttributes() {
   return dynamic_cast<vmsdk::config::Number &>(*max_vector_attributes);
-}
-
-vmsdk::config::Number &GetMaxDimensions() {
-  return dynamic_cast<vmsdk::config::Number &>(*max_dimensions);
-}
-
-vmsdk::config::Number &GetMaxM() {
-  return dynamic_cast<vmsdk::config::Number &>(*max_m);
-}
-
-vmsdk::config::Number &GetMaxEfConstruction() {
-  return dynamic_cast<vmsdk::config::Number &>(*max_ef_construction);
-}
-
-vmsdk::config::Number &GetMaxEfRuntime() {
-  return dynamic_cast<vmsdk::config::Number &>(*max_ef_runtime);
 }
 
 vmsdk::config::Number &GetDefaultTimeoutMs() {

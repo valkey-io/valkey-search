@@ -32,6 +32,7 @@
 #include "src/indexes/text.h"
 #include "src/indexes/text/language.h"
 #include "src/indexes/text/unicode_normalizer.h"
+#include "src/indexes/vector_hnsw_algorithm.h"
 #include "src/query/predicate.h"
 #include "src/utils/scanner.h"
 #include "src/valkey_search_options.h"

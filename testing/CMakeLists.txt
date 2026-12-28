@@ -130,6 +130,7 @@ finalize_test_flags(indexes_test)
 # Vector Index Test Suite - dedicated suite for vector index and registry tests
 set(VECTOR_INDEX_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/vector_test.cc
+    ${CMAKE_CURRENT_LIST_DIR}/vector_algorithm_registry_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/vector_registry_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/vector_registry_state_machine_test.cc)
 
@@ -138,6 +139,7 @@ target_include_directories(vector_index_test PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(vector_index_test PRIVATE testing_common_base)
 target_link_libraries(vector_index_test PRIVATE text)
 target_link_libraries(vector_index_test PRIVATE hnswlib_vmsdk)
+target_link_libraries(vector_index_test PRIVATE vector_algorithm_registry)
 finalize_test_flags(vector_index_test)
 
 # 1. Core Test Suite - consolidates core functionality tests

@@ -22,12 +22,23 @@
 #include "src/indexes/index_base.h"
 #include "src/indexes/text/languages/french.h"
 #include "src/indexes/text/languages/german.h"
+#include "src/indexes/vector_algorithm.h"
+#include "src/indexes/vector_flat_algorithm.h"
+#include "src/indexes/vector_hnsw_algorithm.h"
 #include "vmsdk/src/testing_infra/module.h"
 #include "vmsdk/src/testing_infra/utils.h"
 
 namespace valkey_search {
 
 namespace {
+
+using indexes::FlatParameters;
+using indexes::FTCreateVectorParameters;
+using indexes::HNSWParameters;
+using indexes::kDefaultEFConstruction;
+using indexes::kDefaultEFRuntime;
+using indexes::kDefaultInitialCap;
+using indexes::kDefaultM;
 
 using testing::TestParamInfo;
 using testing::ValuesIn;

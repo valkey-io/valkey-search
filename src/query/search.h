@@ -562,6 +562,10 @@ absl::StatusOr<absl::string_view> SubstituteParam(SearchParameters &parameters,
 // the error for a second one.
 absl::Status CheckParamsNotRepeated(SearchParameters &parameters);
 
+// Whether to pre-parse a PARAMS clause. Below 1.3.0 a later one is merged
+// where it is written, so a stage between two PARAMS sees the first's values.
+bool PreParseParamsClause(const SearchParameters &parameters);
+
 // The name to re-file an older shard's SORTBY values under, or nullopt. A whole
 // hash, or a RETURN of the sort field, already has the field, and an
 // alias-named entry there is a real field.

@@ -435,6 +435,19 @@ class TestEmulateRelease1_2(ValkeySearchTestCaseBase):
             lambda: apply("$a + $b", "PARAMS", "2", "a", "1", "PARAMS", "2", "b", "2"),
             "3",
         )
+        # A stage between two PARAMS sees the first one's value.
+        check(
+            "repeated_params_merged",
+            lambda: [
+                (r.get("a"), r.get("b"))
+                for r in agg(
+                    "h", "@tg:{one}", "PARAMS", "2", "x", "first",
+                    "LOAD", "1", "@n", "APPLY", "$x", "AS", "a",
+                    "PARAMS", "2", "x", "second", "APPLY", "$x", "AS", "b",
+                )
+            ],
+            [("first", "second")],
+        )
         # At 1.2.0 nothing on the right of `||` can raise an error (the typed
         # comparisons and string functions that do are 1.3.0 fixes too), so
         # evaluating it changes no reply: only the usage count tells the two

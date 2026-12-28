@@ -423,6 +423,27 @@ TEST_F(PreParseTest, StopsAtShortClause) {
   EXPECT_EQ(itr.Position(), 0);
 }
 
+// A clause ShouldPreParse declines is read by Parse where it is written.
+TEST_F(PreParseTest, ParseReadsDeclinedPreParserInPlace) {
+  KeyValueParser<TestParameters> parser;
+  parser.AddPreParser(
+      kIntParam, GENERATE_VALUE_PARSER(TestParameters, int_param), SkipArgs(1),
+      [](const TestParameters &p) { return p.int_param == 0; });
+  parser.AddParamParser(kStringParam,
+                        GENERATE_VALUE_PARSER(TestParameters, string_param),
+                        SkipArgs(1));
+  TestParameters params;
+  args_ = ToValkeyStringVector("INT_PARAM 5 STRING_PARAM a INT_PARAM 7");
+  ArgsIterator itr{args_.data(), static_cast<int>(args_.size())};
+  ArgsIterator pre_itr = itr;
+  auto pre_parsed = parser.PreParse(params, pre_itr);
+  EXPECT_TRUE(pre_parsed.complete);
+  EXPECT_EQ(params.int_param, 5);
+  VMSDK_EXPECT_OK(parser.Parse(params, itr, true, pre_parsed));
+  EXPECT_EQ(params.int_param, 7);
+  EXPECT_EQ(params.string_param, "a");
+}
+
 // Without a PreParse, Parse reads the pre-parser itself.
 TEST_F(PreParseTest, ParseReadsPreParserNotPreParsed) {
   TestParameters params;

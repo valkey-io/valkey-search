@@ -465,7 +465,9 @@ vmsdk::KeyValueParser<AggregateParameters> CreateAggregateParser() {
   parser.AddParamParser(kLimitParam, ConstructLimitParser(),
                         vmsdk::SkipArgs(2));
   parser.AddPreParser(kParamsParam, ConstructParamsParser(),
-                      vmsdk::SkipCountedArgs);
+                      vmsdk::SkipCountedArgs, [](const AggregateParameters &p) {
+                        return query::PreParseParamsClause(p);
+                      });
   parser.AddParamParser(kSortByParam, ConstructSortByParser(), SkipSortBy);
   parser.AddParamParser(kWithCursorParam, ConstructWithCursorParser(),
                         SkipCursorOptions);

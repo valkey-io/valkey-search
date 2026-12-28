@@ -186,8 +186,9 @@ class TestAggregateHybridDistance(ValkeySearchTestCaseBase):
                 reply, cursor = reply
                 client.execute_command("FT.CURSOR", "DEL", "idx", cursor)
             # Field order within a row is not fixed.
-            return sorted((dict(zip(r[::2], r[1::2])) for r in reply[1:]),
-                          key=lambda row: repr(sorted(row.items())))
+            assert all(len(r) % 2 == 0 for r in reply[1:])
+            return sorted((sorted(zip(r[::2], r[1::2]), key=repr)
+                           for r in reply[1:]), key=repr)
 
         pipelines = [
             ("LOAD", "4", "PARAMS", "2", "alias", "wrong",

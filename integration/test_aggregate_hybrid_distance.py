@@ -185,7 +185,9 @@ class TestAggregateHybridDistance(ValkeySearchTestCaseBase):
                 # Only the first page is comparable: the cursor id differs.
                 reply, cursor = reply
                 client.execute_command("FT.CURSOR", "DEL", "idx", cursor)
-            return sorted(reply[1:], key=repr)
+            # Field order within a row is not fixed.
+            return sorted((dict(zip(r[::2], r[1::2])) for r in reply[1:]),
+                          key=lambda row: repr(sorted(row.items())))
 
         pipelines = [
             ("LOAD", "4", "PARAMS", "2", "alias", "wrong",

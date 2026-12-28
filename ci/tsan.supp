@@ -12,6 +12,11 @@ race:zmalloc_usable
 # jemalloc internal try-lock pattern
 race:malloc_mutex_trylock_final
 
+# jemalloc maps fresh pages on one thread (TSAN counts the mmap as a write) and
+# another thread locks a jemalloc mutex in them; jemalloc's own
+# synchronization between the two is invisible to TSAN.
+race:malloc_mutex_lock_final
+
 # Valkey core race: serverCron (main thread) reads from the global 'server'
 # struct while the bio_rdb_save background thread writes to it during
 # replica RDB transfer (replicaReceiveRDBFromPrimaryToDisk).

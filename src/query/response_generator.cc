@@ -143,23 +143,8 @@ class PredicateEvaluator : public query::Evaluator {
     // Judges the vector as fetched into records_ (like the tag/numeric checks
     // above), not via the index: this runs post-lock on the main thread, so
     // the lock-free index accessors would race writer threads.
-    auto it = records_.find(predicate.GetIdentifier());
-    if (it == records_.end()) {
-      return EvaluationResult(false);
-    }
-    ValkeyModuleString *record = it->second.value.get();
-    // A JSON vector is fetched as text; convert it the way ingestion does.
-    vmsdk::UniqueValkeyString converted;
-    if (index_schema_.GetAttributeDataType().AttributesProvidedAsString()) {
-      converted = vector_index->NormalizeStringAttribute(
-          vmsdk::RetainUniqueValkeyString(record));
-      if (!converted) {
-        return EvaluationResult(false);
-      }
-      record = converted.get();
-    }
     auto distance = vector_index->RecomputeRangeDistance(
-        vmsdk::ToStringView(record), query_vector);
+        index_schema_.GetAttributeDataType(), records_, query_vector);
     if (!distance.ok() ||
         *distance > static_cast<float>(predicate.GetRadius())) {
       return EvaluationResult(false);
@@ -427,28 +412,29 @@ void FileSortByContent(RecordsMap &content, SortByContent sortby_content) {
                                             std::move(sortby_content.value)));
 }
 
-// The vector bytes this document holds now, or nullopt if they cannot be read.
+// The distance from the query to the vector this document holds now, or an
+// error if it holds no usable one.
 //
-// The content already fetched for the reply usually carries them, but a RETURN
-// clause that did not ask for the vector field leaves them out. Reading them
+// The content already fetched for the reply usually carries the vector, but a
+// RETURN clause that did not ask for the vector field leaves it out. Reading it
 // again for that case costs one key open, and only for a document that was
 // actually mutated -- asking for the vector up front would pull a full vector
 // per row through every KNN reply that names its columns.
-std::optional<absl::string_view> CurrentVectorBytes(
+absl::StatusOr<float> RecomputeCurrentDistance(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     const query::SearchParameters &parameters, absl::string_view key,
     const std::string &vector_identifier, const RecordsMap &fetched,
-    RecordsMap &scratch) {
-  auto itr = fetched.find(vector_identifier);
-  if (itr != fetched.end()) {
-    return vmsdk::ToStringView(itr->second.value.get());
+    const indexes::VectorBase &vector_index) {
+  if (fetched.contains(vector_identifier)) {
+    return vector_index.RecomputeDistance(attribute_data_type, fetched,
+                                          parameters.query);
   }
   vmsdk::ValkeySelectDbGuard select_db_guard(ctx, parameters.db_num);
   auto key_str = vmsdk::MakeUniqueValkeyString(key);
   auto key_obj = vmsdk::MakeUniqueValkeyOpenKey(
       ctx, key_str.get(), VALKEYMODULE_OPEN_KEY_NOEXPIRE | VALKEYMODULE_READ);
   if (!key_obj) {
-    return std::nullopt;
+    return absl::NotFoundError("Key not found");
   }
   // Inserted rather than brace-initialized on purpose.
   // `want{vector_identifier}` deduces std::initializer_list<std::string> --
@@ -459,17 +445,41 @@ std::optional<absl::string_view> CurrentVectorBytes(
   // which outlives the fetch.
   absl::flat_hash_set<absl::string_view> want;
   want.insert(vector_identifier);
-  auto records = attribute_data_type.FetchAllAttributes(
-      ctx, vector_identifier, key_obj.get(), key, want);
-  if (!records.ok()) {
-    return std::nullopt;
+  VMSDK_ASSIGN_OR_RETURN(auto records,
+                         attribute_data_type.FetchAllAttributes(
+                             ctx, vector_identifier, key_obj.get(), key, want));
+  return vector_index.RecomputeDistance(attribute_data_type, records,
+                                        parameters.query);
+}
+
+void RankHeadFirst(std::vector<indexes::Neighbor> &neighbors,
+                   const query::SearchParameters &parameters, size_t head) {
+  const auto head_end = neighbors.begin() + std::min(head, neighbors.size());
+  // A KNN query's results are the K nearest, whatever the reply then orders
+  // them by (a tag=>[KNN] query orders by relevance): the coordinator keeps
+  // the K nearest. Any other query's are its most relevant.
+  if (parameters.IsVectorQuery()) {
+    std::partial_sort(neighbors.begin(), head_end, neighbors.end(),
+                      query::RanksBeforeByDistance());
+  } else {
+    std::partial_sort(neighbors.begin(), head_end, neighbors.end(),
+                      query::RanksBeforeByRelevance());
   }
-  scratch = std::move(records.value());
-  auto found = scratch.find(vector_identifier);
-  if (found == scratch.end()) {
-    return std::nullopt;
-  }
-  return vmsdk::ToStringView(found->second.value.get());
+}
+
+size_t MoveChangedIntoHead(std::vector<indexes::Neighbor> &neighbors,
+                           const query::SearchParameters &parameters,
+                           size_t head) {
+  const auto &index_schema = *parameters.index_schema;
+  // A key the index no longer tracks has no sequence number: it left the
+  // index, and the head's checks drop it, as the single-round reply does.
+  const auto changed_end = std::stable_partition(
+      neighbors.begin() + std::min(head, neighbors.size()), neighbors.end(),
+      [&index_schema](const indexes::Neighbor &neighbor) {
+        return index_schema.TryGetDbMutationSequenceNumber(
+                   neighbor.external_id) != neighbor.sequence_number;
+      });
+  return static_cast<size_t>(changed_end - neighbors.begin());
 }
 
 // Adds all local content for neighbors to the list of neighbors.
@@ -480,7 +490,11 @@ void ProcessNeighborsForReply(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     std::vector<indexes::Neighbor> &neighbors,
     const query::SearchParameters &parameters,
-    const std::optional<std::string> &vector_identifier) {
+    const std::optional<std::string> &vector_identifier, size_t head_limit) {
+  // Everything below -- fetch, revalidation, removal, re-ranking -- applies to
+  // the head only; the tail is left exactly as it came in.
+  const auto head_end =
+      neighbors.begin() + std::min(head_limit, neighbors.size());
   const auto max_content_size =
       options::GetMaxSearchResultRecordSize().GetValue();
   const auto max_content_fields =
@@ -515,7 +529,8 @@ void ProcessNeighborsForReply(
   // the rest of the reply, so leaf resolution runs once instead of once per
   // recomputed document.
   std::unique_ptr<query::QueryContext> query_ctx;
-  for (auto &neighbor : neighbors) {
+  for (auto it = neighbors.begin(); it != head_end; ++it) {
+    auto &neighbor = *it;
     // Remote neighbors (from fanout) always have attribute_contents populated,
     // so they skip this entire block. Only local neighbors without content
     // reach the slot ownership check below.
@@ -568,24 +583,21 @@ void ProcessNeighborsForReply(
         continue;
       }
       if (*db_seq != neighbor.sequence_number) {
-        RecordsMap scratch;
-        auto bytes = CurrentVectorBytes(
+        auto distance = RecomputeCurrentDistance(
             ctx, attribute_data_type, parameters, neighbor.external_id->Str(),
-            *vector_identifier, content.value(), scratch);
-        if (bytes.has_value()) {
-          auto distance =
-              vector_index->RecomputeDistance(*bytes, parameters.query);
-          if (distance.ok()) {
-            neighbor.distance = *distance;
-            // For a query ranked on the distance the two are the same number;
-            // where they are not, Neighbor.score is a relevance the distance
-            // must not overwrite.
-            if (ranks_on_distance) {
-              neighbor.score = *distance;
-            }
-            any_distance_recomputed = true;
-          }
+            *vector_identifier, content.value(), *vector_index);
+        // No usable current vector: drop it, as above.
+        if (!distance.ok()) {
+          continue;
         }
+        neighbor.distance = *distance;
+        // For a query ranked on the distance the two are the same number;
+        // where they are not, Neighbor.score is a relevance the distance
+        // must not overwrite.
+        if (ranks_on_distance) {
+          neighbor.score = *distance;
+        }
+        any_distance_recomputed = true;
       }
     }
 
@@ -625,14 +637,13 @@ void ProcessNeighborsForReply(
       neighbor.attribute_contents = std::move(content.value());
     }
   }
-  // Remove all entries that don't have content now.
+  // Remove all head entries that don't have content now.
   // TODO: incorporate a retry in case of removal.
-  neighbors.erase(
-      std::remove_if(neighbors.begin(), neighbors.end(),
-                     [](const indexes::Neighbor &neighbor) {
-                       return !neighbor.attribute_contents.has_value();
-                     }),
-      neighbors.end());
+  const auto survivors_end = std::remove_if(
+      neighbors.begin(), head_end, [](const indexes::Neighbor &neighbor) {
+        return !neighbor.attribute_contents.has_value();
+      });
+  const auto kept_head = neighbors.erase(survivors_end, head_end);
 
   // Re-rank survivors when any score was recomputed: a document mutated
   // between shard-side scoring and this content fetch, so VerifyFilter
@@ -646,15 +657,8 @@ void ProcessNeighborsForReply(
   // when SORTBY is present (explicit ordering wins).
   if (any_score_recomputed && !neighbors.empty() && !ranks_on_distance &&
       !parameters.sortby_parameter.has_value()) {
-    std::stable_sort(
-        neighbors.begin(), neighbors.end(),
-        [](const indexes::Neighbor &a, const indexes::Neighbor &b) {
-          if (a.score != b.score) {
-            return a.score > b.score;
-          }
-          // Tie-break on key ascending for a deterministic result order
-          return a.external_id->Str() < b.external_id->Str();
-        });
+    std::stable_sort(neighbors.begin(), kept_head,
+                     query::RanksBeforeByRelevance());
   }
 
   // And the same for a refreshed distance, which sorts the other way: a KNN
@@ -663,14 +667,8 @@ void ProcessNeighborsForReply(
   // has just corrected.
   if (any_distance_recomputed && !neighbors.empty() && ranks_on_distance &&
       !parameters.sortby_parameter.has_value()) {
-    std::stable_sort(
-        neighbors.begin(), neighbors.end(),
-        [](const indexes::Neighbor &a, const indexes::Neighbor &b) {
-          if (a.distance != b.distance) {
-            return a.distance < b.distance;
-          }
-          return a.external_id->Str() < b.external_id->Str();
-        });
+    std::stable_sort(neighbors.begin(), kept_head,
+                     query::RanksBeforeByDistance());
   }
 }
 

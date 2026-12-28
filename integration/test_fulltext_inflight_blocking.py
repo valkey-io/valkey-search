@@ -700,3 +700,130 @@ class TestFullTextInFlightBlockingCME(ValkeySearchClusterTestCaseDebugMode):
         # After mutations complete, no document contains "hello"
         result = search_res[0]
         assert result[0] == 0
+
+
+class TestFullTextInFlightBlockingCMEBoundedContent(TestFullTextInFlightBlockingCME):
+    """Every CME test above again with bounded content fan-out on. A shard
+    resolves content for the results the coordinator keeps first and for any
+    whose document changed since the search, so writes in flight are checked
+    and reflected as in the single-round reply."""
+
+    def append_startup_args(self, args: dict[str, str]) -> dict[str, str]:
+        args = super().append_startup_args(args)
+        args["search.fanout-bounded-content"] = "yes"
+        args["search.fanout-content-min-bytes"] = "0"
+        args["search.info-developer-visible"] = "yes"
+        return args
+
+    # After the framework's own setup (port tracker, server list) and the
+    # cluster's, which pytest would otherwise order freely.
+    @pytest.fixture(autouse=True)
+    def bound_from_the_first_query(self, setup, setup_test):
+        # Otherwise a shape is bounded only after 8 samples, and these tests
+        # run one or two queries per shape.
+        for client in self.get_all_primary_clients():
+            assert client.execute_command(
+                "FT._DEBUG", "CONTROLLED_VARIABLE", "SET",
+                "BoundedContentWarmupSamples", "0") == b"OK"
+
+    def _hot_index(self, count=12, stronger=0):
+        """`count` equal documents on one shard, and `stronger` documents that
+        outscore them on another; returns (keys, owner, coordinator), keys
+        being the hot shard's and the coordinator another primary. Equal
+        scores rank by key, so the hot shard's ranking is `keys` in order."""
+        cluster_client: ValkeyCluster = self.new_cluster_client()
+        primary_clients = self.get_all_primary_clients()
+        keys = [f"doc:{{hot}}:{i:02d}" for i in range(count)]
+        owner_of = lambda key: next(
+            i for i, c in enumerate(primary_clients)
+            if c.execute_command("CLUSTER", "KEYSLOT", key) in self._owned_slots(c))
+        owner_index = owner_of(keys[0])
+        coordinator = self.client_for_primary(
+            (owner_index + 1) % len(primary_clients))
+        coordinator.execute_command(
+            "FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:",
+            "SCHEMA", "content", "TEXT")
+        for key in keys:
+            cluster_client.execute_command("HSET", key, "content", "hello world")
+        if stronger:
+            tag = next(f"cold{i}" for i in range(100)
+                       if owner_of(f"doc:{{cold{i}}}:x") != owner_index)
+            for i in range(stronger):
+                cluster_client.execute_command(
+                    "HSET", f"doc:{{{tag}}}:{i:02d}", "content", "hello hello")
+        IndexingTestHelper.wait_for_indexing_complete_on_all_nodes(
+            primary_clients, "idx")
+        return keys, primary_clients[owner_index], coordinator
+
+    def _search_during_write(self, owner, coordinator, key, content):
+        """Runs FT.SEARCH while a write of `key` is held in flight on `owner`;
+        returns the reply once the write lands. The query is the first of its
+        shape, so nothing learned keeps it from being bounded."""
+        cluster_client: ValkeyCluster = self.new_cluster_client()
+        owner.execute_command("FT._DEBUG PAUSEPOINT SET mutation_processing")
+        writer, _, _ = run_in_thread(
+            lambda: cluster_client.execute_command("HSET", key, "content", content))
+        waiters.wait_for_true(lambda: owner.execute_command(
+            "FT._DEBUG PAUSEPOINT TEST mutation_processing") > 0)
+        blocked = owner.info("SEARCH")["search_text_query_blocked_count"]
+        search_thread, search_res, search_err = run_in_thread(
+            lambda: coordinator.execute_command("FT.SEARCH", "idx", "@content:hello"))
+        # The shard checks the changed result, so it waits for the write.
+        waiters.wait_for_true(
+            lambda: owner.info("SEARCH")["search_text_query_blocked_count"] > blocked)
+        assert search_thread.is_alive()
+        owner.execute_command("FT._DEBUG PAUSEPOINT RESET mutation_processing")
+        writer.join()
+        search_thread.join()
+        assert search_err[0] is None
+        return search_res[0]
+
+    @staticmethod
+    def _counter(client, name):
+        return int(client.info("SEARCH")[f"search_{name}"])
+
+    def test_inflight_write_past_the_content_limit(self):
+        """A write in flight to a winner past its shard's content limit (6 of
+        10 here) blocks round 1 as it blocks the single round, and the reply
+        reflects it: the rewritten document no longer matches. (With every
+        winner on one shard the window outgrows its content limit, so the
+        query also restarts; the write is reflected either way.)"""
+        keys, owner, coordinator = self._hot_index()
+        target = keys[7]
+        bounded = self._counter(coordinator, "bounded_content_queries")
+
+        result = self._search_during_write(owner, coordinator, target, "updated")
+        assert target.encode() not in result[1::2]
+        assert result[0] == len(keys) - 1
+        assert self._counter(coordinator, "bounded_content_queries") > bounded
+
+    def test_inflight_write_into_the_window(self):
+        """A write in flight that raises a result its shard returns but that
+        ranks below the window into it: the shard refreshes its score, so the
+        reply includes it, as the single round does, rather than ranking it on
+        its old score. The window is the 5 stronger documents and the hot
+        shard's first 5, so its doc 07 is past both its content limit (6) and
+        the window."""
+        keys, owner, coordinator = self._hot_index(stronger=5)
+        target = keys[7]
+        bounded = self._counter(coordinator, "bounded_content_queries")
+
+        # "hello" alone outscores "hello world", so it joins the window.
+        result = self._search_during_write(owner, coordinator, target, "hello")
+        assert self._counter(coordinator, "bounded_content_queries") > bounded
+        assert target.encode() in result[1::2]
+        # And the same reply as the single round gives.
+        for client in self.get_all_primary_clients():
+            client.execute_command(
+                "CONFIG", "SET", "search.fanout-bounded-content", "no")
+        assert coordinator.execute_command(
+            "FT.SEARCH", "idx", "@content:hello") == result
+
+    @staticmethod
+    def _owned_slots(client):
+        port = client.connection_pool.connection_kwargs["port"]
+        owned = set()
+        for start, end, primary, *_ in client.execute_command("CLUSTER", "SLOTS"):
+            if primary[1] == port:
+                owned.update(range(start, end + 1))
+        return owned

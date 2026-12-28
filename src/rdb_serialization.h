@@ -154,7 +154,7 @@ class SafeRDB {
   SafeRDB() = default;
 
  private:
-  ValkeyModuleIO *rdb_;
+  ValkeyModuleIO *rdb_{nullptr};
 };
 
 /* SupplementalContentChunkIter is an iterator over chunks of a supplemental

@@ -325,8 +325,8 @@ class FanoutOperationBase {
   std::vector<vmsdk::cluster_map::NodeInfo> targets_;
   std::chrono::steady_clock::time_point deadline_tp_;
   bool timeout_occurred_ = false;
-  bool enable_partial_results_;
-  bool require_consistency_;
+  bool enable_partial_results_{false};
+  bool require_consistency_{false};
 };
 
 }  // namespace valkey_search::query::fanout

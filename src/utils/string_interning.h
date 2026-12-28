@@ -96,8 +96,8 @@ class InternedString {
   // variable size for the length_ field.
   //
   std::atomic<uint32_t> ref_count_;
-  uint32_t length_ : 31;
-  uint32_t is_inline_ : 1;
+  uint32_t length_ : 31 {0};
+  uint32_t is_inline_ : 1 {0};
   char data_[0];
 };
 

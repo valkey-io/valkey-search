@@ -41,11 +41,6 @@ extern size_t g_huge_map_migrate_batch;
 // without synchronization since it is only a tuning knob.
 extern size_t g_huge_map_start_jitter_percent;
 
-// Entries each server cron tick's MigrateSome() call moves. Written by the
-// "huge-hash-map-cron-migrate-batch" config; read without synchronization since
-// it is only a tuning knob.
-extern size_t g_huge_map_cron_migrate_batch;
-
 // Bumps the "huge_hash_map_rehashes" developer info field.
 void CountHugeMapRehash();
 // Tracks the "huge_hash_maps_migrating" developer info field: the number of
@@ -82,11 +77,8 @@ config::Number &GetHugeFlatHashMapCronMigrateBatch();
 // HugeMapAdvisoryMigration controlled variable.
 bool HugeMapAdvisoryMigrationEnabled();
 
-// The number of entries each server cron tick's MigrateSome() call should
-// move.
-inline size_t HugeMapCronMigrateBatch() {
-  return internal::g_huge_map_cron_migrate_batch;
-}
+// Per-table budget for this cron tick, raised under OOM or OOM_WARNING.
+size_t HugeMapCronMigrateBatch(int context_flags);
 
 struct HugeFlatHashMapTestPeer;
 

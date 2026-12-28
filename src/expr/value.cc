@@ -360,7 +360,7 @@ static Ordering CompareDoubles(double l, double r) {
     double d;
     int64_t i;
     uint64_t u;
-  } ld, rd;
+  } ld{}, rd{};
   ld.d = l;
   rd.d = r;
   // Kill negative zero
@@ -1258,7 +1258,7 @@ Value FuncConcat(const absl::InlinedVector<Value, 4>& values) {
       return Value(Value::Nil("timestamp is before the epoch")); \
     }                                                            \
     time_t time = (time_t) * ts;                                 \
-    struct ::tm tm;                                              \
+    struct ::tm tm = {};                                         \
     gmtime_r(&time, &tm);                                        \
     return Value(double(tm.field + (adjustment)));               \
   }
@@ -1320,7 +1320,7 @@ Value FuncTimefmt(const Value& ts, const Value& fmt) {
   // strftime needs a NUL-terminated format string. AsStringView() may return
   // a view into storage that isn't NUL-terminated (e.g. a substring), so copy.
   std::string fmt_z(*fmtstr);
-  struct tm tm;
+  struct tm tm = {};
   time_t timestamp = (time_t)*timestampd;
   ::gmtime_r(&timestamp, &tm);
 
@@ -1386,7 +1386,7 @@ Value FuncMonth(const Value& o) {
     return Value(Value::Nil("month: timestamp is before the epoch"));
   }
   time_t ts = (time_t)(*tsd);
-  struct tm tm;
+  struct tm tm = {};
   gmtime_r(&ts, &tm);
   tm.tm_sec = 0;
   tm.tm_min = 0;

@@ -131,6 +131,14 @@ struct AggregateParameters : public expr::Expression::CompileContext,
   // LIMIT offset & count.
   bool RequiresCompleteResults() const override;
 
+  // A pipeline that reads only the records up to its first LIMIT needs
+  // content for only those, so its fan-out may bound per-shard content; one
+  // with a stage that reads every record before it (GROUPBY, APPLY, FILTER,
+  // SORTBY) needs them all.
+  const query::BoundedContentCapable* bounded_content() const override {
+    return RequiresCompleteResults() ? nullptr : this;
+  }
+
   // VECTOR_RANGE must still fetch its filter field to revalidate membership
   // and yielded distance across concurrent mutations, even when the pipeline
   // otherwise uses only synthetic fields.
@@ -267,7 +275,7 @@ struct AggregateParameters : public expr::Expression::CompileContext,
     // Variables here are only used during parsing and are cleared at the end.
 
     // For testing
-    IndexInterface* index_interface_;
+    IndexInterface* index_interface_{nullptr};
 
   } parse_vars_;
   // Populated by ParseCommand: the single VR predicate's distance field name —
@@ -329,8 +337,8 @@ struct Attribute : expr::Expression::AttributeReference {
 
 class Limit : public Stage {
  public:
-  size_t offset_;
-  size_t limit_;
+  size_t offset_{0};
+  size_t limit_{0};
   void Dump(std::ostream& os) const override {
     os << "LIMIT: " << offset_ << " " << limit_;
   }

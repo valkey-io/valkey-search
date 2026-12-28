@@ -43,6 +43,7 @@
 #include "src/utils/string_interning.h"
 #include "src/valkey_search.h"
 #include "src/valkey_search_options.h"
+#include "src/vector_registry.h"
 #include "valkey_search_options.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/status/status_macros.h"
@@ -132,6 +133,11 @@ absl::StatusOr<std::shared_ptr<VectorHNSW<T>>> VectorHNSW<T>::LoadFromRDB(
           }
           ++keys_changed_since_save;
         }
+      }
+      if (is_marked_deleted) {
+        return VectorRegistry::Instance().DedupTombstoneOnLoad(
+            db_num, index->GetInternedAttributeIdentifier(), vector_data,
+            static_cast<FixedSizeAllocator *>(allocator));
       }
       return VectorRecord::Construct(
           vector_data, 1.0f, static_cast<FixedSizeAllocator *>(allocator));
@@ -499,7 +505,7 @@ absl::StatusOr<std::vector<Neighbor>> VectorHNSW<T>::Search(
                           GetVectorDataType());
     auto res = algo_->searchKnn(embedding, count, ef_runtime, filter.get(),
                                 &cancel_condition);
-    if (!enable_partial_results && cancellation_token->IsCancelled()) {
+    if (!enable_partial_results && cancellation_token.IsCancelled()) {
       return absl::CancelledError(query::kTimeoutMsg);
     }
     return CreateReply(res);
@@ -568,7 +574,7 @@ absl::StatusOr<RangeResult> VectorHNSW<T>::SearchRange(
   }
   // A cancelled walk returns the keys in range it reached, as Search() and the
   // scan do; the reply is a timeout error unless partial results are enabled.
-  const bool cancelled = cancellation_token->IsCancelled();
+  const bool cancelled = cancellation_token.IsCancelled();
 
   // A rejected NaN, or a non-finite COSINE traversal distance, can hide keys
   // reachable only through that graph node. Scan exactly unless cancellation

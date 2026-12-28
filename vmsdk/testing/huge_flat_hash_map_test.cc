@@ -140,6 +140,21 @@ int64_t FillUntilBackground(M &m, int64_t next = 0) {
   return next;
 }
 
+TEST_F(FlatHashMapTest, CronBatchFollowsMemoryPressure) {
+  auto &normal = GetHugeFlatHashMapCronMigrateBatch();
+  const auto pressure =
+      HugeMapCronMigrateBatch(VALKEYMODULE_CTX_FLAGS_OOM_WARNING);
+  EXPECT_GT(pressure, normal.GetValue());
+  EXPECT_EQ(HugeMapCronMigrateBatch(VALKEYMODULE_CTX_FLAGS_OOM), pressure);
+  EXPECT_EQ(HugeMapCronMigrateBatch(VALKEYMODULE_CTX_FLAGS_MAXMEMORY),
+            normal.GetValue());
+
+  // An already larger normal batch should keep its budget under pressure.
+  VMSDK_EXPECT_OK(normal.SetValue(pressure + 1));
+  EXPECT_EQ(HugeMapCronMigrateBatch(VALKEYMODULE_CTX_FLAGS_OOM), pressure + 1);
+  VMSDK_EXPECT_OK(normal.SetValue(normal.GetDefaultValue()));
+}
+
 TEST_F(FlatHashMapTest, BasicOperations) {
   Map m;
   EXPECT_TRUE(m.empty());
@@ -315,9 +330,9 @@ class NoRehashChecker {
   size_t samples_;
   size_t drains_ = 0;
   bool draining_ = false;
-  size_t cycles_;
-  size_t allocations_;
-  size_t capacity_;
+  size_t cycles_{0};
+  size_t allocations_{0};
+  size_t capacity_{0};
   absl::flat_hash_map<int64_t, const void *> sampled_;
 };
 

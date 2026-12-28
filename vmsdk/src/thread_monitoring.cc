@@ -91,7 +91,7 @@ absl::StatusOr<uint64_t> ThreadMonitor::GetCPUTime() const {
          (info.system_time.seconds * 1000000.0 + info.system_time.microseconds);
 #elif __linux__
   clockid_t cid;
-  struct timespec ts;
+  struct timespec ts = {};
 
   if (pthread_getcpuclockid(thread_id_, &cid) != 0) {
     return absl::InternalError(

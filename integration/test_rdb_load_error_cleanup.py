@@ -209,9 +209,12 @@ class TestRdbLoadErrorCleanup(ValkeySearchTestCaseDebugMode):
         # Wait for the post-failure resync to succeed.
         self.rg._wait_for_replication()
 
-        # And verify the index is fully repopulated.
+        # And verify the index is fully repopulated. The primary reports the
+        # replica online before the replica finishes loading, so retry while
+        # it answers -LOADING.
         waiters.wait_for_equal(
             lambda: FTInfoParser(replica.client.execute_command(
                 "FT.INFO", self.INDEX_NAME)).num_docs,
             self.NUM_VECTORS,
-            timeout=60)
+            timeout=60,
+            ignore_exception=BusyLoadingError)

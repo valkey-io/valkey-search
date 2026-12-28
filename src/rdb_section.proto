@@ -34,6 +34,8 @@ message RDBSection {
     IndexSchema index_schema_contents = 3;
     coordinator.GlobalMetadata global_metadata_contents = 4;
   }
+  // Kept with the backup. These records cannot identify an index to delete.
+  coordinator.GlobalMetadataEntryMap unresolved_legacy_index_deletes = 5;
 }
 
 enum SupplementalContentType {

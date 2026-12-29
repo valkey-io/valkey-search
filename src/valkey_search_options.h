@@ -166,6 +166,21 @@ const config::Boolean &GetRdbWriteV2();
 /// Return the configuration entry for RDB read v2
 const config::Boolean &GetRdbReadV2();
 
+/// Return the dev flag that accepts index schemas from outside the module, from
+/// cluster metadata or the RDB, without validating them.
+config::Boolean &GetSkipIndexSchemaValidation();
+
+/// Return whether cluster FT.SEARCH bounds per-shard content
+/// (valkey-search#1324)
+const config::Boolean &GetFanoutBoundedContent();
+
+/// Return the target fraction of bounded-content queries that may restart
+double GetFanoutContentRefetchRatio();
+
+/// Return the least average content bytes per result at which a query is
+/// bounded
+config::Number &GetFanoutContentMinBytes();
+
 /// Return the threshold for async fanout operations
 config::Number &GetAsyncFanoutThreshold();
 

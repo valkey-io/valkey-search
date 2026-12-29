@@ -1,14 +1,12 @@
-"""A search or FT.INFO sent right after a MULTI/EXEC sees it whole.
+"""A search sent right after a MULTI/EXEC sees it whole.
 
 A shard that serves a fan-out request applies the index's queued MULTI/EXEC
-writes before it searches or reports, as a local query does. A search or
-FT.INFO sent to any node right after EXEC therefore counts every key that the
-transaction wrote.
+writes before it searches, as a local query does. A search sent to any node
+right after EXEC therefore finds every key that the transaction wrote.
 """
 
 import struct
 
-from ft_info_parser import FTInfoParser
 from valkey.client import Valkey
 from valkey_search_test_case import ValkeySearchClusterTestCaseDebugMode
 from valkeytestframework.conftest import resource_port_tracker
@@ -32,8 +30,8 @@ class TestMultiExecFanout(ValkeySearchClusterTestCaseDebugMode):
         """Index hw; keys k1 and k2 live on primary 1, queries go to primary 0."""
         self.coordinator: Valkey = self.client_for_primary(0)
         self.owner: Valkey = self.client_for_primary(1)
-        self.tag = find_local_key(self.owner, "tag")
-        self.k1, self.k2 = f"w:{{{self.tag}}}1", f"w:{{{self.tag}}}2"
+        tag = find_local_key(self.owner, "tag")
+        self.k1, self.k2 = f"w:{{{tag}}}1", f"w:{{{tag}}}2"
         self.coordinator.execute_command(
             "FT.CREATE", "hw", "ON", "HASH", "PREFIX", "1", "w:", "SCHEMA",
             "t", "TEXT", "n", "NUMERIC",
@@ -79,33 +77,6 @@ class TestMultiExecFanout(ValkeySearchClusterTestCaseDebugMode):
             "PARAMS", "2", "q", VEC,
         )
         assert reply[0] == 2, reply
-
-    def _commit_new_keys(self):
-        """MULTI; HSET two new keys; EXEC on the keys' primary."""
-        tx = self.owner.pipeline(transaction=True)
-        tx.hset(f"w:{{{self.tag}}}3", mapping={"n": 1})
-        tx.hset(f"w:{{{self.tag}}}4", mapping={"n": 1})
-        tx.execute()
-
-    def test_local_info_sees_whole_transaction(self):
-        self._setup()
-        before = IndexingTestHelper.get_ft_info(self.owner, "hw").num_records
-        self._commit_new_keys()
-        # num_docs is counted when the write arrives; num_records only when a
-        # writer indexes it.
-        after = IndexingTestHelper.get_ft_info(self.owner, "hw").num_records
-        assert after == before + 2, (before, after)
-
-    def test_fanout_info_sees_whole_transaction(self):
-        self._setup()
-        reply = self.coordinator.execute_command("FT.INFO", "hw", "PRIMARY")
-        before = FTInfoParser(reply).num_records
-        self._commit_new_keys()
-        # PRIMARY scope sums num_records over the primaries; CLUSTER scope does
-        # not report it.
-        reply = self.coordinator.execute_command("FT.INFO", "hw", "PRIMARY")
-        after = FTInfoParser(reply).num_records
-        assert after == before + 2, (before, after)
 
     def test_fanout_sees_transaction_over_inflight_write(self):
         """A writer still applies a client's write to k1 when a transaction

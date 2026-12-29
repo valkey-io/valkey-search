@@ -559,7 +559,6 @@ Service::GenerateInfoResponse(
     }
   }
 
-  schema->EnsureMultiQueueAppliedFromEventLoop();
   IndexSchema::InfoIndexPartitionData data =
       schema->GetInfoIndexPartitionData();
 

@@ -368,9 +368,6 @@ class EnqueueRefusedTest : public ValkeySearchTest {
               on_add();
               return indexes::RecordResult::kAdded;
             });
-    // FT.INFO num_records counts the keys applied so far.
-    EXPECT_CALL(*index, GetTrackedKeyCount())
-        .WillRepeatedly([this]() -> uint64_t { return Added().size(); });
 
     EXPECT_CALL(*kMockValkeyModule, GetContextFlags(::testing::_))
         .WillRepeatedly(::testing::Return(VALKEYMODULE_CTX_FLAGS_MULTI));
@@ -402,23 +399,6 @@ class EnqueueRefusedTest : public ValkeySearchTest {
     SearchIndexPartitionResponse response;
     return CallWhileRunningMain([&] {
       return stub_->SearchIndexPartition(context.get(), request, &response);
-    });
-  }
-
-  // Sends one InfoIndexPartition for `schema`, running the main thread's
-  // callbacks until it returns.
-  grpc::Status InfoIndexPartition(const IndexSchema& schema,
-                                  InfoIndexPartitionResponse* response) {
-    InfoIndexPartitionRequest request;
-    request.set_db_num(0);
-    request.set_index_name(std::string(kMultiIndexName));
-    request.mutable_index_fingerprint_version()->set_fingerprint(
-        schema.GetFingerprint());
-    request.mutable_index_fingerprint_version()->set_version(
-        schema.GetVersion());
-    auto context = MakeContext();
-    return CallWhileRunningMain([&] {
-      return stub_->InfoIndexPartition(context.get(), request, response);
     });
   }
 
@@ -496,39 +476,6 @@ TEST_F(EnqueueRefusedTest, ShardSearchAppliesQueuedTransactionWrites) {
       << "error_message: " << status.error_message();
   EXPECT_THAT(added_at_enqueue, ::testing::ElementsAre("key0"));
   EXPECT_FALSE(schema->HasQueuedMultiMutations());
-}
-
-// A shard answers a fan-out FT.INFO after it applies the MULTI/EXEC writes
-// queued on its node, so the counts include the whole transaction.
-TEST_F(EnqueueRefusedTest, ShardInfoAppliesQueuedTransactionWrites) {
-  auto schema = QueueOneMultiWrite();
-  EXPECT_TRUE(schema->HasQueuedMultiMutations());
-
-  InfoIndexPartitionResponse response;
-  grpc::Status status = InfoIndexPartition(*schema, &response);
-
-  EXPECT_TRUE(status.ok()) << "error_message: " << status.error_message();
-  EXPECT_EQ(response.num_records(), 1);
-  EXPECT_FALSE(schema->HasQueuedMultiMutations());
-}
-
-// While a slow script runs or data loads, a shard answers FT.INFO without
-// applying the queue, so it never counts part of an unfinished script.
-TEST_F(EnqueueRefusedTest, ShardInfoDoesNotApplyQueueWhileScriptRunsOrLoading) {
-  auto schema = QueueOneMultiWrite();
-  for (int flags :
-       {VALKEYMODULE_CTX_FLAGS_LUA, VALKEYMODULE_CTX_FLAGS_LOADING}) {
-    SCOPED_TRACE(flags == VALKEYMODULE_CTX_FLAGS_LUA ? "script" : "loading");
-    EXPECT_CALL(*kMockValkeyModule, GetContextFlags(::testing::_))
-        .WillRepeatedly(::testing::Return(flags));
-
-    InfoIndexPartitionResponse response;
-    grpc::Status status = InfoIndexPartition(*schema, &response);
-
-    EXPECT_TRUE(status.ok()) << "error_message: " << status.error_message();
-    EXPECT_EQ(response.num_records(), 0);
-    EXPECT_TRUE(schema->HasQueuedMultiMutations());
-  }
 }
 
 // A node whose reader queue is already full refuses the request before it

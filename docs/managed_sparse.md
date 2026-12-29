@@ -53,6 +53,21 @@ The index uses recycled numeric document IDs, contiguous posting arrays
 and forward vectors with deletion back-references. Rare posting lists accumulate scores by matched ID. Direct score arrays are
 used only when a posting list already covers at least one in sixteen slots.
 
+## When to use SPARSE
+
+A recommendation service can store weighted feature IDs for each listing
+and query with a few predicted features, optionally filtering by region.
+Only listings that share a feature qualify. A listing with no shared feature
+cannot displace a listing with a negative score. This differs from filling
+absent dimensions with zeros and running dense KNN over every listing.
+
+For an unfiltered query, let P be the sum of the lengths of its posting
+lists and M the number of distinct documents in those lists. The index
+visits P postings and considers M documents for a heap of at most K hits.
+Four features with 500 postings each require 2,000 posting visits, even on a
+shard with a million listings. A common feature can still reach the whole
+shard. Lowering K reduces heap and result sizes but does not prune postings.
+
 ## Dense + sparse RRF
 
 Add a normal dense VECTOR field to the same schema, then run:
@@ -75,9 +90,11 @@ WINDOW limits contributions per arm, not necessarily the underlying scan work.
 ## Compatibility
 
 This implementation targets Valkey 9.1 or later. Sparse fields support HASH
-input and KNN queries. This development build uses Search 1.4.0 as the
-minimum reader version for schemas containing SPARSE. Schemas without
-SPARSE retain their existing minimum. Search 1.3.x rejects a newer snapshot
+input and KNN queries. The proposed release target is Search 2.0. This branch
+uses 1.4.0-dev as a temporary development version above 1.3.x so that testing
+SPARSE does not change the default compatibility mode for existing indexes.
+The minimum reader for SPARSE is 1.4.0 in this build. Schemas without SPARSE
+retain their existing minimum. Search 1.3.x rejects a sparse snapshot
 or metadata update as a whole, so unrelated indexes in it are also unavailable
 to the older reader.
 

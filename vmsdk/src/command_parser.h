@@ -13,9 +13,7 @@
 #include <string>
 #include <utility>
 
-#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -253,13 +251,12 @@ inline absl::Status SkipCountedArgs(ArgsIterator &itr) {
 }
 
 // Where KeyValueParser::PreParse stopped, the error of the pre-parser it
-// stopped at, if any, whether it read to the end, and the positions of the
-// pre-parser clauses it read.
+// stopped at, if any, and whether it read to the end, so every pre-parser
+// clause was read.
 struct PreParsed {
   int end{0};
   absl::Status status;
   bool complete{false};
-  absl::InlinedVector<int, 1> read;
 };
 
 template <typename T>
@@ -271,20 +268,19 @@ class KeyValueParser {
                       ArgsSkipper skip = nullptr) {
     AddClause(param, std::move(parser), std::move(skip), false);
   }
-  // Whether PreParse reads a pre-parser clause it reaches; one it does not is
-  // skipped there and read by Parse where it is written.
-  using ShouldPreParse = absl::AnyInvocable<bool(const T &) const>;
   // A clause that PreParse reads and Parse skips, for values other clauses
-  // need while they parse, wherever the clause is written.
+  // need while they parse, wherever the clause is written. With `reapply`,
+  // Parse runs it on the clause instead of skipping it, so clauses between two
+  // such clauses see the first one's values.
   void AddPreParser(absl::string_view param,
                     std::unique_ptr<ParamParser<T>> parser, ArgsSkipper skip,
-                    ShouldPreParse should_pre_parse = nullptr) {
+                    std::unique_ptr<ParamParser<T>> reapply = nullptr) {
     AddClause(param, std::move(parser), std::move(skip), true,
-              std::move(should_pre_parse));
+              std::move(reapply));
   }
   // `pre_parsed` is what PreParse returned. A pre-parser clause it read is
-  // skipped; the one it failed at reports that error here, so errors come in
-  // argument order; any other is read here.
+  // skipped or reapplied; the one it failed at reports that error here, so
+  // errors come in argument order; one it did not reach is read here.
   absl::Status Parse(T &value, ArgsIterator &itr,
                      bool error_on_unknown_param = true,
                      const PreParsed &pre_parsed = {}) const {
@@ -301,9 +297,13 @@ class KeyValueParser {
       }
       const int position = itr.Position();
       itr.Next();
-      if (clause->pre_parse &&
-          absl::c_linear_search(pre_parsed.read, position)) {
-        VMSDK_RETURN_IF_ERROR(clause->skip(itr));
+      if (clause->pre_parse && position < pre_parsed.end) {
+        if (clause->reapply) {
+          // PreParse has already read this clause without error.
+          VMSDK_RETURN_IF_ERROR(clause->reapply->Parse(value, itr));
+        } else {
+          VMSDK_RETURN_IF_ERROR(clause->skip(itr));
+        }
       } else if (clause->pre_parse && position == pre_parsed.end &&
                  !pre_parsed.status.ok()) {
         return pre_parsed.status;
@@ -317,7 +317,6 @@ class KeyValueParser {
   // stops: at the end, an unknown keyword, a clause too short to skip, or a
   // pre-parser that fails. Parse reports each of those when it gets there.
   PreParsed PreParse(T &value, ArgsIterator &itr) const {
-    PreParsed result;
     while (itr.DistanceEnd() > 0) {
       auto key = ToStringView(itr.Get().value());
       const Clause *clause = Find(key);
@@ -326,23 +325,17 @@ class KeyValueParser {
       }
       ArgsIterator next = itr;
       next.Next();
-      if (clause->pre_parse &&
-          (!clause->should_pre_parse || clause->should_pre_parse(value))) {
+      if (clause->pre_parse) {
         auto status = ParseClause(*clause, key, value, next);
         if (!status.ok()) {
-          result.end = itr.Position();
-          result.status = std::move(status);
-          return result;
+          return {itr.Position(), status};
         }
-        result.read.push_back(itr.Position());
       } else if (!clause->skip(next).ok()) {
         break;
       }
       itr = next;
     }
-    result.end = itr.Position();
-    result.complete = itr.DistanceEnd() == 0;
-    return result;
+    return {itr.Position(), absl::OkStatus(), itr.DistanceEnd() == 0};
   }
 
  private:
@@ -350,7 +343,7 @@ class KeyValueParser {
     std::unique_ptr<ParamParser<T>> parser;
     ArgsSkipper skip;
     bool pre_parse{false};
-    ShouldPreParse should_pre_parse;
+    std::unique_ptr<ParamParser<T>> reapply;
   };
   static absl::Status ParseClause(const Clause &clause, absl::string_view key,
                                   T &value, ArgsIterator &itr) {
@@ -360,7 +353,8 @@ class KeyValueParser {
   }
   void AddClause(absl::string_view param,
                  std::unique_ptr<ParamParser<T>> parser, ArgsSkipper skip,
-                 bool pre_parse, ShouldPreParse should_pre_parse = nullptr) {
+                 bool pre_parse,
+                 std::unique_ptr<ParamParser<T>> reapply = nullptr) {
 #ifdef DEBUG
     // Verify that the parameter name is in upper case.
     CHECK(!std::any_of(param.begin(), param.end(),
@@ -373,9 +367,8 @@ class KeyValueParser {
     CHECK(!has_pre_parser_ || !has_unskippable_clause_)
         << "Every clause of a table with a pre-parser needs a skipper: "
         << param;
-    param_parsers_[std::string(param)] =
-        Clause{std::move(parser), std::move(skip), pre_parse,
-               std::move(should_pre_parse)};
+    param_parsers_[std::string(param)] = Clause{
+        std::move(parser), std::move(skip), pre_parse, std::move(reapply)};
   }
   const Clause *Find(absl::string_view key) const {
     auto itr = param_parsers_.find(key);

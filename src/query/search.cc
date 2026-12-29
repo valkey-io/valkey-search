@@ -2361,11 +2361,6 @@ absl::Status CheckParamsNotRepeated(SearchParameters &parameters) {
       [] { return absl::OkStatus(); });
 }
 
-bool PreParseParamsClause(const SearchParameters &parameters) {
-  return !parameters.parse_vars.params_clause_read ||
-         options::EnabledInVersion(vmsdk::ValkeyVersion(1, 3, 0));
-}
-
 absl::Status ParseKnnInner(query::SearchParameters &parameters,
                            std::string_view filter) {
   absl::InlinedVector<absl::string_view, 8> params =

@@ -248,33 +248,39 @@ ConstructLimitParser() {
       });
 }
 
+// Reads `<count> <name> <value>...` into the parameters.
+static absl::Status ParseParamsPairs(AggregateParameters &parameters,
+                                     vmsdk::ArgsIterator &itr) {
+  uint32_t cnt{0};
+  VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, cnt));
+  if (cnt & 1) {
+    return absl::InvalidArgumentError(
+        "Parameter count must be an even number.");
+  }
+  for (auto i = 0; i < cnt; i += 2) {
+    VMSDK_ASSIGN_OR_RETURN(auto name, itr.PopNext());
+    VMSDK_ASSIGN_OR_RETURN(auto value, itr.PopNext());
+    for (auto c : vmsdk::ToStringView(name)) {
+      if (!std::isalnum(c) && c != '_') {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Parameter name `", vmsdk::ToStringView(name),
+                         "` contains an invalid character."));
+      }
+    }
+    parameters.parse_vars.params[vmsdk::ToStringView(name)] =
+        std::make_pair(0, vmsdk::ToStringView(value));
+  }
+  DBG << "After params: " << parameters << "\n";
+  return absl::OkStatus();
+}
+
 std::unique_ptr<vmsdk::ParamParser<AggregateParameters>>
 ConstructParamsParser() {
   return std::make_unique<vmsdk::ParamParser<AggregateParameters>>(
       [](AggregateParameters &parameters,
          vmsdk::ArgsIterator &itr) -> absl::Status {
         VMSDK_RETURN_IF_ERROR(query::CheckParamsNotRepeated(parameters));
-        uint32_t cnt{0};
-        VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, cnt));
-        if (cnt & 1) {
-          return absl::InvalidArgumentError(
-              "Parameter count must be an even number.");
-        }
-        for (auto i = 0; i < cnt; i += 2) {
-          VMSDK_ASSIGN_OR_RETURN(auto name, itr.PopNext());
-          VMSDK_ASSIGN_OR_RETURN(auto value, itr.PopNext());
-          for (auto c : vmsdk::ToStringView(name)) {
-            if (!std::isalnum(c) && c != '_') {
-              return absl::InvalidArgumentError(
-                  absl::StrCat("Parameter name `", vmsdk::ToStringView(name),
-                               "` contains an invalid character."));
-            }
-          }
-          parameters.parse_vars.params[vmsdk::ToStringView(name)] =
-              std::make_pair(0, vmsdk::ToStringView(value));
-        }
-        DBG << "After params: " << parameters << "\n";
-        return absl::OkStatus();
+        return ParseParamsPairs(parameters, itr);
       });
 }
 
@@ -464,10 +470,12 @@ vmsdk::KeyValueParser<AggregateParameters> CreateAggregateParser() {
   parser.AddParamParser(kGroupByParam, ConstructGroupByParser(), SkipGroupBy);
   parser.AddParamParser(kLimitParam, ConstructLimitParser(),
                         vmsdk::SkipArgs(2));
+  // Reapplied where written: below 1.3.0 a second PARAMS clause is merged,
+  // and a stage between the two sees the first one's values.
   parser.AddPreParser(kParamsParam, ConstructParamsParser(),
-                      vmsdk::SkipCountedArgs, [](const AggregateParameters &p) {
-                        return query::PreParseParamsClause(p);
-                      });
+                      vmsdk::SkipCountedArgs,
+                      std::make_unique<vmsdk::ParamParser<AggregateParameters>>(
+                          ParseParamsPairs));
   parser.AddParamParser(kSortByParam, ConstructSortByParser(), SkipSortBy);
   parser.AddParamParser(kWithCursorParam, ConstructWithCursorParser(),
                         SkipCursorOptions);

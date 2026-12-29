@@ -334,6 +334,36 @@ class TestAggregateHybridDistance(ValkeySearchTestCaseBase):
                 "Error parsing value for the parameter `PARAMS` - Multiple "
                 "PARAMS are not allowed. Parameters can be defined only once")
 
+    def test_hybrid_params_ahead_of_localonly_after_a_clause(self):
+        """LOCALONLY after an aggregate clause is unexpected, as before."""
+        client: Valkey = self.server.get_new_client()
+        self._populate(client)
+        with pytest.raises(ResponseError) as e:
+            client.execute_command(
+                "FT.HYBRID", "idx", "SEARCH", "hello", "VSIM", "@vec", "$q",
+                "PARAMS", "2", "q", self.QUERY_VECTOR, "LOCALONLY")
+        assert str(e.value) == "Unexpected argument `LOCALONLY`"
+
+    def test_param_alias_from_a_second_params_below_1_3(self):
+        """Below 1.3.0 a second PARAMS is merged, and can name the alias."""
+        client: Valkey = self.server.get_new_client()
+        self._populate(client)
+        release = client.execute_command(
+            "CONFIG", "GET", "search.emulate-release")[1]
+        client.execute_command("CONFIG", "SET", "search.emulate-release",
+                               "1.2.0")
+        try:
+            reply = client.execute_command(
+                "FT.AGGREGATE", "idx", "*=>[KNN 4 @vec $q AS $alias]",
+                "PARAMS", "2", "q", self.QUERY_VECTOR,
+                "PARAMS", "2", "alias", "mydist",
+                "SORTBY", "2", "@mydist", "ASC", "DIALECT", "2")
+        finally:
+            client.execute_command("CONFIG", "SET", "search.emulate-release",
+                                   release)
+        assert [float(dict(zip(r[::2], r[1::2]))[b"mydist"])
+                for r in reply[1:]] == [0.0, 1.0, 4.0, 9.0]
+
     def test_hybrid_dialect_after_a_clause_is_range_checked(self):
         """DIALECT after an aggregate clause is checked as one ahead of it."""
         client: Valkey = self.server.get_new_client()

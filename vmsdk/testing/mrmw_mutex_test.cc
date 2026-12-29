@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <iostream>
 #include <thread>
+#include <vector>
 
 #include "absl/random/random.h"
 #include "absl/synchronization/blocking_counter.h"
@@ -274,6 +275,40 @@ TEST_F(MRMWMutexTest, VerifyMayProlong) {
   write_tasks_completed_notification.WaitForNotification();
   EXPECT_TRUE(thread_pool.MarkForStop(ThreadPool::StopMode::kGraceful).ok());
   thread_pool.JoinWorkers();
+}
+
+// Overlapping readers that each call SetMayProlong() after admission must not
+// keep a waiting writer out once the read quota is spent.
+TEST_F(MRMWMutexTest, OverlappingMayProlongReadersReleaseWriter) {
+  MRMWMutexOptions options;
+  options.read_quota_duration = absl::Milliseconds(10);
+  options.read_switch_grace_period = absl::Milliseconds(1);
+  options.write_quota_duration = absl::Milliseconds(1);
+  options.write_switch_grace_period = absl::Microseconds(200);
+  TimeSlicedMRMWMutex mrmw_mutex(options);
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> readers;
+  for (int i = 0; i < 8; ++i) {
+    readers.emplace_back([&] {
+      while (!stop) {
+        ReaderMutexLock lock(&mrmw_mutex);
+        lock.SetMayProlong();
+        absl::SleepFor(absl::Milliseconds(2));
+      }
+    });
+  }
+  absl::Notification write_granted;
+  std::thread writer([&] {
+    absl::SleepFor(absl::Milliseconds(50));
+    WriterMutexLock lock(&mrmw_mutex);
+    write_granted.Notify();
+  });
+  EXPECT_TRUE(write_granted.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  stop = true;
+  for (auto& reader : readers) {
+    reader.join();
+  }
+  writer.join();
 }
 
 TEST_F(MRMWMutexTest, InWritePhase) {

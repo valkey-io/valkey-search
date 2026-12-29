@@ -25,16 +25,14 @@ void ReaderMutexLock::SetMayProlong() {
   if (may_prolong_) {
     return;
   }
-  may_prolong_ = true;
-  mutex_->IncMayProlongCount();
+  may_prolong_ = mutex_->TryIncMayProlongCount();
 }
 
 void WriterMutexLock::SetMayProlong() {
   if (may_prolong_) {
     return;
   }
-  may_prolong_ = true;
-  mutex_->IncMayProlongCount();
+  may_prolong_ = mutex_->TryIncMayProlongCount();
 }
 
 TimeSlicedMRMWMutex::TimeSlicedMRMWMutex(const MRMWMutexOptions& options)
@@ -46,9 +44,13 @@ TimeSlicedMRMWMutex::TimeSlicedMRMWMutex(const MRMWMutexOptions& options)
   CHECK(write_quota_duration_ > write_switch_grace_period_);
 }
 
-void TimeSlicedMRMWMutex::IncMayProlongCount() {
+bool TimeSlicedMRMWMutex::TryIncMayProlongCount() {
   absl::MutexLock lock(&mutex_);
+  if (HasTimeQuotaExceeded() && GetWaiters(GetInverseMode(current_mode_)) > 0) {
+    return false;
+  }
   ++may_prolong_count_;
+  return true;
 }
 
 bool TimeSlicedMRMWMutex::InWritePhase() const {

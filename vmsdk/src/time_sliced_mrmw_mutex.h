@@ -149,6 +149,7 @@ class ABSL_LOCKABLE TimeSlicedMRMWMutex {
   uint32_t may_prolong_count_ ABSL_GUARDED_BY(mutex_){0};
   uint32_t ignore_time_quota_count_ ABSL_GUARDED_BY(mutex_){0};
   FRIEND_TEST(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter);
+  FRIEND_TEST(MRMWMutexTest, LateMayProlongDoesNotStarveWriter);
 };
 
 class ABSL_SCOPED_LOCKABLE ReaderMutexLock {

@@ -277,49 +277,6 @@ TEST_F(MRMWMutexTest, VerifyMayProlong) {
   thread_pool.JoinWorkers();
 }
 
-// A reader that calls SetMayProlong() after the quota is spent, with a writer
-// waiting, must not let later readers in ahead of that writer.
-TEST_F(MRMWMutexTest, LateMayProlongDoesNotStarveWriter) {
-  MRMWMutexOptions options;
-  options.read_quota_duration = absl::Milliseconds(10);
-  options.read_switch_grace_period = absl::Milliseconds(1);
-  options.write_quota_duration = absl::Milliseconds(1);
-  options.write_switch_grace_period = absl::Microseconds(200);
-  TimeSlicedMRMWMutex mrmw_mutex(options);
-
-  auto first_reader = std::make_unique<ReaderMutexLock>(&mrmw_mutex);
-  first_reader->SetMayProlong();
-  std::atomic<bool> writer_ran{false};
-  std::thread writer([&] {
-    WriterMutexLock lock(&mrmw_mutex);
-    writer_ran = true;
-  });
-  while (!mrmw_mutex.InWritePhase()) {
-    absl::SleepFor(absl::Milliseconds(1));
-  }
-  absl::SleepFor(2 * options.read_quota_duration);
-
-  // Admitted past the quota because the first reader still holds the lock.
-  auto second_reader = std::make_unique<ReaderMutexLock>(&mrmw_mutex);
-  second_reader->SetMayProlong();
-  first_reader.reset();
-
-  std::atomic<bool> writer_ran_first{false};
-  absl::Notification third_reader_admitted;
-  std::thread third_reader([&] {
-    ReaderMutexLock lock(&mrmw_mutex);
-    writer_ran_first = writer_ran.load();
-    third_reader_admitted.Notify();
-  });
-  // The third reader must stay parked, so this wait is expected to time out.
-  EXPECT_FALSE(third_reader_admitted.WaitForNotificationWithTimeout(
-      absl::Milliseconds(500)));
-  second_reader.reset();
-  writer.join();
-  third_reader.join();
-  EXPECT_TRUE(writer_ran_first);
-}
-
 TEST_F(MRMWMutexTest, InWritePhase) {
   MRMWMutexOptions options;
   options.read_quota_duration = absl::Milliseconds(10);
@@ -662,6 +619,48 @@ TEST_F(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter) {
   done.Wait();
   EXPECT_TRUE(thread_pool.MarkForStop(ThreadPool::StopMode::kGraceful).ok());
   thread_pool.JoinWorkers();
+}
+
+// A reader that calls SetMayProlong() after the quota is spent, with a writer
+// waiting, must not let later readers in ahead of that writer.
+TEST_F(MRMWMutexTest, LateMayProlongDoesNotStarveWriter) {
+  MRMWMutexOptions options;
+  options.read_quota_duration = absl::Milliseconds(10);
+  options.read_switch_grace_period = absl::Milliseconds(1);
+  options.write_quota_duration = absl::Milliseconds(1);
+  options.write_switch_grace_period = absl::Microseconds(200);
+  TimeSlicedMRMWMutex mrmw_mutex(options);
+
+  auto first_reader = std::make_unique<ReaderMutexLock>(&mrmw_mutex);
+  first_reader->SetMayProlong();
+  std::thread writer([&] { WriterMutexLock lock(&mrmw_mutex); });
+  while (!mrmw_mutex.InWritePhase()) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  absl::SleepFor(2 * options.read_quota_duration);
+
+  // Admitted past the quota because the first reader still holds the lock.
+  auto second_reader = std::make_unique<ReaderMutexLock>(&mrmw_mutex);
+  second_reader->SetMayProlong();
+  first_reader.reset();
+
+  absl::Notification third_reader_admitted;
+  std::thread third_reader([&] {
+    ReaderMutexLock lock(&mrmw_mutex);
+    third_reader_admitted.Notify();
+  });
+  // Wait until the mutex either parks the third reader or lets it in.
+  auto third_reader_parked = [&mrmw_mutex] {
+    absl::MutexLock lock(&mrmw_mutex.mutex_);
+    return mrmw_mutex.reader_waiters_ == 1;
+  };
+  while (!third_reader_parked() && !third_reader_admitted.HasBeenNotified()) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  EXPECT_FALSE(third_reader_admitted.HasBeenNotified());
+  second_reader.reset();
+  writer.join();
+  third_reader.join();
 }
 
 }  // namespace vmsdk

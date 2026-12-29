@@ -51,6 +51,10 @@ class VectorFlat : public VectorType<T> {
  public:
   using FlatIndex = hnswlib::BruteforceSearch<float, VectorRecord>;
 
+  // Validates a proto received from outside the module. It does not depend on
+  // T. See src/utils/proto_validation.h.
+  static absl::Status ValidateProto(const data_model::FlatAlgorithm &proto);
+
   static absl::StatusOr<std::shared_ptr<VectorFlat<T>>> Create(
       const data_model::VectorIndex &vector_index_proto,
       absl::string_view attribute_identifier,

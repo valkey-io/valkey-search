@@ -5,7 +5,7 @@ import random
 import struct
 
 import pytest
-from utils import find_local_key
+from utils import IndexingTestHelper, find_local_key
 from valkey.exceptions import ResponseError
 from valkey_search_test_case import ValkeySearchClusterTestCase, ValkeySearchTestCaseBase
 from valkeytestframework.conftest import resource_port_tracker
@@ -57,6 +57,7 @@ class TestManagedSparse(ValkeySearchTestCaseBase):
             "v", "VECTOR", "FLAT", 6,
             "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2",
         )
+        IndexingTestHelper.wait_for_backfill_complete_on_node(client, "idx")
 
     def test_sparse_document_limit(self):
         """Count encoded pairs, including zeros, on insert and replacement."""
@@ -355,6 +356,8 @@ class TestManagedSparseCluster(ValkeySearchClusterTestCase):
         client = self.new_cluster_client()
         client.execute_command("FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1, "doc:",
                                "SCHEMA", "s", "SPARSE", "region", "TAG")
+        nodes = [self.client_for_primary(i) for i in range(self.CLUSTER_SIZE)]
+        IndexingTestHelper.wait_for_indexing_complete_on_all_nodes(nodes, "idx")
         weights = {}
         for i in range(96):
             key = f"doc:{i:03d}".encode()
@@ -363,7 +366,6 @@ class TestManagedSparseCluster(ValkeySearchClusterTestCase):
                                       "region": str(i % 2)})
             if i % 2:
                 weights[key] = weight
-        nodes = [self.client_for_primary(i) for i in range(self.CLUSTER_SIZE)]
         assert all(node.dbsize() > 0 for node in nodes)
         query = sparse([(1, 1), (7, 2)])
         def correct():

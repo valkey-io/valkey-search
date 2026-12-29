@@ -4,6 +4,7 @@ import random
 
 import pytest
 from test_managed_sparse import search, sparse
+from utils import IndexingTestHelper
 from valkey_search_test_case import (ValkeySearchClusterTestCaseDebugMode,
                                      ValkeySearchTestCaseBase)
 from valkeytestframework.conftest import resource_port_tracker
@@ -14,6 +15,7 @@ def create_index(client):
     """Index sparse values and a filter field, including pre-existing HASHes."""
     client.execute_command("FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1,
                            "doc:", "SCHEMA", "s", "SPARSE", "region", "TAG")
+    IndexingTestHelper.wait_for_backfill_complete_on_node(client, "idx")
 
 
 def expect_hits(client, query, expected, predicate="*"):

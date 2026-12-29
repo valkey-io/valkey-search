@@ -93,6 +93,14 @@ bool Token::CheckSources() {
   return stop_.stop_requested();
 }
 
+std::optional<uint64_t> Token::RemainingMs() const {
+  if (deadline_ms_ == std::numeric_limits<long long>::max()) {
+    return std::nullopt;
+  }
+  const long long remaining = deadline_ms_ - ValkeyModule_Milliseconds();
+  return remaining > 0 ? static_cast<uint64_t>(remaining) : 0;
+}
+
 Token Make(long long timeout_ms, grpc::CallbackServerContext *context) {
   long long deadline_ms = timeout_ms + ValkeyModule_Milliseconds();
   return Token(deadline_ms, context, TimeoutPollFrequency.GetValue(),

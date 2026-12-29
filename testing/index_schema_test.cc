@@ -1326,6 +1326,132 @@ TEST_F(IndexSchemaRDBTest, SingleSlotNumberComputedOnCreate) {
   EXPECT_FALSE(multi_slot_schema->GetSingleSlotNumber().has_value());
 }
 
+// Filters are not validated with the rest of the schema; compiling one is part
+// of loading the index, and its failure must fail the load.
+TEST_F(IndexSchemaRDBTest, LoadFailsWhenFilterDoesNotCompile) {
+  std::vector<absl::string_view> key_prefixes = {"doc:"};
+  FakeSafeRDB with_good_filter, with_bad_filter;
+  for (auto *rdb : {&with_good_filter, &with_bad_filter}) {
+    auto index_schema = MockIndexSchema::Create(
+                            &fake_ctx_, "filter_idx", key_prefixes,
+                            std::make_unique<HashAttributeDataType>(), nullptr)
+                            .value();
+    VMSDK_EXPECT_OK(index_schema->RDBSave(rdb, {}));
+  }
+
+  ValkeyModuleCtx parent_ctx;
+  ValkeyModuleCtx scan_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(&parent_ctx))
+      .WillRepeatedly(Return(&scan_ctx));
+  auto load = [&](FakeSafeRDB &rdb, absl::string_view filter) {
+    RDBSectionIter iter(&rdb, 1);
+    auto section = iter.Next();
+    VMSDK_EXPECT_OK_STATUSOR(section);
+    auto proto = std::make_unique<data_model::IndexSchema>(
+        (*section)->index_schema_contents());
+    proto->set_filter(std::string(filter));
+    return IndexSchema::LoadFromRDB(&parent_ctx, nullptr, std::move(proto),
+                                    iter.IterateSupplementalContent())
+        .status();
+  };
+
+  VMSDK_EXPECT_OK(load(with_good_filter, "@a == 1"));
+  EXPECT_EQ(load(with_bad_filter, "@a ==").code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+// The index is built from the copy of each attribute saved ahead of its
+// contents. It must match the validated attribute in the schema, except for
+// initial_cap.
+TEST_F(IndexSchemaRDBTest, LoadRejectsSavedAttributeThatDiffersFromSchema) {
+  std::vector<absl::string_view> key_prefixes = {"doc:"};
+  auto save = [&](FakeSafeRDB &rdb) {
+    auto index_schema = MockIndexSchema::Create(
+                            &fake_ctx_, "copy_idx", key_prefixes,
+                            std::make_unique<HashAttributeDataType>(), nullptr)
+                            .value();
+    VMSDK_EXPECT_OK(index_schema->AddIndex(
+        "tag_attribute", "tag_identifier",
+        std::make_shared<indexes::Tag>(CreateTagIndexProto(",", false))));
+    VMSDK_EXPECT_OK(index_schema->AddIndex(
+        "flat_attribute", "flat_identifier",
+        indexes::VectorFlat<float>::Create(
+            CreateFlatVectorIndexProto(4, data_model::DISTANCE_METRIC_COSINE,
+                                       10, 100),
+            "flat_identifier",
+            data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0)
+            .value()));
+    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb, {}));
+  };
+  // Save everything before the expectation below, which the saves would miss.
+  constexpr int kLoads = 5;
+  FakeSafeRDB rdbs[kLoads];
+  for (auto &rdb : rdbs) {
+    save(rdb);
+  }
+
+  ValkeyModuleCtx parent_ctx;
+  ValkeyModuleCtx scan_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(&parent_ctx))
+      .WillRepeatedly(Return(&scan_ctx));
+  // Saves, then loads with the schema's copy of the attributes changed.
+  int loads = 0;
+  auto load = [&](absl::AnyInvocable<void(data_model::IndexSchema &)> change) {
+    RDBSectionIter iter(&rdbs[loads++], 1);
+    auto section = iter.Next();
+    VMSDK_EXPECT_OK_STATUSOR(section);
+    auto proto = std::make_unique<data_model::IndexSchema>(
+        (*section)->index_schema_contents());
+    change(*proto);
+    return IndexSchema::LoadFromRDB(&parent_ctx, nullptr, std::move(proto),
+                                    iter.IterateSupplementalContent())
+        .status();
+  };
+  auto attribute = [](data_model::IndexSchema &schema,
+                      absl::string_view alias) -> data_model::Attribute & {
+    for (auto &attribute : *schema.mutable_attributes()) {
+      if (attribute.alias() == alias) {
+        return attribute;
+      }
+    }
+    ADD_FAILURE() << "no attribute " << alias;
+    return *schema.add_attributes();
+  };
+
+  VMSDK_EXPECT_OK(load([](auto &) {}));
+  VMSDK_EXPECT_OK(load([&](auto &schema) {
+    attribute(schema, "flat_attribute")
+        .mutable_index()
+        ->mutable_vector_index()
+        ->set_initial_cap(1000);
+  }));
+
+  auto status = load([&](auto &schema) {
+    attribute(schema, "tag_attribute")
+        .mutable_index()
+        ->mutable_tag_index()
+        ->set_separator(";");
+  });
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(),
+              testing::HasSubstr("does not match the index schema"));
+
+  status = load([](auto &schema) { schema.clear_attributes(); });
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), testing::HasSubstr("Attribute.alias"));
+
+  // The fixture turns on debug mode, which setting a dev config needs.
+  auto &skip = options::GetSkipIndexSchemaValidation();
+  VMSDK_EXPECT_OK(skip.SetValue(true));
+  VMSDK_EXPECT_OK(load([&](auto &schema) {
+    attribute(schema, "tag_attribute")
+        .mutable_index()
+        ->mutable_tag_index()
+        ->set_separator(";");
+  }));
+  VMSDK_EXPECT_OK(skip.SetValue(false));
+}
+
 TEST_F(IndexSchemaRDBTest, SaveAndLoadSingleSlotNumber) {
   std::vector<absl::string_view> key_prefixes = {"doc:{slot2}:"};
   std::string index_schema_name_str("index_schema_name{slot2}");
@@ -1610,6 +1736,59 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   // Reset sharing setting
   VMSDK_EXPECT_OK(enable_sharing.SetValue(false));
   VectorRegistry::Construct(&fake_ctx_);
+}
+
+// Sections stored out of alias order still get text field numbers in alias
+// order.
+TEST_F(IndexSchemaRDBTest, LoadNumbersTextFieldsInAliasOrder)
+ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  data_model::IndexSchema proto;
+  proto.set_name("idx");
+  proto.add_subscribed_key_prefixes("doc:");
+  proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
+  proto.set_language(data_model::LANGUAGE_ENGLISH);
+  // Saved order, alias order and identifier order all differ.
+  for (auto [alias, identifier] :
+       {std::pair{"title", "x"}, std::pair{"body", "z"},
+        std::pair{"summary", "y"}}) {
+    auto *attribute = proto.add_attributes();
+    attribute->set_alias(alias);
+    attribute->set_identifier(identifier);
+    *attribute->mutable_index()->mutable_text_index() =
+        CreateTextIndexProto(/*with_suffix_trie=*/false, /*no_stem=*/false,
+                             /*weight=*/1.0);
+  }
+  FakeSafeRDB rdb_stream;
+  for (const auto &attribute : proto.attributes()) {
+    data_model::SupplementalContentHeader header;
+    header.set_type(data_model::SUPPLEMENTAL_CONTENT_INDEX_CONTENT);
+    *header.mutable_index_content_header()->mutable_attribute() = attribute;
+    VMSDK_EXPECT_OK(rdb_stream.SaveStringBuffer(header.SerializeAsString()));
+    // A chunk without content ends the section.
+    VMSDK_EXPECT_OK(rdb_stream.SaveStringBuffer(
+        data_model::SupplementalContentChunk().SerializeAsString()));
+  }
+
+  ValkeyModuleCtx parent_ctx;
+  ValkeyModuleCtx scan_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(&parent_ctx))
+      .WillRepeatedly(Return(&scan_ctx));
+  auto index_schema = IndexSchema::LoadFromRDB(
+      &parent_ctx, /*mutations_thread_pool=*/nullptr,
+      std::make_unique<data_model::IndexSchema>(proto),
+      SupplementalContentIter(&rdb_stream, proto.attributes_size()));
+  VMSDK_EXPECT_OK_STATUSOR(index_schema);
+
+  auto field_number = [&](absl::string_view alias) {
+    auto index = (*index_schema)->GetIndex(alias).value();
+    return dynamic_cast<const indexes::Text &>(*index).GetTextFieldNumber();
+  };
+  EXPECT_EQ(field_number("body"), 0);
+  EXPECT_EQ(field_number("summary"), 1);
+  EXPECT_EQ(field_number("title"), 2);
+  // Attribute positions keep the saved order.
+  EXPECT_EQ((*index_schema)->GetAttributePositionByAlias("title").value(), 0);
+  EXPECT_EQ((*index_schema)->GetAttributePositionByAlias("body").value(), 1);
 }
 
 TEST_F(IndexSchemaRDBTest, SaveAndLoadTextIndex)

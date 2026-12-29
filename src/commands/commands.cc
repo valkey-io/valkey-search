@@ -7,6 +7,8 @@
 
 #include "src/commands/commands.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -25,6 +27,8 @@
 #include "vmsdk/src/cluster_map.h"
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/info.h"
+#include "vmsdk/src/log.h"
+#include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/utils.h"
 
 namespace valkey_search {
@@ -199,11 +203,16 @@ absl::Status ExecuteCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
     // pool queue is too deep. Covers both fanout and single-node paths.
     // No scaling factor needed — each node protects its own queue via the
     // server-side check in coordinator/server.cc.
+    // Queued shard replies are not search load, so leave them out.
     auto configured_limit = options::GetMaxQueryQueueDepth().GetValue();
     if (configured_limit > 0) {
-      auto *thread_pool = ValkeySearch::Instance().GetReaderThreadPool();
+      size_t queued =
+          ValkeySearch::Instance().GetReaderThreadPool()->QueueSize();
+      auto *server = ValkeySearch::Instance().GetCoordinatorServer();
+      size_t replies = server ? server->QueuedShardReplyCount() : 0;
+      size_t searches = queued > replies ? queued - replies : 0;
       if (ForceQueueDepthExceeded.GetValue() ||
-          thread_pool->QueueSize() >= static_cast<size_t>(configured_limit)) {
+          searches >= static_cast<size_t>(configured_limit)) {
         return absl::ResourceExhaustedError(query::kQueueDepthMsg);
       }
     }
@@ -300,6 +309,44 @@ absl::Status QueryCommand::DispatchLocalAsync(ValkeyModuleCtx *ctx,
                                              async::Free, cmd->timeout_ms);
   cmd->blocked_client->MeasureTimeStart();
   return query::SearchAsync(std::move(cmd), pool, query::SearchMode::kLocal);
+}
+
+size_t QueryCommand::ContentNeededEnd(const query::SearchResult &result) const {
+  return result.GetSerializationRange(*this).end_index;
+}
+
+void QueryCommand::RestartWithFullContent(
+    std::unique_ptr<query::SearchParameters> self) const {
+  CHECK(self.get() == this);
+  vmsdk::VerifyMainThread();
+  auto &command = static_cast<QueryCommand &>(*self);
+  // The restart may use only the time left, at least 1 ms: its shards start
+  // their own timeouts when the request arrives.
+  if (auto remaining = command.cancellation_token.RemainingMs()) {
+    command.timeout_ms = std::max<uint64_t>(1, *remaining);
+  }
+  // Round 1's local search; its results are gone.
+  command.local_responder_.reset();
+  // Current targets: a slot that moved since round 1 is searched on its new
+  // owner.
+  auto ctx = vmsdk::MakeUniqueValkeyThreadSafeContext(nullptr);
+  auto search_targets = ComputeSearchTargetsT(ctx.get(), command);
+  if (search_targets.empty()) {
+    command.search_result.status =
+        absl::InternalError("No available nodes to execute the query");
+    command.QueryCompleteMainThread(std::move(self));
+    return;
+  }
+  auto status = query::fanout::PerformSearchFanoutAsync(
+      ctx.get(), search_targets,
+      ValkeySearch::Instance().GetCoordinatorClientPool(), std::move(self),
+      ValkeySearch::Instance().GetReaderThreadPool(),
+      query::fanout::ContentBounding::kDisabled);
+  if (!status.ok()) {
+    VMSDK_LOG_EVERY_N_SEC(WARNING, nullptr, 1)
+        << "Failed to restart FT.SEARCH with full content: "
+        << status.message();
+  }
 }
 
 absl::Status QueryCommand::DispatchFanoutAsync(

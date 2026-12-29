@@ -13,12 +13,14 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/optimization.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
@@ -33,6 +35,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "google/protobuf/repeated_ptr_field.h"
+#include "google/protobuf/util/message_differencer.h"
 #include "src/attribute.h"
 #include "src/attribute_data_type.h"
 #include "src/filter_expr.h"
@@ -49,6 +52,7 @@
 #include "src/metrics.h"
 #include "src/query/search.h"
 #include "src/rdb_serialization.h"
+#include "src/utils/proto_validation.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search.h"
 #include "src/valkey_search_options.h"
@@ -101,6 +105,10 @@ static auto config_rdb_validate_on_write =
 // is copied during the load, which can roughly double peak vector memory.
 static auto config_rdb_write_v3 =
     vmsdk::config::BooleanBuilder("rdb-write-v3", true).Dev().Build();
+static auto config_skip_index_schema_validation =
+    vmsdk::config::BooleanBuilder("skip-index-schema-validation", false)
+        .Dev()
+        .Build();
 
 namespace options {
 const vmsdk::config::Boolean &GetRdbWriteV2() {
@@ -109,6 +117,11 @@ const vmsdk::config::Boolean &GetRdbWriteV2() {
 
 const vmsdk::config::Boolean &GetRdbReadV2() {
   return dynamic_cast<const vmsdk::config::Boolean &>(*config_rdb_read_v2);
+}
+
+vmsdk::config::Boolean &GetSkipIndexSchemaValidation() {
+  return dynamic_cast<vmsdk::config::Boolean &>(
+      *config_skip_index_schema_validation);
 }
 }  // namespace options
 
@@ -262,6 +275,36 @@ absl::StatusOr<std::shared_ptr<indexes::IndexBase>> IndexFactory(
   }
 }
 
+// The order RDB saves attributes in. Text field numbers follow it.
+static bool InAliasOrder(absl::string_view a, absl::string_view b) {
+  return a < b;
+}
+
+// A text index takes the next field number when built, so build them all in
+// alias order. Returns them by alias.
+static absl::StatusOr<
+    absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>>>
+BuildTextIndexes(ValkeyModuleCtx *ctx, IndexSchema *index_schema,
+                 const data_model::IndexSchema &index_schema_proto) {
+  std::vector<const data_model::Attribute *> attributes;
+  for (const auto &attribute : index_schema_proto.attributes()) {
+    if (attribute.index().has_text_index()) {
+      attributes.push_back(&attribute);
+    }
+  }
+  std::sort(attributes.begin(), attributes.end(),
+            [](const auto *a, const auto *b) {
+              return InAliasOrder(a->alias(), b->alias());
+            });
+  absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>> indexes;
+  for (const auto *attribute : attributes) {
+    VMSDK_ASSIGN_OR_RETURN(
+        indexes[attribute->alias()],
+        IndexFactory(ctx, index_schema, *attribute, std::nullopt));
+  }
+  return indexes;
+}
+
 absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
     ValkeyModuleCtx *ctx, const data_model::IndexSchema &index_schema_proto,
     vmsdk::ThreadPool *mutations_thread_pool, bool skip_attributes,
@@ -298,10 +341,18 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
       vmsdk::DestructByMainThread<IndexSchema>{});
   VMSDK_RETURN_IF_ERROR(res->Init(ctx));
   if (!skip_attributes) {
+    VMSDK_ASSIGN_OR_RETURN(
+        auto text_indexes,
+        BuildTextIndexes(ctx, res.get(), index_schema_proto));
     for (const auto &attribute : index_schema_proto.attributes()) {
-      VMSDK_ASSIGN_OR_RETURN(
-          std::shared_ptr<indexes::IndexBase> index,
-          IndexFactory(ctx, res.get(), attribute, std::nullopt));
+      std::shared_ptr<indexes::IndexBase> index;
+      if (auto text = text_indexes.find(attribute.alias());
+          text != text_indexes.end()) {
+        index = text->second;
+      } else {
+        VMSDK_ASSIGN_OR_RETURN(
+            index, IndexFactory(ctx, res.get(), attribute, std::nullopt));
+      }
       VMSDK_RETURN_IF_ERROR(res->AddIndex(
           attribute.alias(), attribute.identifier(), index,
           {.sortable = attribute.sortable(), .unf = attribute.unf()}));
@@ -1453,7 +1504,7 @@ IndexSchema::GetSortedAttributes() const {
       std::reference_wrapper<const std::pair<const std::string, Attribute>>>
       sorted(attributes_.begin(), attributes_.end());
   std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
-    return a.get().first < b.get().first;
+    return InAliasOrder(a.get().first, b.get().first);
   });
   return sorted;
 }
@@ -2037,6 +2088,43 @@ static absl::Status SkipSupplementalContent(
   return absl::OkStatus();
 }
 
+namespace {
+
+// The RDB holds a copy of each attribute ahead of its index contents, and the
+// index is built from that copy. It must match the attribute of the same alias
+// in the schema, which SchemaManager validated. Only initial_cap may differ:
+// each copy saves the capacity when it was written, and foreground saves
+// before 1.3 ran alongside writer threads.
+absl::Status VerifySavedAttribute(const data_model::IndexSchema &schema,
+                                  const data_model::Attribute &saved) {
+  // SchemaManager logs the bypass once for the schema.
+  if (options::GetSkipIndexSchemaValidation().GetValue()) {
+    return absl::OkStatus();
+  }
+  auto it = absl::c_find_if(schema.attributes(), [&](const auto &attribute) {
+    return attribute.alias() == saved.alias();
+  });
+  if (it == schema.attributes().end()) {
+    return proto_validation::Invalid({saved, "alias"},
+                                     "not an attribute of the index schema");
+  }
+  google::protobuf::util::MessageDifferencer differencer;
+  differencer.IgnoreField(
+      data_model::VectorIndex::descriptor()->FindFieldByName("initial_cap"));
+  if (!differencer.Compare(*it, saved)) {
+    return proto_validation::Invalid({saved, ""},
+                                     "does not match the index schema");
+  }
+  if (saved.index().has_vector_index()) {
+    PROTOBUF_VALIDATE_FIELD(ValidateRange, saved.index().vector_index(),
+                            initial_cap, 1,
+                            std::numeric_limits<uint32_t>::max());
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
     ValkeyModuleCtx *ctx, vmsdk::ThreadPool *mutations_thread_pool,
     std::unique_ptr<data_model::IndexSchema> index_schema_proto,
@@ -2068,6 +2156,16 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
     index_schema->MarkAsDestructing();
   };
 
+  // Text sections can arrive out of alias order. A text index saves no content,
+  // so build the text indexes now.
+  absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>>
+      text_indexes;
+  if (!skip_loading_index_data) {
+    VMSDK_ASSIGN_OR_RETURN(
+        text_indexes,
+        BuildTextIndexes(ctx, index_schema.get(), *index_schema_proto));
+  }
+
   // A vector attribute's key labels precede its index content.
   absl::flat_hash_map<std::string, indexes::TrackedKeys> key_labels_by_alias;
   // Supplemental content will include indices and any content for them
@@ -2086,12 +2184,23 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
           VMSDK_LOG(DEBUG, nullptr)
               << "Loading Index Content for attribute: "
               << vmsdk::config::RedactIfNeeded(attribute.alias());
+          VMSDK_RETURN_IF_ERROR(
+              VerifySavedAttribute(*index_schema_proto, attribute));
           auto key_labels = key_labels_by_alias.extract(attribute.alias());
-          VMSDK_ASSIGN_OR_RETURN(
-              std::shared_ptr<indexes::IndexBase> index,
-              IndexFactory(ctx, index_schema.get(), attribute,
-                           supplemental_iter.IterateChunks(),
-                           key_labels ? &key_labels.mapped() : nullptr));
+          // Making the iterator reads the end marker, a text section's only
+          // chunk.
+          auto chunks = supplemental_iter.IterateChunks();
+          std::shared_ptr<indexes::IndexBase> index;
+          if (auto text = text_indexes.find(attribute.alias());
+              text != text_indexes.end()) {
+            index = text->second;
+          } else {
+            VMSDK_ASSIGN_OR_RETURN(
+                index,
+                IndexFactory(ctx, index_schema.get(), attribute,
+                             std::move(chunks),
+                             key_labels ? &key_labels.mapped() : nullptr));
+          }
           VMSDK_RETURN_IF_ERROR(index_schema->AddIndex(
               attribute.alias(), attribute.identifier(), index,
               {.sortable = attribute.sortable(), .unf = attribute.unf()}));
@@ -2302,7 +2411,7 @@ vmsdk::BlockedClientCategory IndexSchema::GetBlockedCategoryFromProto() const {
 }
 
 bool IndexSchema::PerformKeyContentionCheck(
-    const std::vector<indexes::Neighbor> &neighbors,
+    absl::Span<const indexes::Neighbor> neighbors,
     std::unique_ptr<query::SearchParameters> &&params) {
   const auto &dbkeyinfo_map = db_key_info_.Get();
   for (const auto &neighbor : neighbors) {

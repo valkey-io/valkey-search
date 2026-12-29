@@ -799,6 +799,24 @@ static RecordSet MakeDuplicateData(size_t distinct, size_t repeats) {
   return result;
 }
 
+// STDDEV must not lose the spread of values that share a large offset.
+TEST_F(AggregateExecTest, StddevReducerPrecisionTest) {
+  auto stddev = [&](const std::vector<double> &n1) {
+    auto param = MakeStages("groupby 1 @n2 reduce stddev 1 @n1");
+    RecordSet records(nullptr);
+    for (double v : n1) {
+      records.emplace_back(RecordWithValue(expr::Value(v), 0));
+    }
+    EXPECT_TRUE((param->stages_[0]->Execute(records)).ok());
+    EXPECT_EQ(records.size(), 1);
+    auto record = records.pop_front();
+    EXPECT_TRUE(record->fields_.at(2).IsDouble());
+    return *record->fields_.at(2).AsDouble();
+  };
+  EXPECT_DOUBLE_EQ(stddev({1e9, 1e9 + 1}), std::sqrt(0.5));
+  EXPECT_DOUBLE_EQ(stddev({1e15, 1e15 + 2, 1e15 + 4}), 2.0);
+}
+
 TEST_F(AggregateExecTest, CountDistinctishSmallDataset) {
   auto param = MakeStages("groupby 1 @n2 reduce count_distinctish 1 @n1");
   auto records = MakeData(4);

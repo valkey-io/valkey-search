@@ -181,8 +181,7 @@ class IndexSchema : public KeyspaceEventSubscription,
                         std::shared_ptr<indexes::IndexBase> index,
                         AttributeOptions options = {});
 
-  // `aliases` (owned by SchemaManager) is emitted in the FT.INFO reply.
-  // IndexSchema does not store aliases itself.
+  // `aliases` come from SchemaManager.
   void RespondWithInfo(ValkeyModuleCtx *ctx,
                        std::vector<std::string> aliases = {}) const;
 
@@ -246,16 +245,28 @@ class IndexSchema : public KeyspaceEventSubscription,
   std::shared_ptr<indexes::text::TextIndexSchema> GetTextIndexSchema() const {
     return text_index_schema_;
   }
-  inline uint64_t GetFingerprint() const { return fingerprint_; }
-  inline uint32_t GetVersion() const { return version_; }
+  inline uint64_t GetFingerprint() const {
+    return fingerprint_.load(std::memory_order_relaxed);
+  }
+  inline uint32_t GetVersion() const {
+    return version_.load(std::memory_order_relaxed);
+  }
+  // False until SetVersion has run: version 0 is also a real metadata version,
+  // so GetVersion() == 0 does not tell a stamped schema from an unstamped one.
+  inline bool IsVersionStamped() const {
+    return version_stamped_.load(std::memory_order_relaxed);
+  }
   inline const std::optional<uint32_t> &GetQueryTimeoutMs() const {
     return query_timeout_ms_;
   }
 
   inline void SetFingerprint(uint64_t fingerprint) {
-    fingerprint_ = fingerprint;
+    fingerprint_.store(fingerprint, std::memory_order_relaxed);
   }
-  inline void SetVersion(uint32_t version) { version_ = version; }
+  inline void SetVersion(uint32_t version) {
+    version_.store(version, std::memory_order_relaxed);
+    version_stamped_.store(true, std::memory_order_relaxed);
+  }
 
   void OnKeyspaceNotification(ValkeyModuleCtx *ctx, int type, const char *event,
                               ValkeyModuleString *key) override;
@@ -282,9 +293,8 @@ class IndexSchema : public KeyspaceEventSubscription,
   int GetTextAttributeCount() const;
   int GetTextItemCount() const;
 
-  virtual absl::Status RDBSave(
-      SafeRDB *rdb,
-      std::vector<data_model::IndexSchema::Alias> aliases = {}) const;
+  virtual absl::Status RDBSave(SafeRDB *rdb,
+                               std::vector<std::string> aliases = {}) const;
   absl::Status SaveIndexExtension(RDBChunkOutputStream output) const;
   absl::Status LoadIndexExtension(ValkeyModuleCtx *ctx,
                                   RDBChunkInputStream input);
@@ -314,13 +324,9 @@ class IndexSchema : public KeyspaceEventSubscription,
   void ProcessSingleMutationAsync(ValkeyModuleCtx *ctx, bool from_backfill,
                                   const Key &key,
                                   vmsdk::StopWatch *delay_capturer);
-  // Serializes the schema to a proto. `aliases` (owned by SchemaManager's
-  // Forward_Alias_Map) is injected into the proto's aliases field so that
-  // RDB serialization persists aliases without IndexSchema having to store
-  // them. IndexSchema itself is unaware of aliases; SchemaManager is the
-  // single source of truth.
+  // `aliases` come from SchemaManager and are written to the proto for the RDB.
   std::unique_ptr<data_model::IndexSchema> ToProto(
-      std::vector<data_model::IndexSchema::Alias> aliases = {}) const;
+      std::vector<std::string> aliases = {}) const;
 
   using MutatedAttributes = absl::flat_hash_map<std::string, AttributeData>;
   struct DocumentMutation {
@@ -552,8 +558,9 @@ class IndexSchema : public KeyspaceEventSubscription,
   absl::flat_hash_set<std::string> all_text_identifiers_;
   absl::flat_hash_set<std::string> suffix_text_identifiers_;
   bool loaded_v2_{false};
-  uint64_t fingerprint_{0};
-  uint32_t version_{0};
+  std::atomic<uint64_t> fingerprint_{0};
+  std::atomic<uint32_t> version_{0};
+  std::atomic<bool> version_stamped_{false};
   bool skip_initial_scan_{false};
   std::optional<uint32_t> query_timeout_ms_;
 

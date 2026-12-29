@@ -203,6 +203,7 @@ TEST_F(SearchConverterTest, VectorScoreOnlyRoundTrips) {
   for (bool value : {false, true}) {
     UnitTestSearchParameters parameters;
     parameters.index_schema_name = "index_schema_name";
+    parameters.index_schema = index_schema_;
     parameters.score_as = vmsdk::MakeUniqueValkeyString("__score");
     parameters.vector_score_only = value;
 
@@ -226,6 +227,7 @@ TEST_F(SearchConverterTest, IsMatchAllRoundTrips) {
   for (bool value : {false, true}) {
     UnitTestSearchParameters parameters;
     parameters.index_schema_name = "index_schema_name";
+    parameters.index_schema = index_schema_;
     parameters.score_as = vmsdk::MakeUniqueValkeyString("__score");
     parameters.filter_parse_results.is_match_all = value;
     // Match-all carries no predicate and no operations; the flag is the only
@@ -248,6 +250,7 @@ TEST_F(SearchConverterTest, ForceContentProcessingRoundTrips) {
   for (bool value : {false, true}) {
     UnitTestSearchParameters parameters;
     parameters.index_schema_name = "index_schema_name";
+    parameters.index_schema = index_schema_;
     parameters.score_as = vmsdk::MakeUniqueValkeyString("__score");
     parameters.no_content = true;
     parameters.force_content_processing = value;
@@ -268,6 +271,7 @@ TEST_F(SearchConverterTest, ForceContentProcessingRoundTrips) {
 TEST_F(SearchConverterTest, SortByLookupKeyFlagRoundTrips) {
   UnitTestSearchParameters parameters;
   parameters.index_schema_name = "index_schema_name";
+  parameters.index_schema = index_schema_;
   parameters.score_as = vmsdk::MakeUniqueValkeyString("__score");
   auto request = ParametersToGRPCSearchRequest(parameters);
   ASSERT_NE(request, nullptr);
@@ -285,9 +289,25 @@ TEST_F(SearchConverterTest, SortByLookupKeyFlagRoundTrips) {
   EXPECT_FALSE(from_old_coordinator.sortby_by_lookup_key);
 }
 
+// The shard looks the name up as a real index, so a command that named the
+// index through an alias must send the resolved name, whichever alias it used.
+TEST_F(SearchConverterTest, FanoutRequestCarriesResolvedIndexName) {
+  for (absl::string_view alias : {"alias_a", "alias_b"}) {
+    UnitTestSearchParameters parameters;
+    parameters.index_schema_name = std::string(alias);
+    parameters.index_schema = index_schema_;
+    parameters.score_as = vmsdk::MakeUniqueValkeyString("__score");
+
+    auto request = ParametersToGRPCSearchRequest(parameters);
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(request->index_schema_name(), "index_schema_name");
+  }
+}
+
 TEST_F(SearchConverterTest, EfRuntimePresenceRoundTrips) {
   UnitTestSearchParameters omitted;
   omitted.index_schema_name = "index_schema_name";
+  omitted.index_schema = index_schema_;
   omitted.score_as = vmsdk::MakeUniqueValkeyString("__score");
 
   auto omitted_request = ParametersToGRPCSearchRequest(omitted);
@@ -301,6 +321,7 @@ TEST_F(SearchConverterTest, EfRuntimePresenceRoundTrips) {
 
   UnitTestSearchParameters explicit_value;
   explicit_value.index_schema_name = "index_schema_name";
+  explicit_value.index_schema = index_schema_;
   explicit_value.score_as = vmsdk::MakeUniqueValkeyString("__score");
   explicit_value.ef = 200;
 
@@ -321,6 +342,7 @@ TEST_F(SearchConverterTest, HybridPolicyRoundTrips) {
         query::HybridPolicy::kAdHocBruteForce}) {
     UnitTestSearchParameters parameters;
     parameters.index_schema_name = "index_schema_name";
+    parameters.index_schema = index_schema_;
     parameters.score_as = vmsdk::MakeUniqueValkeyString("__score");
     parameters.hybrid_policy = value;
 

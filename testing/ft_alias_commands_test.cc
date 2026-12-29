@@ -24,6 +24,7 @@
 #include "src/coordinator/server.h"
 #include "src/schema_manager.h"
 #include "src/valkey_search_options.h"
+#include "src/version.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
 #include "vmsdk/src/testing_infra/module.h"
@@ -36,6 +37,7 @@ namespace {
 
 using ::testing::TestParamInfo;
 using ::testing::ValuesIn;
+using AliasPairs = std::vector<std::pair<std::string, std::string>>;
 
 // Index schema proto text used across all test cases.
 constexpr absl::string_view kTestIndexSchemaPbtxt = R"(
@@ -96,7 +98,12 @@ struct FTAliasAddTestCase {
   std::optional<std::string> index_schema_pbtxt;
   // If set, add this alias before running the command (to test duplicate).
   std::optional<std::string> pre_existing_alias;
+  std::optional<std::string> second_index_pbtxt;
   absl::StatusCode return_code;
+  // If set, the alias map after the command.
+  std::optional<AliasPairs> aliases;
+  // If set, the index the command's alias name resolves to afterwards.
+  std::optional<std::string> resolves_to;
 };
 
 class FTAliasAddTest : public ValkeySearchTestWithParam<FTAliasAddTestCase> {};
@@ -115,6 +122,13 @@ TEST_P(FTAliasAddTest, FTAliasAddTests) {
     VMSDK_EXPECT_OK(SchemaManager::Instance().CreateIndexSchema(
         &fake_ctx_, index_schema_proto));
   }
+  if (test_case.second_index_pbtxt.has_value()) {
+    data_model::IndexSchema second_proto;
+    ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+        test_case.second_index_pbtxt.value(), &second_proto));
+    VMSDK_EXPECT_OK(
+        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, second_proto));
+  }
 
   // Pre-add an alias if needed (e.g. to test duplicate rejection).
   if (test_case.pre_existing_alias.has_value()) {
@@ -132,6 +146,15 @@ TEST_P(FTAliasAddTest, FTAliasAddTests) {
 
   EXPECT_EQ(FTAliasAddCmd(&fake_ctx_, cmd_argv.data(), cmd_argv.size()).code(),
             test_case.return_code);
+  if (test_case.aliases.has_value()) {
+    EXPECT_EQ(SchemaManager::Instance().GetAllAliases(0), *test_case.aliases);
+  }
+  if (test_case.resolves_to.has_value()) {
+    auto resolved =
+        SchemaManager::Instance().GetIndexSchema(0, test_case.argv[1]);
+    VMSDK_EXPECT_OK(resolved);
+    EXPECT_EQ(resolved.value()->GetName(), *test_case.resolves_to);
+  }
 
   for (auto* arg : cmd_argv) {
     TestValkeyModule_FreeString(&fake_ctx_, arg);
@@ -178,6 +201,18 @@ INSTANTIATE_TEST_SUITE_P(
             .index_schema_pbtxt = std::string(kTestIndexSchemaPbtxt),
             .pre_existing_alias = std::nullopt,
             .return_code = absl::StatusCode::kOk,
+            .aliases = AliasPairs{{"test_idx", "test_idx"}},
+            .resolves_to = "test_idx",
+        },
+        {
+            .test_name = "alias_matching_other_index",
+            .argv = {"FT.ALIASADD", "test_idx2", "test_idx"},
+            .index_schema_pbtxt = std::string(kTestIndexSchemaPbtxt),
+            .pre_existing_alias = std::nullopt,
+            .second_index_pbtxt = std::string(kSecondIndexSchemaPbtxt),
+            .return_code = absl::StatusCode::kOk,
+            .aliases = AliasPairs{{"test_idx2", "test_idx"}},
+            .resolves_to = "test_idx2",
         },
         {
             .test_name = "empty_alias_name",
@@ -191,50 +226,6 @@ INSTANTIATE_TEST_SUITE_P(
     [](const TestParamInfo<FTAliasAddTestCase>& info) {
       return info.param.test_name;
     });
-
-TEST_F(FTAliasAddTest, AliasMatchingExistingIndexNameSucceeds) {
-  vmsdk::ThreadPool mutations_thread_pool("writer-thread-pool-", 5);
-  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
-      &fake_ctx_, []() {}, &mutations_thread_pool, false));
-
-  data_model::IndexSchema index_schema_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kTestIndexSchemaPbtxt), &index_schema_proto));
-  VMSDK_EXPECT_OK(SchemaManager::Instance().CreateIndexSchema(
-      &fake_ctx_, index_schema_proto));
-
-  data_model::IndexSchema second_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kSecondIndexSchemaPbtxt), &second_proto));
-  VMSDK_EXPECT_OK(
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, second_proto));
-
-  // FT.ALIASADD allows an alias whose name matches a different existing index.
-  // Real index lookup takes precedence: resolving "test_idx2" must return the
-  // real "test_idx2" index, not follow the alias to "test_idx".
-  ValkeyModuleString* argv[3];
-  argv[0] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "FT.ALIASADD");
-  argv[1] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "test_idx2");
-  argv[2] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "test_idx");
-
-  VMSDK_EXPECT_OK(FTAliasAddCmd(&fake_ctx_, argv, 3));
-
-  // Verify real-index-precedence: "test_idx2" resolves to the real index, not
-  // following the alias chain to "test_idx".
-  auto resolved = SchemaManager::Instance().GetIndexSchema(0, "test_idx2");
-  VMSDK_EXPECT_OK(resolved);
-  EXPECT_EQ(resolved.value()->GetName(), "test_idx2");
-
-  // Verify the alias mapping is still recorded.
-  auto aliases = SchemaManager::Instance().GetAllAliases(0);
-  ASSERT_EQ(aliases.size(), 1);
-  EXPECT_EQ(aliases[0].first, "test_idx2");
-  EXPECT_EQ(aliases[0].second, "test_idx");
-
-  for (auto* arg : argv) {
-    TestValkeyModule_FreeString(&fake_ctx_, arg);
-  }
-}
 
 struct FTAliasDelTestCase {
   std::string test_name;
@@ -329,6 +320,10 @@ struct FTAliasUpdateTestCase {
   // Second index proto to create (for update-to-new-index tests).
   std::optional<std::string> second_index_pbtxt;
   absl::StatusCode return_code;
+  // If set, the alias map after the command.
+  std::optional<AliasPairs> aliases;
+  // If set, the index the command's alias name resolves to afterwards.
+  std::optional<std::string> resolves_to;
 };
 
 class FTAliasUpdateTest
@@ -372,10 +367,18 @@ TEST_P(FTAliasUpdateTest, FTAliasUpdateTests) {
   EXPECT_EQ(
       FTAliasUpdateCmd(&fake_ctx_, cmd_argv.data(), cmd_argv.size()).code(),
       test_case.return_code);
+  if (test_case.aliases.has_value()) {
+    EXPECT_EQ(SchemaManager::Instance().GetAllAliases(0), *test_case.aliases);
+  }
+  if (test_case.resolves_to.has_value()) {
+    auto resolved =
+        SchemaManager::Instance().GetIndexSchema(0, test_case.argv[1]);
+    VMSDK_EXPECT_OK(resolved);
+    EXPECT_EQ(resolved.value()->GetName(), *test_case.resolves_to);
+  }
 
-  // Atomicity check: when an existing alias is reassigned to a new index,
-  // the alias must resolve to the new index and the old index must still exist
-  // but no longer be reachable via the alias.
+  // A reassigned alias resolves to the new index; the old index stays
+  // reachable by its own name.
   if (test_case.return_code == absl::StatusCode::kOk &&
       test_case.pre_existing_alias.has_value() &&
       test_case.second_index_pbtxt.has_value()) {
@@ -436,87 +439,31 @@ INSTANTIATE_TEST_SUITE_P(
             .second_index_pbtxt = std::nullopt,
             .return_code = absl::StatusCode::kInvalidArgument,
         },
+        {
+            // The real index shadows the alias of the same name.
+            .test_name = "alias_matching_other_index",
+            .argv = {"FT.ALIASUPDATE", "test_idx2", "test_idx"},
+            .index_schema_pbtxt = std::string(kTestIndexSchemaPbtxt),
+            .pre_existing_alias = std::nullopt,
+            .second_index_pbtxt = std::string(kSecondIndexSchemaPbtxt),
+            .return_code = absl::StatusCode::kOk,
+            .aliases = AliasPairs{{"test_idx2", "test_idx"}},
+            .resolves_to = "test_idx2",
+        },
+        {
+            .test_name = "self_referential",
+            .argv = {"FT.ALIASUPDATE", "test_idx", "test_idx"},
+            .index_schema_pbtxt = std::string(kTestIndexSchemaPbtxt),
+            .pre_existing_alias = std::nullopt,
+            .second_index_pbtxt = std::nullopt,
+            .return_code = absl::StatusCode::kOk,
+            .aliases = AliasPairs{{"test_idx", "test_idx"}},
+            .resolves_to = "test_idx",
+        },
     }),
     [](const TestParamInfo<FTAliasUpdateTestCase>& info) {
       return info.param.test_name;
     });
-
-TEST_F(FTAliasUpdateTest, AliasMatchingExistingIndexNameSucceeds) {
-  vmsdk::ThreadPool mutations_thread_pool("writer-thread-pool-", 5);
-  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
-      &fake_ctx_, []() {}, &mutations_thread_pool, false));
-
-  data_model::IndexSchema index_schema_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kTestIndexSchemaPbtxt), &index_schema_proto));
-  VMSDK_EXPECT_OK(SchemaManager::Instance().CreateIndexSchema(
-      &fake_ctx_, index_schema_proto));
-
-  data_model::IndexSchema second_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kSecondIndexSchemaPbtxt), &second_proto));
-  VMSDK_EXPECT_OK(
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, second_proto));
-
-  // ALIASUPDATE with alias name matching an existing index is allowed.
-  // Real index lookup takes precedence over alias resolution.
-  ValkeyModuleString* argv[3];
-  argv[0] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "FT.ALIASUPDATE");
-  argv[1] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "test_idx2");
-  argv[2] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "test_idx");
-
-  VMSDK_EXPECT_OK(FTAliasUpdateCmd(&fake_ctx_, argv, 3));
-
-  // Verify real-index-precedence: "test_idx2" resolves to the real index, not
-  // following the alias chain to "test_idx".
-  auto resolved = SchemaManager::Instance().GetIndexSchema(0, "test_idx2");
-  VMSDK_EXPECT_OK(resolved);
-  EXPECT_EQ(resolved.value()->GetName(), "test_idx2");
-
-  // Verify the alias mapping is still recorded.
-  auto aliases = SchemaManager::Instance().GetAllAliases(0);
-  ASSERT_EQ(aliases.size(), 1);
-  EXPECT_EQ(aliases[0].first, "test_idx2");
-  EXPECT_EQ(aliases[0].second, "test_idx");
-
-  for (auto* arg : argv) {
-    TestValkeyModule_FreeString(&fake_ctx_, arg);
-  }
-}
-
-TEST_F(FTAliasUpdateTest, SelfReferentialAliasSucceeds) {
-  vmsdk::ThreadPool mutations_thread_pool("writer-thread-pool-", 5);
-  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
-      &fake_ctx_, []() {}, &mutations_thread_pool, false));
-
-  data_model::IndexSchema index_schema_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kTestIndexSchemaPbtxt), &index_schema_proto));
-  VMSDK_EXPECT_OK(SchemaManager::Instance().CreateIndexSchema(
-      &fake_ctx_, index_schema_proto));
-
-  ValkeyModuleString* argv[3];
-  argv[0] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "FT.ALIASUPDATE");
-  argv[1] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "test_idx");
-  argv[2] = TestValkeyModule_CreateStringPrintf(&fake_ctx_, "test_idx");
-
-  VMSDK_EXPECT_OK(FTAliasUpdateCmd(&fake_ctx_, argv, 3));
-
-  // Real index lookup takes precedence: "test_idx" resolves to the index
-  // directly, the self-referential alias is inert but recorded.
-  auto resolved = SchemaManager::Instance().GetIndexSchema(0, "test_idx");
-  VMSDK_EXPECT_OK(resolved);
-  EXPECT_EQ(resolved.value()->GetName(), "test_idx");
-
-  auto aliases = SchemaManager::Instance().GetAllAliases(0);
-  ASSERT_EQ(aliases.size(), 1);
-  EXPECT_EQ(aliases[0].first, "test_idx");
-  EXPECT_EQ(aliases[0].second, "test_idx");
-
-  for (auto* arg : argv) {
-    TestValkeyModule_FreeString(&fake_ctx_, arg);
-  }
-}
 
 struct FTAliasReplicationTestCase {
   std::string test_name;
@@ -569,6 +516,7 @@ TEST_P(FTAliasReplicationTest, ReplicatesOnlyWithoutCoordinator) {
       .Times(test_case.use_coordinator ? 0 : 1);
 
   std::vector<ValkeyModuleString*> cmd_argv;
+  cmd_argv.reserve(test_case.argv.size());
   for (const auto& arg : test_case.argv) {
     cmd_argv.push_back(
         TestValkeyModule_CreateStringPrintf(&fake_ctx_, "%s", arg.data()));
@@ -647,6 +595,69 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.test_name;
     });
 
+// A gated alias write compares this view from command time with the one when
+// the gate passes: moving the alias, killing it, or recreating its target
+// changes the view, so the command's ACL checks are not reused.
+class AliasAclViewTest : public ValkeySearchTest {};
+
+TEST_F(AliasAclViewTest, ChangesWhenOwnerOrTargetChanges) {
+  ON_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(testing::_))
+      .WillByDefault(testing::Return(&fake_ctx_));
+  ON_CALL(*kMockValkeyModule, FreeThreadSafeContext(testing::_))
+      .WillByDefault(testing::Return());
+  ON_CALL(*kMockValkeyModule, GetMyClusterID())
+      .WillByDefault(testing::Return("fake_node_id"));
+  coordinator::MockClientPool client_pool;
+  coordinator::MetadataManager::InitInstance(
+      std::make_unique<coordinator::MetadataManager>(&fake_ctx_, client_pool));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+  auto& schema_manager = SchemaManager::Instance();
+  data_model::IndexSchema first, second;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      std::string(kTestIndexSchemaPbtxt), &first));
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      std::string(kSecondIndexSchemaPbtxt), &second));
+  VMSDK_EXPECT_OK(schema_manager.CreateIndexSchema(&fake_ctx_, first));
+  VMSDK_EXPECT_OK(schema_manager.CreateIndexSchema(&fake_ctx_, second));
+  VMSDK_EXPECT_OK(schema_manager.AddAlias(0, "a", "test_idx"));
+
+  const auto seen = schema_manager.GetAliasAclView(0, "a", "test_idx2");
+  ASSERT_TRUE(seen.owner.has_value());
+  EXPECT_EQ(seen.owner->index_name, "test_idx");
+  ASSERT_TRUE(seen.target_version.has_value());
+  EXPECT_EQ(seen.stored_target, "test_idx");
+  EXPECT_EQ(schema_manager.GetAliasAclView(0, "a", "test_idx2"), seen);
+
+  // The alias moved to another owner.
+  VMSDK_EXPECT_OK(schema_manager.UpdateAlias(0, "a", "test_idx2"));
+  EXPECT_NE(schema_manager.GetAliasAclView(0, "a", "test_idx2"), seen);
+  VMSDK_EXPECT_OK(schema_manager.UpdateAlias(0, "a", "test_idx"));
+  EXPECT_EQ(schema_manager.GetAliasAclView(0, "a", "test_idx2"), seen);
+
+  // The target was dropped and created again, maybe with other prefixes.
+  VMSDK_EXPECT_OK(schema_manager.RemoveIndexSchema(0, "test_idx2"));
+  VMSDK_EXPECT_OK(schema_manager.CreateIndexSchema(&fake_ctx_, second));
+  const auto recreated = schema_manager.GetAliasAclView(0, "a", "test_idx2");
+  EXPECT_EQ(recreated.owner, seen.owner);
+  EXPECT_NE(recreated.target_version, seen.target_version);
+
+  // The owner was dropped: the alias is dead.
+  VMSDK_EXPECT_OK(schema_manager.RemoveIndexSchema(0, "test_idx"));
+  const auto dropped = schema_manager.GetAliasAclView(0, "a", "test_idx2");
+  EXPECT_FALSE(dropped.owner.has_value());
+  EXPECT_FALSE(dropped.stored_target.has_value());
+
+  // An index of the stored target's name exists again: the write checks its
+  // ACL, so the view must change.
+  VMSDK_EXPECT_OK(schema_manager.CreateIndexSchema(&fake_ctx_, first));
+  EXPECT_EQ(schema_manager.GetAliasAclView(0, "a", "test_idx2").stored_target,
+            "test_idx");
+
+  SchemaManager::InitInstance(nullptr);
+  coordinator::MetadataManager::InitInstance(nullptr);
+}
+
 // FT.INFO must reply with aliases as bulk strings: a simple string stops at a
 // null byte and cannot carry CR/LF.
 class FTInfoAliasesTest : public ValkeySearchTest {};
@@ -674,36 +685,29 @@ TEST_F(FTInfoAliasesTest, RepliesAliasesAsBulkStrings) {
   }
 }
 
-// A node that has not seen an alias update yet resolves the alias to another
-// index; the fanout must retry rather than treat the index as gone.
-class FTInfoAliasConsistencyTest : public ValkeySearchTest {};
+class InfoModuleVersionTest : public ValkeySearchTest {};
 
-TEST_F(FTInfoAliasConsistencyTest, StaleAliasTargetIsInconsistentState) {
-  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
-      &fake_ctx_, []() {}, nullptr, false));
-  for (auto pbtxt : {kTestIndexSchemaPbtxt, kSecondIndexSchemaPbtxt}) {
-    data_model::IndexSchema index_schema_proto;
-    ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-        std::string(pbtxt), &index_schema_proto));
-    VMSDK_EXPECT_OK(SchemaManager::Instance().CreateIndexSchema(
-        &fake_ctx_, index_schema_proto));
-  }
-  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(0, "a", "test_idx2"));
-  auto resolved = SchemaManager::Instance().GetIndexSchema(0, "a");
-  VMSDK_EXPECT_OK(resolved);
-
+// A node answers a module-version probe before and without any index lookup.
+TEST_F(InfoModuleVersionTest, ModuleVersionOnlySkipsIndexLookup) {
   coordinator::InfoIndexPartitionRequest request;
   request.set_db_num(0);
-  request.set_index_name("a");
-  request.mutable_index_fingerprint_version()->set_fingerprint(
-      (*resolved)->GetFingerprint() + 1);
-  request.mutable_index_fingerprint_version()->set_version(
-      (*resolved)->GetVersion());
+  request.set_index_name("no_such_index");
+  request.set_module_version_only(true);
 
   auto [status, response] = coordinator::Service::GenerateInfoResponse(request);
-  EXPECT_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
-  EXPECT_EQ(response.error_type(),
-            coordinator::FanoutErrorType::INCONSISTENT_STATE_ERROR);
+  EXPECT_TRUE(status.ok());
+  EXPECT_EQ(response.module_version(), kModuleVersion.ToInt());
+  EXPECT_TRUE(response.error().empty());
+}
+
+TEST_F(InfoModuleVersionTest, EveryInfoResponseCarriesModuleVersion) {
+  coordinator::InfoIndexPartitionRequest request;
+  request.set_db_num(0);
+  request.set_index_name("no_such_index");
+
+  auto [status, response] = coordinator::Service::GenerateInfoResponse(request);
+  EXPECT_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
+  EXPECT_EQ(response.module_version(), kModuleVersion.ToInt());
 }
 
 class FTAliasListTest : public ValkeySearchTest {

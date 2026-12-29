@@ -10,11 +10,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
@@ -52,6 +55,10 @@ constexpr float kMetadataBroadcastJitterRatio = 0.5;
 }  // namespace
 
 CONTROLLED_BOOLEAN(PauseHandleClusterMessage, false);
+// Test only. While set, this node sends no metadata broadcasts. The periodic
+// broadcast resumes once it is cleared.
+CONTROLLED_BOOLEAN(PauseMetadataBroadcastSend, false);
+CONTROLLED_BOOLEAN(PauseReconcileApply, false);
 // Makes every metadata entry that would be validated fail validation.
 CONTROLLED_BOOLEAN(ForceMetadataValidationFailure, false);
 
@@ -236,6 +243,16 @@ absl::StatusOr<google::protobuf::Any> MetadataManager::GetEntryContent(
   return entry->content();
 }
 
+absl::StatusOr<IndexFingerprintVersion>
+MetadataManager::GetEntryFingerprintVersion(absl::string_view type_name,
+                                            const ObjName &obj_name) const {
+  VMSDK_ASSIGN_OR_RETURN(auto entry, GetEntry(type_name, obj_name));
+  IndexFingerprintVersion result;
+  result.set_fingerprint(entry->fingerprint());
+  result.set_version(entry->version());
+  return result;
+}
+
 absl::StatusOr<IndexFingerprintVersion> MetadataManager::CreateEntry(
     absl::string_view type_name, const ObjName &obj_name,
     std::unique_ptr<google::protobuf::Any> contents) {
@@ -255,6 +272,10 @@ absl::StatusOr<IndexFingerprintVersion> MetadataManager::CreateEntry(
       version = inner_it->second.version() + 1;
     }
   }
+  if (rt_it->second.version_above_top_level) {
+    version =
+        std::max(version, metadata.version_header().top_level_version() + 1);
+  }
   VMSDK_ASSIGN_OR_RETURN(
       auto fingerprint,
       ComputeFingerprint(type_name, *contents, registered_types));
@@ -273,6 +294,10 @@ absl::StatusOr<IndexFingerprintVersion> MetadataManager::CreateEntry(
   if (!callback_status.ok()) {
     return callback_status;
   }
+  // After the callbacks, whose state a type's floor may read; before the
+  // entry is stored, so a failure stores nothing.
+  VMSDK_ASSIGN_OR_RETURN(auto top_level_min_version,
+                         FloorAfterCallbacks(type_name, encoded_id, new_entry));
 
   auto insert_result = metadata.mutable_type_namespace_map()->insert(
       {std::string(type_name), GlobalMetadataEntryMap()});
@@ -282,7 +307,6 @@ absl::StatusOr<IndexFingerprintVersion> MetadataManager::CreateEntry(
       metadata.version_header().top_level_version() + 1);
   metadata.mutable_version_header()->set_top_level_fingerprint(
       ComputeTopLevelFingerprint(metadata.type_namespace_map()));
-  VMSDK_ASSIGN_OR_RETURN(auto top_level_min_version, ComputeMinVersion());
   metadata.mutable_version_header()->set_top_level_min_version(
       top_level_min_version);
 
@@ -324,6 +348,18 @@ absl::Status MetadataManager::DeleteEntry(absl::string_view type_name,
   if (!callback_status.ok()) {
     return callback_status;
   }
+  // The callbacks have applied the delete, and a delete can only lower the
+  // floor, so failing to compute it keeps the current floor instead of failing
+  // the delete.
+  auto top_level_min_version =
+      ComputeMinVersion(type_name, encoded_id, &new_entry);
+  if (!top_level_min_version.ok()) {
+    VMSDK_LOG(WARNING, detached_ctx_.get())
+        << "Keeping the metadata floor after deleting " << type_name << " "
+        << obj_name << ": " << top_level_min_version.status();
+    top_level_min_version =
+        vmsdk::ValkeyVersion(metadata.version_header().top_level_min_version());
+  }
 
   (*(*metadata.mutable_type_namespace_map())[type_name]
         .mutable_entries())[encoded_id] = new_entry;
@@ -332,6 +368,8 @@ absl::Status MetadataManager::DeleteEntry(absl::string_view type_name,
       metadata.version_header().top_level_version() + 1);
   metadata.mutable_version_header()->set_top_level_fingerprint(
       ComputeTopLevelFingerprint(metadata.type_namespace_map()));
+  metadata.mutable_version_header()->set_top_level_min_version(
+      top_level_min_version->ToInt());
 
   // Call FT.INTERNAL_UPDATE for coordinator to ensure unified AOF replication
   // for DROP
@@ -348,12 +386,13 @@ std::unique_ptr<GlobalMetadata> MetadataManager::GetGlobalMetadata() {
   return result;
 }
 
-void MetadataManager::RegisterType(absl::string_view type_name,
-                                   FingerprintCallback fingerprint_callback,
-                                   MetadataUpdateCallback callback,
-                                   MinVersionCallback min_version_callback,
-                                   ValidateCallback validate_callback,
-                                   vmsdk::ValkeyVersion encoding_version) {
+void MetadataManager::RegisterType(
+    absl::string_view type_name, FingerprintCallback fingerprint_callback,
+    MetadataUpdateCallback callback, MinVersionCallback min_version_callback,
+    ValidateCallback validate_callback, vmsdk::ValkeyVersion encoding_version,
+    bool version_above_top_level, RebuildCallback rebuild_callback,
+    std::function<bool()> floor_raising_entries_present,
+    bool min_version_ignores_content) {
   auto insert_result =
       registered_types_.Get().insert(std::pair<std::string, RegisteredType>{
           type_name,
@@ -362,9 +401,48 @@ void MetadataManager::RegisterType(absl::string_view type_name,
               .fingerprint_callback = std::move(fingerprint_callback),
               .update_callback = std::move(callback),
               .min_version_callback = std::move(min_version_callback),
-              .validate_callback = std::move(validate_callback)}});
+              .validate_callback = std::move(validate_callback),
+              .version_above_top_level = version_above_top_level,
+              .rebuild_callback = std::move(rebuild_callback),
+              .floor_raising_entries_present =
+                  std::move(floor_raising_entries_present),
+              .min_version_ignores_content = min_version_ignores_content}});
   VMSDK_LOG(DEBUG, nullptr) << "Registering type: " << type_name;
   CHECK(insert_result.second) << "Type already registered: " << type_name;
+}
+
+void MetadataManager::RunRebuildCallbacks() {
+  const auto &type_namespace_map = metadata_.Get().type_namespace_map();
+  for (auto &[type_name, registered_type] : registered_types_.Get()) {
+    if (!registered_type.rebuild_callback) {
+      continue;
+    }
+    auto it = type_namespace_map.find(type_name);
+    registered_type.rebuild_callback(
+        it == type_namespace_map.end() ? GlobalMetadataEntryMap() : it->second);
+  }
+}
+
+absl::StatusOr<std::optional<vmsdk::ValkeyVersion>>
+MetadataManager::FloorOfFloorRaisingTypes() const {
+  std::optional<vmsdk::ValkeyVersion> floor;
+  for (const auto &[type_name, type] : registered_types_.Get()) {
+    if (!type.floor_raising_entries_present ||
+        !type.floor_raising_entries_present()) {
+      continue;
+    }
+    auto max = floor.value_or(vmsdk::ValkeyVersion(0));
+    auto it = metadata_.Get().type_namespace_map().find(type_name);
+    if (it != metadata_.Get().type_namespace_map().end()) {
+      for (const auto &[id, entry] : it->second.entries()) {
+        VMSDK_ASSIGN_OR_RETURN(auto min_version,
+                               type.min_version_callback(entry.content()));
+        max = std::max(max, min_version);
+      }
+    }
+    floor = max;
+  }
+  return floor;
 }
 
 void MetadataManager::BroadcastMetadata(ValkeyModuleCtx *ctx) {
@@ -378,8 +456,13 @@ void MetadataManager::BroadcastMetadata(
         << "Skipping send of metadata header due to loading";
     return;
   }
+  if (PauseMetadataBroadcastSend.GetValue()) {
+    return;
+  }
+  GlobalMetadataVersionHeader header = version_header;
+  header.set_module_version(kModuleVersion.ToInt());
   std::string payload;
-  version_header.SerializeToString(&payload);
+  header.SerializeToString(&payload);
   // Broadcast to all nodes, let each node decide whether to accept based on
   // primary status
   ValkeyModule_SendClusterMessage(ctx, /* target= */ nullptr,
@@ -451,11 +534,59 @@ void MetadataManager::HandleBroadcastedMetadata(
   auto top_level_version = metadata.version_header().top_level_version();
   auto top_level_fingerprint =
       metadata.version_header().top_level_fingerprint();
-  if (header->top_level_version() < top_level_version) {
+  std::string sender_id_str(sender_id, VALKEYMODULE_NODE_ID_LEN);
+  // A peer below this node's floor ignores this node's metadata, so it
+  // cannot raise its own metadata version past ours, but it may hold DDL we
+  // have not seen. While this node holds entries that raise the floor it
+  // would otherwise ignore that peer for good, so pull its metadata once per
+  // distinct header, however low the version.
+  //
+  // The advertised floor is not lowered when reconcile removes the last
+  // floor-raising entry, and peers compare against it, so it also counts for
+  // the pull. Only the computed floor is warned about: released modules report
+  // no version, so a peer below a stale advertised floor alone may well accept
+  // what this node holds now, and a spurious pull is harmless.
+  std::optional<std::pair<uint32_t, uint64_t>> old_peer_header;
+  std::optional<vmsdk::ValkeyVersion> floor;
+  if (header->module_version() < kModuleVersion.ToInt()) {
+    if (auto computed = FloorOfFloorRaisingTypes(); computed.ok()) {
+      floor = *computed;
+    }
+  }
+  if (floor.has_value() && header->module_version() < floor->ToInt() &&
+      warned_old_peers_.Get().insert(sender_id_str).second) {
+    ++Metrics::GetStats().metadata_old_peer_warnings_cnt;
+    VMSDK_LOG(WARNING, ctx)
+        << "Node " << sender_id_str << " runs a search module below "
+        << floor->ToString()
+        << ", which this node's metadata requires; it cannot apply any "
+           "metadata from this node until it is upgraded";
+  }
+  auto pull_floor = std::max(
+      floor.value_or(vmsdk::ValkeyVersion(0)),
+      vmsdk::ValkeyVersion(metadata.version_header().top_level_min_version()));
+  if (header->module_version() >= pull_floor.ToInt()) {
+    // Not old for this node (any more): forget it, so that a later downgrade
+    // is warned about and pulled from again.
+    warned_old_peers_.Get().erase(sender_id_str);
+    old_peer_pulled_.Get().erase(sender_id_str);
+  } else if (header->top_level_version() < top_level_version) {
+    std::pair<uint32_t, uint64_t> key{header->top_level_version(),
+                                      header->top_level_fingerprint()};
+    auto it = old_peer_pulled_.Get().find(sender_id_str);
+    if (it == old_peer_pulled_.Get().end() || it->second != key) {
+      old_peer_header = key;
+    }
+  }
+  if (header->top_level_version() < top_level_version && !old_peer_header) {
     return;
   }
-  std::string sender_id_str(sender_id, VALKEYMODULE_NODE_ID_LEN);
-  if (header->top_level_version() == top_level_version) {
+  if (old_peer_header) {
+    VMSDK_LOG_EVERY_N_SEC(NOTICE, ctx, 1)
+        << "Pulling metadata from " << sender_id_str << " below "
+        << pull_floor.ToString() << ": have " << top_level_version << ", got "
+        << header->top_level_version() << ".";
+  } else if (header->top_level_version() == top_level_version) {
     if (header->top_level_fingerprint() == top_level_fingerprint) {
       return;
     }
@@ -492,19 +623,23 @@ void MetadataManager::HandleBroadcastedMetadata(
   std::string address =
       FormatAddressWithPort(node_ip, GetCoordinatorPort(node_port));
   auto client = client_pool_.GetClient(address);
+  if (old_peer_header) {
+    ++Metrics::GetStats().metadata_old_peer_pulls_cnt;
+  }
   // Capturing "this" should be okay since SchemaManager is program-scoped.
-  client->GetGlobalMetadata(
-      [address, this](grpc::Status s, GetGlobalMetadataResponse &response) {
-        if (!s.ok()) {
-          VMSDK_LOG_EVERY_N_SEC(WARNING, detached_ctx_.get(), 1)
-              << "Failed to get GlobalMetadata from " << address
-              << ", Error code: " << s.error_code();
-          return;
-        }
-        vmsdk::RunByMain([ctx = detached_ctx_.get(),
-                          schema = std::unique_ptr<GlobalMetadata>(
-                              response.release_metadata()),
-                          address = std::move(address)] {
+  client->GetGlobalMetadata([address, this, sender_id_str, old_peer_header](
+                                grpc::Status s,
+                                GetGlobalMetadataResponse &response) {
+    if (!s.ok()) {
+      VMSDK_LOG_EVERY_N_SEC(WARNING, detached_ctx_.get(), 1)
+          << "Failed to get GlobalMetadata from " << address
+          << ", Error code: " << s.error_code();
+      return;
+    }
+    vmsdk::RunByMain(
+        [ctx = detached_ctx_.get(),
+         schema = std::unique_ptr<GlobalMetadata>(response.release_metadata()),
+         address = std::move(address), sender_id_str, old_peer_header, this] {
           // The node may have been demoted after accepting the broadcast but
           // before the asynchronous metadata fetch completed. Recheck the
           // role on the main thread immediately before applying the update.
@@ -518,6 +653,9 @@ void MetadataManager::HandleBroadcastedMetadata(
           // refuses or asserts on while writes are paused (CLIENT PAUSE,
           // SHUTDOWN waiting for replicas, failover, slot migration). The
           // version is not stored, so the next metadata broadcast retries.
+          if (PauseReconcileApply.GetValue()) {
+            return;
+          }
           if (ValkeyModule_AvoidReplicaTraffic()) {
             VMSDK_LOG_EVERY_N_SEC(NOTICE, ctx, 1)
                 << "Deferring metadata reconciliation because writes are "
@@ -541,11 +679,14 @@ void MetadataManager::HandleBroadcastedMetadata(
                 << "Failed to reconcile schemas: " << status.message();
             return;
           }
+          if (old_peer_header) {
+            old_peer_pulled_.Get()[sender_id_str] = *old_peer_header;
+          }
           VMSDK_LOG_EVERY_N_SEC(DEBUG, ctx, 1)
               << "Successfully reconciled schemas! New GlobalMetadata: "
               << metadata_manager.GetGlobalMetadata()->DebugString();
         });
-      });
+  });
 }
 
 absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
@@ -569,6 +710,14 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
   // current version.
   GlobalMetadata result;
   result.CopyFrom(metadata_.Get());
+  // Callbacks that ran before a failure have applied entries the metadata
+  // does not take; types that can are rebuilt from the unchanged metadata.
+  bool callbacks_ran = false;
+  absl::Cleanup rebuild = [&] {
+    if (callbacks_ran) {
+      RunRebuildCallbacks();
+    }
+  };
 
   // Merge the result with the incoming metadata
   for (const auto &[type_name, proposed_inner_map] :
@@ -626,6 +775,7 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
 
       if (trigger_callbacks) {
         auto obj_name = ObjName::Decode(id);
+        callbacks_ran = true;
         auto result = TriggerCallbacks(type_name, obj_name, proposed_entry);
         if (!result.ok()) {
           VMSDK_LOG(WARNING, detached_ctx_.get())
@@ -634,14 +784,12 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
               << vmsdk::config::RedactIfNeeded(id) << " from " << source;
           return result;
         }
-        // Only replicate via FT.INTERNAL_UPDATE if the type is registered
-        // locally — unregistered types are stored but not acted upon.
-        if (rt_it != registered_types.end()) {
-          auto status = CallFTInternalUpdateForReconciliation(
-              id, proposed_entry, type_name);
-          if (!status.ok()) {
-            return status;
-          }
+        // Replicate every type, registered here or not: a replica stores an
+        // unregistered type's entry like this node does.
+        auto status = CallFTInternalUpdateForReconciliation(id, proposed_entry,
+                                                            type_name);
+        if (!status.ok()) {
+          return status;
         }
       }
     }
@@ -671,6 +819,7 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
   }
 
   metadata = result;
+  std::move(rebuild).Cancel();
 
   // Finally, we broadcast the new version if we bumped the version.
   if (should_broadcast) {
@@ -729,6 +878,13 @@ absl::Status MetadataManager::SaveMetadata(ValkeyModuleCtx *ctx, SafeRDB *rdb,
   std::string serialized_metadata;
   section.set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
   section.mutable_global_metadata_contents()->CopyFrom(metadata_.Get());
+  // The stored floor is not lowered when reconcile removes the last entry
+  // that raised it; save what the entries need now, so that an older module
+  // can load the RDB.
+  VMSDK_ASSIGN_OR_RETURN(auto min_version, ComputeMinVersion());
+  section.mutable_global_metadata_contents()
+      ->mutable_version_header()
+      ->set_top_level_min_version(min_version.ToInt());
   if (!section.SerializeToString(&serialized_metadata)) {
     return absl::InternalError("Failed to serialize metadata");
   }
@@ -839,6 +995,7 @@ void MetadataManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
           obj_name.GetDbNum(), obj_name.GetName(), fingerprint, version);
     }
   }
+  RunRebuildCallbacks();
 }
 
 void MetadataManager::OnReplicationLoadStart(ValkeyModuleCtx *ctx) {
@@ -915,18 +1072,48 @@ absl::Status MetadataManager::ShowMetadata(
   return absl::OkStatus();
 }
 
-absl::StatusOr<vmsdk::ValkeyVersion> MetadataManager::ComputeMinVersion()
-    const {
+absl::StatusOr<vmsdk::ValkeyVersion> MetadataManager::FloorAfterCallbacks(
+    absl::string_view type_name, absl::string_view id,
+    const GlobalMetadataEntry &new_entry) {
+  auto floor = ComputeMinVersion(type_name, id, &new_entry);
+  if (!floor.ok()) {
+    RunRebuildCallbacks();
+  }
+  return floor;
+}
+
+absl::StatusOr<vmsdk::ValkeyVersion> MetadataManager::ComputeMinVersion(
+    absl::string_view type_name, absl::string_view id,
+    const GlobalMetadataEntry *replacement) const {
   vmsdk::ValkeyVersion max_encoding_version(0);
-  for (auto &[type_name, inner_map] : metadata_.Get().type_namespace_map()) {
-    auto it = registered_types_.Get().find(type_name);
+  // Like the stored entries, an entry of an unregistered type adds nothing.
+  if (auto it = registered_types_.Get().find(type_name);
+      replacement != nullptr && it != registered_types_.Get().end()) {
+    VMSDK_ASSIGN_OR_RETURN(
+        max_encoding_version,
+        it->second.min_version_callback(replacement->content()));
+  }
+  for (auto &[entry_type, inner_map] : metadata_.Get().type_namespace_map()) {
+    auto it = registered_types_.Get().find(entry_type);
     if (it == registered_types_.Get().end()) {
       continue;
     }
-    for (auto &[id, entry] : inner_map.entries()) {
+    const bool replaces_this_type =
+        replacement != nullptr && entry_type == type_name;
+    // Asked once: either for the replacement above or for one entry here.
+    if (it->second.min_version_ignores_content && replaces_this_type) {
+      continue;
+    }
+    for (auto &[entry_id, entry] : inner_map.entries()) {
+      if (replaces_this_type && entry_id == id) {
+        continue;
+      }
       VMSDK_ASSIGN_OR_RETURN(auto min_version,
                              it->second.min_version_callback(entry.content()));
       max_encoding_version = std::max(min_version, max_encoding_version);
+      if (it->second.min_version_ignores_content) {
+        break;
+      }
     }
   }
   return max_encoding_version;
@@ -1038,8 +1225,8 @@ absl::Status MetadataManager::CallFTInternalUpdateForReconciliation(
   ValkeyModuleCallReply *reply;
   ValkeyModuleCtx *safe_context = detached_ctx_.get();
 
-  // Only emit the TYPE keyword when the type is non-default, improving
-  // inter-release compatibility (older nodes don't see unknown arguments).
+  // Index entries keep the 4-argument form: released modules abort on extra
+  // arguments.
   if (type_name == kSchemaManagerMetadataTypeName) {
     reply = ValkeyModule_Call(safe_context, "FT.INTERNAL_UPDATE", "!Kcbb",
                               id.c_str(), metadata_binary.data(),
@@ -1073,10 +1260,7 @@ void MetadataManager::ReplicateFTInternalUpdate(
   entry.SerializeToString(&metadata_binary);
   header.SerializeToString(&header_binary);
 
-  // Only emit the TYPE keyword when the type is non-default, improving
-  // inter-release compatibility (older nodes don't see unknown arguments).
-  // Mirrors the call path above; the receiver defaults it in
-  // ft_internal_update.cc.
+  // Same argument form as CallFTInternalUpdateForReconciliation.
   if (type_name == kSchemaManagerMetadataTypeName) {
     ValkeyModule_Replicate(detached_ctx_.get(), "FT.INTERNAL_UPDATE", "cbb",
                            std::string(encoded_id).c_str(),

@@ -162,7 +162,7 @@ target_link_libraries(core_test PRIVATE acl)
 target_link_libraries(core_test PRIVATE vmsdklib)
 finalize_test_flags(core_test)
 
-# Alias Property Test Suite - property-based tests for alias-as-index-attribute
+# Alias property tests
 set(ALIAS_PROPERTY_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/schema_manager_alias_property_test.cc)
 
@@ -178,6 +178,7 @@ finalize_test_flags(alias_property_test)
 set(QUERY_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/search_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/find_vector_delimiter_test.cc
+    ${CMAKE_CURRENT_LIST_DIR}/query/alias_version_gate_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/query/fanout_content_bounding_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/query/fanout_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/query/multi_search_test.cc

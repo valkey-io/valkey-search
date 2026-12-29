@@ -123,10 +123,10 @@ class TestFTAliasConsistency(AliasClusterTestCase):
 class TestFTAliasCollision(AliasClusterTestCase):
     """
     node1 stops handling metadata while two primaries write the same alias, so
-    neither sees the other's claim. Both claims carry the same epoch, so the
-    greater index name wins on every node. A caller whose write does not win,
-    or whose consistency check needs the paused node, gets an error rather
-    than OK.
+    neither sees the other's write. Each alias is one metadata entry, so the
+    entry with the higher version wins, and of two at the same version the one
+    with the greater fingerprint. A caller whose write does not win, or whose
+    consistency check needs the paused node, gets an error rather than OK.
     """
 
     def _pause(self, node):
@@ -141,6 +141,20 @@ class TestFTAliasCollision(AliasClusterTestCase):
             info = list(node.execute_command("FT.INFO", alias))
             assert info[info.index(b"index_name") + 1] == index_name.encode()
 
+    def _converged_target(self, alias, candidates):
+        """Wait until every primary resolves `alias` to the same one of
+        `candidates`, and return it."""
+        def target():
+            targets = set()
+            for node in self._all_primaries():
+                for index in candidates:
+                    if alias.encode() in node.execute_command(
+                            "FT.ALIASLIST", index):
+                        targets.add(index)
+            return targets
+        waiters.wait_for_true(lambda: len(target()) == 1)
+        return target().pop()
+
     def test_aliasadd_collision(self):
         self._create_indexes(CREATE_TAG_INDEX, CREATE_TAG_INDEX_2)
         node0 = self.new_client_for_primary(0)
@@ -151,11 +165,16 @@ class TestFTAliasCollision(AliasClusterTestCase):
         reply1 = _execute(node1, "FT.ALIASADD", "p1", INDEX_NAME_2)
         _resume_cluster_messages(node1)
 
-        # node1 cannot see node0's claim while paused, so node0's check
-        # times out. node0 already holds both claims when node1 checks.
+        # Both writes carry the same version, so the fingerprint picks one.
+        # node1 resolves p1 to its own write while paused, so node0's check
+        # times out either way; node1's succeeds only if its write won.
+        winner = self._converged_target("p1", [INDEX_NAME, INDEX_NAME_2])
         _assert_timed_out(reply0)
-        assert reply1 == b"OK"
-        self._resolves_on_all_nodes("p1", INDEX_NAME_2)
+        if winner == INDEX_NAME_2:
+            assert reply1 == b"OK", reply1
+        else:
+            _assert_timed_out(reply1)
+        self._resolves_on_all_nodes("p1", winner)
 
     def test_aliasupdate_collision(self):
         self._create_indexes(CREATE_TAG_INDEX, CREATE_TAG_INDEX_2)
@@ -165,8 +184,9 @@ class TestFTAliasCollision(AliasClusterTestCase):
 
         self._pause(node1)
         reply0 = _execute(node0, "FT.ALIASUPDATE", "p1", INDEX_NAME_2)
-        # node1 still maps p1 to INDEX_NAME, so this is a no-op locally, but
-        # the other primaries already resolve p1 to INDEX_NAME_2.
+        # node1 still maps p1 to INDEX_NAME at the same index version, so this
+        # is an exact no-op: nothing is written, but its wait times out, as
+        # node0 maps p1 to INDEX_NAME_2.
         reply1 = _execute(node1, "FT.ALIASUPDATE", "p1", INDEX_NAME)
         _resume_cluster_messages(node1)
 
@@ -182,7 +202,8 @@ class TestFTAliasCollision(AliasClusterTestCase):
 
         self._pause(node1)
         reply0 = _execute(node0, "FT.ALIASDEL", "p1")
-        # node1 still maps p1 to INDEX_NAME, so this writes nothing.
+        # node1 still maps p1 to INDEX_NAME, so this writes nothing, and its
+        # wait times out, as node0 no longer resolves p1.
         reply1 = _execute(node1, "FT.ALIASUPDATE", "p1", INDEX_NAME)
         _resume_cluster_messages(node1)
 
@@ -198,18 +219,21 @@ class TestFTAliasCollision(AliasClusterTestCase):
 
         self._pause(node1)
         reply0 = _execute(node0, "FT.ALIASUPDATE", "p1", INDEX_NAME_2)
+        # The drop writes only the index's entry; the other primaries learn it
+        # from node1's broadcast, so its check succeeds.
         reply1 = _execute(node1, "FT.DROPINDEX", INDEX_NAME)
         _resume_cluster_messages(node1)
 
         _assert_timed_out(reply0)
-        _assert_timed_out(reply1)
+        assert reply1 == b"OK", reply1
         # The alias moved off INDEX_NAME before the drop, so it survives on
         # INDEX_NAME_2.
         self._resolves_on_all_nodes("p1", INDEX_NAME_2)
 
     def _concurrent_updates(self):
         """node0 moves p1 to INDEX_NAME_2 while node1 moves it to
-        INDEX_NAME_3. Both claim epoch 2; INDEX_NAME_3 wins the tie."""
+        INDEX_NAME_3. Both writes carry the same version; INDEX_NAME_3's
+        entry has the greater fingerprint."""
         self._create_indexes(
             CREATE_TAG_INDEX, CREATE_TAG_INDEX_2, CREATE_TAG_INDEX_3)
         node0 = self.new_client_for_primary(0)
@@ -228,7 +252,7 @@ class TestFTAliasCollision(AliasClusterTestCase):
 
     def test_concurrent_aliasupdate_then_delete_leaves_no_claim(self):
         """After FT.ALIASDEL, dropping the winner does not bring the alias
-        back from the losing claim."""
+        back from the losing write."""
         node0, node1 = self._concurrent_updates()
 
         assert node0.execute_command("FT.ALIASDEL", "p1") == b"OK"
@@ -239,8 +263,8 @@ class TestFTAliasCollision(AliasClusterTestCase):
             self._all_primaries(), "p1", expect_present=False)
 
     def test_concurrent_aliasupdate_then_drop_winner_deletes_alias(self):
-        """Dropping the winner deletes the alias instead of handing it to the
-        losing claim."""
+        """Dropping the winner kills the alias instead of handing it to the
+        losing write."""
         _, node1 = self._concurrent_updates()
 
         assert node1.execute_command("FT.DROPINDEX", INDEX_NAME_3) == b"OK"
@@ -290,6 +314,9 @@ class TestFTAliasNameCollisionConsistency(AliasClusterTestCase):
             _assert_timed_out(cmd_result)
         else:
             assert cmd_result == b"OK", cmd_result
+        # The index of the alias's name shadows it: it is listed once that
+        # index is dropped.
+        assert node0.execute_command("FT.DROPINDEX", INDEX_NAME) == b"OK"
         _wait_for_all_aliases_on_all_nodes(
             self._all_primaries(),
             [INDEX_NAME.encode(), INDEX_NAME_2.encode()])

@@ -633,9 +633,16 @@ def compare_results(expected, results):
     # the generic skip logic, so alias negative cases are caught properly.
     if _is_simple_compare_cmd(cmd):
         if expected["exception"] and not results["exception"]:
-            print("RL Exception, skipped (simple cmd)")
+            case = expected.get("testname", "").split("[")[0]
+            if case in _ACCEPTED_SIMPLE_DIVERGENCES:
+                print(f"RL Exception, accepted divergence: "
+                      f"{_ACCEPTED_SIMPLE_DIVERGENCES[case]}")
+                print(TEST_MARKER)
+                return True
+            print(f"RL raised but we succeeded. CMD: {cmd} "
+                  f"VK: {printable_result(results['result'])}")
             print(TEST_MARKER)
-            return True
+            return False
         if results["exception"] and not expected["exception"]:
             print(f"CMD: {cmd}")
             print(f"RL: Result: {printable_result(expected['result'])}")
@@ -816,6 +823,25 @@ _SIMPLE_COMPARE_CMDS = {"FT.ALIASADD", "FT.ALIASDEL", "FT.ALIASUPDATE", "FT.ALIA
 def _is_simple_compare_cmd(cmd):
     """Return True if cmd should use direct equality comparison (not search/aggregate unpacking)."""
     return cmd and cmd[0].upper() in _SIMPLE_COMPARE_CMDS
+
+# Cases (testname without the [key_type] suffix) where RediSearch rejects a
+# simple-compare command that we accept by design. Any other such case fails.
+_ACCEPTED_SIMPLE_DIVERGENCES = {
+    "test_aliasadd_collides_with_existing_index":
+        "an alias may share a name with an index; the index shadows it",
+    "test_aliasupdate_collides_with_existing_index":
+        "an alias may share a name with an index; the index shadows it",
+    "test_aliasadd_collides_with_index_name":
+        "an alias may share a name with an index; the index shadows it",
+    "test_aliasupdate_collides_with_index_name":
+        "an alias may share a name with an index; the index shadows it",
+    "test_ft_info_alias_same_name_as_other_index":
+        "an alias may share a name with an index; the index shadows it",
+    "test_ft_dropindex_alias_same_name_as_other_index":
+        "same-named alias is accepted, and resolves once the index is dropped",
+    "test_null_byte_alias_functional":
+        "alias names are binary-safe; RediSearch cannot resolve a NUL alias",
+}
 
 _ALIAS_MUTATION_VERBS = {"FT.ALIASADD", "FT.ALIASDEL", "FT.ALIASUPDATE"}
 

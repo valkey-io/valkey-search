@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -28,6 +29,7 @@
 #include "src/coordinator/client_pool.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/util.h"
+#include "src/metrics.h"
 #include "src/version.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
@@ -474,10 +476,8 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.test_name;
     });
 
-// Allen Samuels' PR review point 2: FT.INTERNAL_UPDATE must omit the TYPE
-// keyword when the entry's type is the default (kSchemaManagerMetadataTypeName)
-// namespace, and must emit it for any other registered type. See
-// MetadataManager::ReplicateFTInternalUpdate.
+// FT.INTERNAL_UPDATE omits TYPE for the index type and emits it for any other
+// type (see ReplicateFTInternalUpdate).
 TEST_F(EntryOperationTest, ReplicateOmitsTypeKeywordForDefaultTypeOnly) {
   test_metadata_manager_->RegisterType(
       kSchemaManagerMetadataTypeName,
@@ -540,6 +540,308 @@ TEST_F(EntryOperationTest, ReplicateOmitsTypeKeywordForDefaultTypeOnly) {
         "some_other_type", ObjName(0, "obj1"), std::move(content));
     EXPECT_TRUE(result.ok());
   }
+}
+
+std::unique_ptr<google::protobuf::Any> FakeContent(absl::string_view value) {
+  auto content = std::make_unique<google::protobuf::Any>();
+  content->set_type_url("type.googleapis.com/FakeType");
+  content->set_value(std::string(value));
+  return content;
+}
+
+void RegisterFakeType(
+    MetadataManager& manager, absl::string_view type_name,
+    bool version_above_top_level,
+    MinVersionCallback min_version_callback = [](auto) {
+      return vmsdk::ValkeyVersion(0);
+    }) {
+  manager.RegisterType(
+      type_name,
+      [](const google::protobuf::Any&) -> absl::StatusOr<uint64_t> {
+        return 1;
+      },
+      [](const ObjName&, const google::protobuf::Any*, uint64_t, uint32_t) {
+        return absl::OkStatus();
+      },
+      std::move(min_version_callback),
+      [](absl::string_view, const google::protobuf::Any&) {
+        return absl::OkStatus();
+      },
+      vmsdk::ValkeyVersion{0, 0, 1}, version_above_top_level);
+}
+
+uint32_t EntryVersion(MetadataManager& manager, absl::string_view type_name,
+                      absl::string_view id) {
+  auto metadata = manager.GetGlobalMetadata();
+  return metadata->type_namespace_map()
+      .at(type_name)
+      .entries()
+      .at(ObjName(0, id).Encode())
+      .version();
+}
+
+// Only a type registered with version_above_top_level jumps above the
+// writer's top-level version; a tombstone continues the entry's own sequence.
+TEST_F(EntryOperationTest, VersionAboveTopLevelOnlyForFlaggedType) {
+  RegisterFakeType(*test_metadata_manager_, "plain", false);
+  RegisterFakeType(*test_metadata_manager_, "above", true);
+  EXPECT_CALL(*kMockValkeyModule, SendClusterMessage)
+      .WillRepeatedly(testing::Return(VALKEYMODULE_OK));
+  auto& manager = *test_metadata_manager_;
+  auto top_level_version = [&] {
+    return manager.GetGlobalMetadata()->version_header().top_level_version();
+  };
+
+  for (const char* id : {"p0", "p1", "p2", "p3"}) {
+    VMSDK_EXPECT_OK(
+        manager.CreateEntry("plain", ObjName(0, id), FakeContent("x")));
+  }
+  ASSERT_EQ(top_level_version(), 4);
+
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("above", ObjName(0, "a"), FakeContent("x")));
+  EXPECT_EQ(EntryVersion(manager, "above", "a"), 5);
+
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("plain", ObjName(0, "p0"), FakeContent("y")));
+  EXPECT_EQ(EntryVersion(manager, "plain", "p0"), 1);
+  ASSERT_EQ(top_level_version(), 6);
+
+  VMSDK_EXPECT_OK(manager.DeleteEntry("above", ObjName(0, "a")));
+  EXPECT_EQ(EntryVersion(manager, "above", "a"), 6);
+  ASSERT_EQ(top_level_version(), 7);
+
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("above", ObjName(0, "a"), FakeContent("x")));
+  EXPECT_EQ(EntryVersion(manager, "above", "a"), 8);
+
+  for (int i = 0; i < 5; ++i) {
+    VMSDK_EXPECT_OK(
+        manager.CreateEntry("plain", ObjName(0, "p1"), FakeContent("y")));
+  }
+  ASSERT_EQ(top_level_version(), 13);
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("above", ObjName(0, "a"), FakeContent("z")));
+  EXPECT_EQ(EntryVersion(manager, "above", "a"), 14);
+}
+
+// A type whose floor is 0 for a tombstone must not keep the floor up after its
+// last live entry is deleted, and ComputeMinVersion (used by the RDB header)
+// must succeed on tombstone-only metadata.
+TEST_F(EntryOperationTest, DeleteLowersMinVersionOfTombstoneOnlyType) {
+  const vmsdk::ValkeyVersion kFloor(1, 4, 0);
+  RegisterFakeType(*test_metadata_manager_, "floored", false,
+                   [kFloor](const google::protobuf::Any& content)
+                       -> absl::StatusOr<vmsdk::ValkeyVersion> {
+                     if (content.type_url().empty()) {
+                       return vmsdk::ValkeyVersion(0);
+                     }
+                     return kFloor;
+                   });
+  EXPECT_CALL(*kMockValkeyModule, SendClusterMessage)
+      .WillRepeatedly(testing::Return(VALKEYMODULE_OK));
+  auto& manager = *test_metadata_manager_;
+  auto header_floor = [&] {
+    return manager.GetGlobalMetadata()
+        ->version_header()
+        .top_level_min_version();
+  };
+
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("floored", ObjName(0, "a"), FakeContent("x")));
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("floored", ObjName(0, "b"), FakeContent("x")));
+  EXPECT_EQ(header_floor(), kFloor.ToInt());
+
+  VMSDK_EXPECT_OK(manager.DeleteEntry("floored", ObjName(0, "a")));
+  EXPECT_EQ(header_floor(), kFloor.ToInt());
+
+  VMSDK_EXPECT_OK(manager.DeleteEntry("floored", ObjName(0, "b")));
+  EXPECT_EQ(header_floor(), 0);
+  auto computed = manager.ComputeMinVersion();
+  VMSDK_EXPECT_OK(computed);
+  EXPECT_EQ(computed->ToInt(), 0);
+}
+
+// When the floor cannot be computed, CreateEntry and DeleteEntry fail without
+// storing, replicating or broadcasting the entry.
+TEST_F(EntryOperationTest, FloorFailureStoresNothing) {
+  bool fail = false;
+  RegisterFakeType(*test_metadata_manager_, "flaky", false,
+                   [&fail](const google::protobuf::Any& content)
+                       -> absl::StatusOr<vmsdk::ValkeyVersion> {
+                     if (content.value() != "bad") {
+                       return vmsdk::ValkeyVersion(0);
+                     }
+                     if (fail) {
+                       return absl::InternalError("no floor");
+                     }
+                     return kRelease14;
+                   });
+  EXPECT_CALL(*kMockValkeyModule, SendClusterMessage)
+      .WillRepeatedly(testing::Return(VALKEYMODULE_OK));
+  auto& manager = *test_metadata_manager_;
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("flaky", ObjName(0, "a"), FakeContent("bad")));
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("flaky", ObjName(0, "b"), FakeContent("x")));
+  const auto before = manager.GetGlobalMetadata()->DebugString();
+
+  fail = true;
+  EXPECT_FALSE(
+      manager.CreateEntry("flaky", ObjName(0, "c"), FakeContent("x")).ok());
+  EXPECT_EQ(manager.GetGlobalMetadata()->DebugString(), before);
+}
+
+// A delete can only lower the floor, and its callbacks have already run, so a
+// floor failure does not fail it: the tombstone is stored and the floor kept.
+TEST_F(EntryOperationTest, FloorFailureKeepsTheFloorOnDelete) {
+  bool fail = false;
+  RegisterFakeType(*test_metadata_manager_, "flaky", false,
+                   [&fail](const google::protobuf::Any& content)
+                       -> absl::StatusOr<vmsdk::ValkeyVersion> {
+                     if (content.value() != "bad") {
+                       return vmsdk::ValkeyVersion(0);
+                     }
+                     if (fail) {
+                       return absl::InternalError("no floor");
+                     }
+                     return kRelease14;
+                   });
+  EXPECT_CALL(*kMockValkeyModule, SendClusterMessage)
+      .WillRepeatedly(testing::Return(VALKEYMODULE_OK));
+  auto& manager = *test_metadata_manager_;
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("flaky", ObjName(0, "a"), FakeContent("bad")));
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("flaky", ObjName(0, "b"), FakeContent("x")));
+  const auto header = manager.GetGlobalMetadata()->version_header();
+  ASSERT_EQ(header.top_level_min_version(), kRelease14.ToInt());
+
+  fail = true;
+  VMSDK_EXPECT_OK(manager.DeleteEntry("flaky", ObjName(0, "b")));
+  auto metadata = manager.GetGlobalMetadata();
+  EXPECT_FALSE(metadata->type_namespace_map()
+                   .at("flaky")
+                   .entries()
+                   .at(ObjName(0, "b").Encode())
+                   .has_content());
+  EXPECT_EQ(metadata->version_header().top_level_version(),
+            header.top_level_version() + 1);
+  EXPECT_EQ(metadata->version_header().top_level_min_version(),
+            kRelease14.ToInt());
+}
+
+// A type whose floor ignores the entry is asked once per computation, not once
+// per entry (the index type's floor scans every schema).
+TEST_F(EntryOperationTest, ContentIndependentFloorIsComputedOnce) {
+  int calls = 0;
+  test_metadata_manager_->RegisterType(
+      "per_type",
+      [](const google::protobuf::Any&) -> absl::StatusOr<uint64_t> {
+        return 1;
+      },
+      [](const ObjName&, const google::protobuf::Any*, uint64_t, uint32_t) {
+        return absl::OkStatus();
+      },
+      [&calls](const google::protobuf::Any&)
+          -> absl::StatusOr<vmsdk::ValkeyVersion> {
+        ++calls;
+        return kRelease13;
+      },
+      [](absl::string_view, const google::protobuf::Any&) {
+        return absl::OkStatus();
+      },
+      vmsdk::ValkeyVersion{0, 0, 1}, /*version_above_top_level=*/false,
+      /*rebuild_callback=*/nullptr,
+      /*floor_raising_entries_present=*/nullptr,
+      /*min_version_ignores_content=*/true);
+  EXPECT_CALL(*kMockValkeyModule, SendClusterMessage)
+      .WillRepeatedly(testing::Return(VALKEYMODULE_OK));
+  auto& manager = *test_metadata_manager_;
+  for (const char* id : {"a", "b", "c"}) {
+    VMSDK_EXPECT_OK(
+        manager.CreateEntry("per_type", ObjName(0, id), FakeContent("x")));
+  }
+  VMSDK_EXPECT_OK(manager.DeleteEntry("per_type", ObjName(0, "c")));
+
+  calls = 0;
+  auto floor = manager.ComputeMinVersion();
+  ASSERT_TRUE(floor.ok()) << floor.status();
+  EXPECT_EQ(*floor, kRelease13);
+  EXPECT_EQ(calls, 1);
+
+  calls = 0;
+  GlobalMetadataEntry entry;
+  *entry.mutable_content() = *FakeContent("x");
+  floor =
+      manager.ComputeMinVersion("per_type", ObjName(0, "d").Encode(), &entry);
+  ASSERT_TRUE(floor.ok()) << floor.status();
+  EXPECT_EQ(*floor, kRelease13);
+  EXPECT_EQ(calls, 1);
+}
+
+// A replacement of an unregistered type adds nothing, like a stored entry of
+// one.
+TEST_F(EntryOperationTest, FloorIgnoresUnregisteredReplacement) {
+  GlobalMetadataEntry entry;
+  *entry.mutable_content() = *FakeContent("x");
+  auto floor = test_metadata_manager_->ComputeMinVersion(
+      "unregistered", ObjName(0, "a").Encode(), &entry);
+  ASSERT_TRUE(floor.ok()) << floor.status();
+  EXPECT_EQ(*floor, vmsdk::ValkeyVersion(0));
+}
+
+// A type's update callback has run when the floor fails; its rebuild callback
+// puts its state back to the stored entries.
+TEST_F(EntryOperationTest, FloorFailureRebuildsTypeState) {
+  bool fail = false;
+  absl::flat_hash_set<std::string> state;
+  test_metadata_manager_->RegisterType(
+      "stateful",
+      [](const google::protobuf::Any&) -> absl::StatusOr<uint64_t> {
+        return 1;
+      },
+      [&state](const ObjName& obj_name, const google::protobuf::Any* content,
+               uint64_t, uint32_t) {
+        if (content == nullptr) {
+          state.erase(obj_name.Encode());
+        } else {
+          state.insert(obj_name.Encode());
+        }
+        return absl::OkStatus();
+      },
+      [&fail](const google::protobuf::Any&)
+          -> absl::StatusOr<vmsdk::ValkeyVersion> {
+        if (fail) {
+          return absl::InternalError("no floor");
+        }
+        return vmsdk::ValkeyVersion(0);
+      },
+      [](absl::string_view, const google::protobuf::Any&) {
+        return absl::OkStatus();
+      },
+      vmsdk::ValkeyVersion{0, 0, 1}, /*version_above_top_level=*/false,
+      [&state](const GlobalMetadataEntryMap& entries) {
+        state.clear();
+        for (const auto& [id, entry] : entries.entries()) {
+          if (entry.has_content()) {
+            state.insert(id);
+          }
+        }
+      });
+  EXPECT_CALL(*kMockValkeyModule, SendClusterMessage)
+      .WillRepeatedly(testing::Return(VALKEYMODULE_OK));
+  auto& manager = *test_metadata_manager_;
+  VMSDK_EXPECT_OK(
+      manager.CreateEntry("stateful", ObjName(0, "a"), FakeContent("x")));
+  const absl::flat_hash_set<std::string> before = {ObjName(0, "a").Encode()};
+  ASSERT_EQ(state, before);
+
+  fail = true;
+  EXPECT_FALSE(
+      manager.CreateEntry("stateful", ObjName(0, "b"), FakeContent("x")).ok());
+  EXPECT_EQ(state, before);
 }
 
 struct MetadataManagerReconciliationTestParam {
@@ -1870,6 +2172,9 @@ TEST_F(MetadataManagerTest, IncompatibleMinimumVersionIsRejected) {
       *test_metadata_manager_->GetGlobalMetadata(), GlobalMetadata()));
 }
 
+// A node below the alias release would refuse metadata that needs it.
+static_assert(kModuleVersion >= kRelease14);
+
 TEST_F(MetadataManagerTest, TestBroadcastMetadata) {
   GlobalMetadata existing_metadata;
   ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
@@ -1888,8 +2193,9 @@ TEST_F(MetadataManagerTest, TestBroadcastMetadata) {
 
   test_metadata_manager_->OnLoadingEnded(fake_ctx);
 
-  std::string version_header_str =
-      existing_metadata.version_header().SerializeAsString();
+  auto broadcast_header = existing_metadata.version_header();
+  broadcast_header.set_module_version(kModuleVersion.ToInt());
+  std::string version_header_str = broadcast_header.SerializeAsString();
 
   // Expect SendClusterMessage to be called with nullptr (broadcast to all)
   EXPECT_CALL(
@@ -2342,6 +2648,377 @@ TEST_F(MetadataManagerTest, IndexName) {
       }
     }
   }
+}
+
+// The fingerprint a type computes must not depend on the encoding version:
+// reconciliation re-fingerprints an entry stored at an older encoding but
+// hands the callback the proposed entry, so a dependence would leave the
+// callback's (fingerprint, version) different from the stored entry's.
+TEST_F(MetadataManagerTest, ReconcileRefingerprintMatchesCallbackFingerprint) {
+  const std::string content_value = "alias-content";
+  auto fingerprint_of = [](const google::protobuf::Any& content) {
+    return static_cast<uint64_t>(std::hash<std::string>{}(content.value()));
+  };
+  uint64_t callback_fingerprint = 0;
+  uint32_t callback_version = 0;
+  const vmsdk::ValkeyVersion registered_encoding(0, 0, 2);
+  test_metadata_manager_->RegisterType(
+      "fp_type",
+      [&](const google::protobuf::Any& content) -> absl::StatusOr<uint64_t> {
+        return fingerprint_of(content);
+      },
+      [&](const ObjName&, const google::protobuf::Any*, uint64_t fingerprint,
+          uint32_t version) {
+        callback_fingerprint = fingerprint;
+        callback_version = version;
+        return absl::OkStatus();
+      },
+      [](auto) { return vmsdk::ValkeyVersion(0); },
+      [](absl::string_view, const google::protobuf::Any&) {
+        return absl::OkStatus();
+      },
+      registered_encoding);
+
+  GlobalMetadata proposed;
+  proposed.mutable_version_header()->set_top_level_version(4);
+  auto& entry = (*(*proposed.mutable_type_namespace_map())["fp_type"]
+                      .mutable_entries())[ObjName(0, "id").Encode()];
+  entry.set_version(4);
+  entry.set_encoding_version(vmsdk::ValkeyVersion(0, 0, 1).ToInt());
+  *entry.mutable_content() = *FakeContent(content_value);
+  entry.set_fingerprint(fingerprint_of(entry.content()));
+
+  EXPECT_CALL(*kMockValkeyModule, SendClusterMessage)
+      .WillRepeatedly(testing::Return(VALKEYMODULE_OK));
+  ON_CALL(*kMockValkeyModule, CallReplyType(testing::_))
+      .WillByDefault(testing::Return(VALKEYMODULE_REPLY_STRING));
+  ON_CALL(*kMockValkeyModule, FreeCallReply(testing::_))
+      .WillByDefault(testing::Return());
+  EXPECT_CALL(*kMockValkeyModule,
+              Call(testing::_, testing::StrEq("FT.INTERNAL_UPDATE"),
+                   testing::StrEq("!Kcbbccc"), testing::_, testing::_,
+                   testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(
+          reinterpret_cast<ValkeyModuleCallReply*>(0xFEED0001)));
+  VMSDK_EXPECT_OK(test_metadata_manager_->ReconcileMetadata(proposed, "test"));
+
+  auto stored = test_metadata_manager_->GetGlobalMetadata();
+  const auto& stored_entry =
+      stored->type_namespace_map().at("fp_type").entries().at(
+          ObjName(0, "id").Encode());
+  EXPECT_EQ(stored_entry.encoding_version(), registered_encoding.ToInt());
+  EXPECT_EQ(stored_entry.version(), callback_version);
+  EXPECT_EQ(stored_entry.fingerprint(), callback_fingerprint);
+}
+
+// A reconciled entry of a type this node does not know is stored and
+// replicated with its TYPE, so a replica or the AOF keeps it too.
+TEST_F(MetadataManagerTest, ReconcileReplicatesUnregisteredType) {
+  GlobalMetadata proposed;
+  proposed.mutable_version_header()->set_top_level_version(1);
+  auto& entry = (*(*proposed.mutable_type_namespace_map())["future_type"]
+                      .mutable_entries())[ObjName(0, "id").Encode()];
+  entry.set_version(1);
+  entry.set_fingerprint(1);
+  entry.set_encoding_version(vmsdk::ValkeyVersion(0, 0, 1).ToInt());
+  *entry.mutable_content() = *FakeContent("x");
+
+  EXPECT_CALL(*kMockValkeyModule, SendClusterMessage)
+      .WillRepeatedly(testing::Return(VALKEYMODULE_OK));
+  ON_CALL(*kMockValkeyModule, CallReplyType(testing::_))
+      .WillByDefault(testing::Return(VALKEYMODULE_REPLY_STRING));
+  ON_CALL(*kMockValkeyModule, FreeCallReply(testing::_))
+      .WillByDefault(testing::Return());
+  EXPECT_CALL(*kMockValkeyModule,
+              Call(testing::_, testing::StrEq("FT.INTERNAL_UPDATE"),
+                   testing::StrEq("!Kcbbccc"), testing::_, testing::_,
+                   testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(
+          reinterpret_cast<ValkeyModuleCallReply*>(0xFEED0001)));
+  VMSDK_EXPECT_OK(test_metadata_manager_->ReconcileMetadata(proposed, "test"));
+
+  EXPECT_TRUE(test_metadata_manager_->GetGlobalMetadata()
+                  ->type_namespace_map()
+                  .at("future_type")
+                  .entries()
+                  .contains(ObjName(0, "id").Encode()));
+}
+
+// A node holding entries that raise its floor keeps pulling from peers below
+// that floor, which never send a header it would otherwise act on.
+class OldPeerStickyTest : public MetadataManagerTest {
+ protected:
+  void SetUp() override {
+    MetadataManagerTest::SetUp();
+    // The pull is applied through MetadataManager::Instance().
+    manager_ = test_metadata_manager_.get();
+    MetadataManager::InitInstance(std::move(test_metadata_manager_));
+    manager_->RegisterType(
+        "fake",
+        [](const google::protobuf::Any&) -> absl::StatusOr<uint64_t> {
+          return 1;
+        },
+        [](const ObjName&, const google::protobuf::Any*, uint64_t, uint32_t) {
+          return absl::OkStatus();
+        },
+        [this](const google::protobuf::Any& content)
+            -> absl::StatusOr<vmsdk::ValkeyVersion> {
+          // Tombstones and "low" entries need no floor.
+          return content.type_url().empty() || content.value() == "low"
+                     ? vmsdk::ValkeyVersion(0)
+                     : floor_;
+        },
+        [](absl::string_view, const google::protobuf::Any&) {
+          return absl::OkStatus();
+        },
+        vmsdk::ValkeyVersion{0, 0, 1}, /*version_above_top_level=*/false,
+        /*rebuild_callback=*/nullptr,
+        [this] { return floor_raising_entries_present_; });
+    EXPECT_CALL(*kMockValkeyModule, SendClusterMessage)
+        .WillRepeatedly(testing::Return(VALKEYMODULE_OK));
+    ON_CALL(*kMockValkeyModule, CallReplyType(testing::_))
+        .WillByDefault(testing::Return(VALKEYMODULE_REPLY_STRING));
+    ON_CALL(*kMockValkeyModule, FreeCallReply(testing::_))
+        .WillByDefault(testing::Return());
+    ON_CALL(*kMockValkeyModule,
+            Call(testing::_, testing::StrEq("FT.INTERNAL_UPDATE"),
+                 testing::StrEq("!Kcbbccc"), testing::_, testing::_, testing::_,
+                 testing::_, testing::_))
+        .WillByDefault(testing::Return(
+            reinterpret_cast<ValkeyModuleCallReply*>(0xFEED0001)));
+    ON_CALL(*kMockValkeyModule,
+            GetClusterNodeInfo(testing::_, testing::_, testing::_, testing::_,
+                               testing::_, testing::_))
+        .WillByDefault([](ValkeyModuleCtx*, const char*, char* ip, char*,
+                          int* port, int*) {
+          memcpy(ip, "127.0.0.1", sizeof("127.0.0.1"));
+          *port = 1234;
+          return VALKEYMODULE_OK;
+        });
+    mock_client_ = std::make_shared<MockClient>();
+    ON_CALL(*mock_client_pool_, GetClient(testing::_))
+        .WillByDefault(testing::Return(mock_client_));
+    ON_CALL(*mock_client_, GetGlobalMetadata(testing::_))
+        .WillByDefault([this](GetGlobalMetadataCallback callback) {
+          ++pulls_;
+          GetGlobalMetadataResponse response;
+          auto* metadata = response.mutable_metadata();
+          metadata->mutable_version_header()->set_top_level_version(1);
+          auto& entry =
+              (*(*metadata->mutable_type_namespace_map())["fake"]
+                    .mutable_entries())[ObjName(0, "peer_obj").Encode()];
+          entry.set_version(0);
+          entry.set_fingerprint(1);
+          entry.set_encoding_version(vmsdk::ValkeyVersion(0, 0, 1).ToInt());
+          *entry.mutable_content() = *FakeContent("peer");
+          callback(ToGrpcStatus(pull_status_), response);
+        });
+    // Three local entries put the node at version 3, above every old header.
+    for (const char* id : {"a", "b", "c"}) {
+      VMSDK_EXPECT_OK(
+          manager_->CreateEntry("fake", ObjName(0, id), FakeContent("x")));
+    }
+  }
+
+  void Deliver(char peer, uint32_t version, uint64_t fingerprint,
+               uint32_t module_version = 0) {
+    auto header = std::make_unique<GlobalMetadataVersionHeader>();
+    header->set_top_level_version(version);
+    header->set_top_level_fingerprint(fingerprint);
+    header->set_module_version(module_version);
+    manager_->HandleBroadcastedMetadata(
+        fake_ctx, std::string(VALKEYMODULE_NODE_ID_LEN, peer).c_str(),
+        std::move(header));
+    kMockValkeyModule->RunPendingOneShots();
+  }
+
+  bool HasPeerEntry() {
+    auto metadata = manager_->GetGlobalMetadata();
+    return metadata->type_namespace_map().at("fake").entries().contains(
+        ObjName(0, "peer_obj").Encode());
+  }
+
+  uint64_t warnings() {
+    return Metrics::GetStats().metadata_old_peer_warnings_cnt -
+           warnings_before_;
+  }
+
+  void TearDown() override {
+    MetadataManager::InitInstance(nullptr);
+    MetadataManagerTest::TearDown();
+  }
+
+  MetadataManager* manager_{nullptr};
+  std::shared_ptr<MockClient> mock_client_;
+  bool floor_raising_entries_present_{true};
+  vmsdk::ValkeyVersion floor_{kRelease14};
+  absl::Status pull_status_;
+  int pulls_{0};
+  uint64_t warnings_before_{Metrics::GetStats().metadata_old_peer_warnings_cnt};
+};
+
+TEST_F(OldPeerStickyTest, PullsOnceAndWarnsOncePerPeer) {
+  Deliver('a', 1, 100);
+  EXPECT_EQ(pulls_, 1);
+  EXPECT_EQ(warnings(), 1);
+  EXPECT_TRUE(HasPeerEntry());
+
+  // The same header again: nothing new to pull, nothing new to say.
+  Deliver('a', 1, 100);
+  Deliver('a', 1, 100);
+  EXPECT_EQ(pulls_, 1);
+  EXPECT_EQ(warnings(), 1);
+
+  // The peer changed its metadata: pull again, no second warning.
+  Deliver('a', 2, 200);
+  EXPECT_EQ(pulls_, 2);
+  EXPECT_EQ(warnings(), 1);
+
+  // A different peer is warned about and pulled from on its own.
+  Deliver('b', 1, 100);
+  EXPECT_EQ(pulls_, 3);
+  EXPECT_EQ(warnings(), 2);
+}
+
+// The header is recorded as pulled only once the pull was applied.
+TEST_F(OldPeerStickyTest, FailedPullIsRetriedOnTheNextHeader) {
+  pull_status_ = absl::UnavailableError("peer down");
+  Deliver('a', 1, 100);
+  EXPECT_EQ(pulls_, 1);
+  EXPECT_FALSE(HasPeerEntry());
+
+  pull_status_ = absl::OkStatus();
+  Deliver('a', 1, 100);
+  EXPECT_EQ(pulls_, 2);
+  EXPECT_TRUE(HasPeerEntry());
+  Deliver('a', 1, 100);
+  EXPECT_EQ(pulls_, 2);
+}
+
+TEST_F(OldPeerStickyTest, NoFloorRaisingEntriesKeepsIgnoringLowerVersions) {
+  floor_raising_entries_present_ = false;
+  // A write lowers the advertised floor to what the entries need now.
+  floor_ = vmsdk::ValkeyVersion(0);
+  VMSDK_EXPECT_OK(
+      manager_->CreateEntry("fake", ObjName(0, "d"), FakeContent("x")));
+  Deliver('a', 1, 100);
+  EXPECT_EQ(pulls_, 0);
+  EXPECT_EQ(warnings(), 0);
+  EXPECT_FALSE(HasPeerEntry());
+}
+
+// The floor-raising entries are gone, but the advertised floor is still
+// high: the peer still ignores this node, so it is still pulled from. It is
+// not warned about, as the computed floor no longer excludes it.
+TEST_F(OldPeerStickyTest, StaleAdvertisedFloorStillPulls) {
+  floor_raising_entries_present_ = false;
+  Deliver('a', 1, 100);
+  EXPECT_EQ(pulls_, 1);
+  EXPECT_EQ(warnings(), 0);
+  EXPECT_TRUE(HasPeerEntry());
+}
+
+// The advertised floor is not lowered when the last floor-raising entry is
+// deleted by reconcile, but the saved one is, so an older module can load the
+// RDB.
+TEST_F(OldPeerStickyTest, RemoteDeleteLowersSavedFloor) {
+  VMSDK_EXPECT_OK(
+      manager_->CreateEntry("fake", ObjName(0, "d"), FakeContent("low")));
+  auto proposed = *manager_->GetGlobalMetadata();
+  for (auto& [id, entry] :
+       *(*proposed.mutable_type_namespace_map())["fake"].mutable_entries()) {
+    if (id == ObjName(0, "d").Encode()) {
+      continue;
+    }
+    GlobalMetadataEntry tombstone;
+    tombstone.set_version(entry.version() + 1);
+    entry = tombstone;
+  }
+  proposed.mutable_version_header()->set_top_level_version(
+      proposed.version_header().top_level_version() + 1);
+  proposed.mutable_version_header()->set_top_level_fingerprint(
+      MetadataManager::ComputeTopLevelFingerprint(
+          proposed.type_namespace_map()));
+  VMSDK_EXPECT_OK(manager_->ReconcileMetadata(proposed, "peer"));
+  EXPECT_EQ(
+      manager_->GetGlobalMetadata()->version_header().top_level_min_version(),
+      kRelease14.ToInt());
+
+  auto rdb_io = reinterpret_cast<ValkeyModuleIO*>(0xBADF00D1);
+  SafeRDB rdb(rdb_io);
+  std::string saved;
+  EXPECT_CALL(*kMockValkeyModule,
+              SaveStringBuffer(rdb_io, testing::_, testing::_))
+      .WillOnce([&saved](ValkeyModuleIO*, const char* str, size_t len) {
+        saved.assign(str, len);
+      });
+  VMSDK_EXPECT_OK(
+      manager_->SaveMetadata(fake_ctx, &rdb, VALKEYMODULE_AUX_AFTER_RDB));
+  data_model::RDBSection section;
+  ASSERT_TRUE(section.ParseFromString(saved));
+  EXPECT_EQ(section.global_metadata_contents()
+                .version_header()
+                .top_level_min_version(),
+            0);
+}
+
+// The floor of other types (the index type's spans all schemas) is not
+// computed for an old peer's header.
+TEST_F(OldPeerStickyTest, OldPeerHeaderSkipsOtherTypesFloor) {
+  int other_floor_calls = 0;
+  manager_->RegisterType(
+      "other",
+      [](const google::protobuf::Any&) -> absl::StatusOr<uint64_t> {
+        return 1;
+      },
+      [](const ObjName&, const google::protobuf::Any*, uint64_t, uint32_t) {
+        return absl::OkStatus();
+      },
+      [&other_floor_calls](const google::protobuf::Any&)
+          -> absl::StatusOr<vmsdk::ValkeyVersion> {
+        ++other_floor_calls;
+        return vmsdk::ValkeyVersion(0);
+      },
+      [](absl::string_view, const google::protobuf::Any&) {
+        return absl::OkStatus();
+      },
+      vmsdk::ValkeyVersion{0, 0, 1});
+  VMSDK_EXPECT_OK(
+      manager_->CreateEntry("other", ObjName(0, "o"), FakeContent("x")));
+  other_floor_calls = 0;
+  Deliver('a', 1, 100);
+  EXPECT_EQ(pulls_, 1);
+  EXPECT_EQ(warnings(), 1);
+  EXPECT_EQ(other_floor_calls, 0);
+}
+
+// Below this module's version but not below the floor: nothing to pull.
+TEST_F(OldPeerStickyTest, PeerBelowModuleVersionAtTheFloorIsNotSpecial) {
+  floor_ = kRelease13;
+  VMSDK_EXPECT_OK(
+      manager_->CreateEntry("fake", ObjName(0, "d"), FakeContent("x")));
+  Deliver('a', 1, 100, kRelease13.ToInt());
+  EXPECT_EQ(pulls_, 0);
+  EXPECT_EQ(warnings(), 0);
+  Deliver('b', 1, 100, kRelease12.ToInt());
+  EXPECT_EQ(pulls_, 1);
+  EXPECT_EQ(warnings(), 1);
+}
+
+// A peer at the floor is not pulled from or warned about. One that reports a
+// version at the floor is forgotten, so if it later runs an older module again
+// it is warned about and pulled from again.
+TEST_F(OldPeerStickyTest, PeerAtTheFloorIsForgotten) {
+  Deliver('b', 1, 100, kRelease14.ToInt());
+  EXPECT_EQ(pulls_, 0);
+  EXPECT_EQ(warnings(), 0);
+  Deliver('a', 1, 100);
+  EXPECT_EQ(pulls_, 1);
+  EXPECT_EQ(warnings(), 1);
+  Deliver('a', 1, 100, kRelease14.ToInt());
+  Deliver('a', 1, 100);
+  EXPECT_EQ(pulls_, 2);
+  EXPECT_EQ(warnings(), 2);
 }
 
 class MetadataManagerValidateTest : public MetadataManagerTest {

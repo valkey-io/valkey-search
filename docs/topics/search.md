@@ -34,6 +34,10 @@ FT.SEARCH
 FT.AGGREGATE
 FT.HYBRID
 FT.CURSOR
+FT.ALIASADD
+FT.ALIASUPDATE
+FT.ALIASDEL
+FT.ALIASLIST
 ```
 
 For a detailed description of the supported commands, examples and configuration options, see the [Command Reference](../commands/#search).

@@ -1649,7 +1649,7 @@ void IndexSchema::RespondWithInfo(ValkeyModuleCtx *ctx,
 }
 
 std::unique_ptr<data_model::IndexSchema> IndexSchema::ToProto(
-    std::vector<data_model::IndexSchema::Alias> aliases) const {
+    std::vector<std::string> aliases) const {
   auto index_schema_proto = std::make_unique<data_model::IndexSchema>();
   index_schema_proto->set_name(this->name_);
   index_schema_proto->set_db_num(db_num_);
@@ -1665,8 +1665,7 @@ std::unique_ptr<data_model::IndexSchema> IndexSchema::ToProto(
   index_schema_proto->mutable_stop_words()->Assign(stop_words_.begin(),
                                                    stop_words_.end());
   index_schema_proto->set_skip_initial_scan(skip_initial_scan_);
-  std::sort(aliases.begin(), aliases.end(),
-            [](const auto &a, const auto &b) { return a.name() < b.name(); });
+  std::sort(aliases.begin(), aliases.end());
   index_schema_proto->mutable_aliases()->Assign(aliases.begin(), aliases.end());
   index_schema_proto->set_score(score_);
   if (score_field_.has_value()) {
@@ -1704,8 +1703,8 @@ static absl::Status SaveSupplementalSection(
   return write_section(RDBChunkOutputStream(rdb));
 }
 
-absl::Status IndexSchema::RDBSave(
-    SafeRDB *rdb, std::vector<data_model::IndexSchema::Alias> aliases) const {
+absl::Status IndexSchema::RDBSave(SafeRDB *rdb,
+                                  std::vector<std::string> aliases) const {
   // Drain mutation queue before save if configured and queue is non-empty.
   // In forked child (BGSave), the queue is a frozen snapshot that will never
   // drain, so skip it instead.
@@ -2771,15 +2770,12 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
       }
     }
   }
-  // A FILTER is only understood from 1.3.0. An older module does not know the
-  // proto field, so it would load the index, silently ignore the filter, and
-  // index every key the filter exists to exclude -- a wrong index rather than
-  // a failed load. Recording 1.3.0 makes that RDB refuse to load instead.
-  // Aliases are likewise a 1.3.0 field: an older module would silently drop
-  // them on load.
-  if (has_low_precision_vector || unpacked->has_filter() ||
-      !unpacked->aliases().empty()) {
-    return kRelease13;
+  vmsdk::ValkeyVersion floor = kRelease10;
+  // Both use the "{<db>}<name>" id. A DB 0 name that starts with a DB tag
+  // gets "{0}" (coordinator::ObjName::Encode).
+  if ((unpacked->has_db_num() && unpacked->db_num() != 0) ||
+      vmsdk::ParseDbTag(unpacked->name()).has_value()) {
+    floor = kRelease11;
   }
   if (has_text_index) {
     auto lang =
@@ -2789,19 +2785,20 @@ absl::StatusOr<vmsdk::ValkeyVersion> IndexSchema::GetMinVersion(
           data_model::Language_Name(unpacked->language()),
           " is not supported in module version ", kModuleVersion.ToString()));
     }
-    auto min_lang_version = lang->MinRequiredVersion();
-    if (min_lang_version > kRelease12) {
-      return min_lang_version;
-    }
-    return kRelease12;
-  } else if ((unpacked->has_db_num() && unpacked->db_num() != 0) ||
-             vmsdk::ParseDbTag(unpacked->name()).has_value()) {
-    // Both use the "{<db>}<name>" id. A DB 0 name that starts with a DB tag
-    // gets "{0}" (coordinator::ObjName::Encode).
-    return kRelease11;
-  } else {
-    return kRelease10;
+    floor = std::max({floor, kRelease12, lang->MinRequiredVersion()});
   }
+  // A FILTER is only understood from 1.3.0. An older module does not know the
+  // proto field, so it would load the index, silently ignore the filter, and
+  // index every key the filter exists to exclude -- a wrong index rather than
+  // a failed load. Recording 1.3.0 makes that RDB refuse to load instead.
+  if (has_low_precision_vector || unpacked->has_filter()) {
+    floor = std::max(floor, kRelease13);
+  }
+  // Aliases are likewise a field an older module silently drops on load.
+  if (!unpacked->aliases().empty()) {
+    floor = std::max(floor, kRelease14);
+  }
+  return floor;
 }
 
 absl::StatusOr<std::unique_ptr<expr::Expression::AttributeReference>>

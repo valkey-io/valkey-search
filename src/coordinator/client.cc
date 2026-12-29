@@ -258,7 +258,9 @@ void ClientImpl::InfoIndexPartition(
       // std::function is not move-only
       [args_raw](const grpc::Status &s) mutable {
         if (!vmsdk::IsMainThread()) {
-          PAUSEPOINT("fanout_remote_pausepoint");
+          PAUSEPOINT(args_raw->request->module_version_only()
+                         ? "alias_version_gate_pausepoint"
+                         : "fanout_remote_pausepoint");
         }
         GRPCSuspensionGuard guard(GRPCSuspender::Instance());
         auto args = std::unique_ptr<InfoIndexPartitionArgs>(args_raw);

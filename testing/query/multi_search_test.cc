@@ -295,6 +295,8 @@ TEST_F(MultiSearchLocalTest, ArmsStopOnACancelledQueryToken) {
 
 TEST_F(MultiSearchFanoutTest, RemoteTargetsBracketIpv6) {
   auto params = MakeParams(1);
+  auto index_schema = CreateIndexSchema("index").value();
+  params->arms[0]->index_schema = index_schema;
   bool finalize_called = false;
   params->on_all_arms_complete = [&](std::unique_ptr<MultiSearchParameters>) {
     finalize_called = true;

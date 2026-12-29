@@ -11,6 +11,9 @@
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "src/commands/commands.h"
 #include "src/coordinator/metadata_manager.h"
 #include "src/metrics.h"
@@ -178,52 +181,107 @@ TEST_F(FTInternalUpdateTest, WithoutCoordinatorWhileLoadingSkippable) {
   }
 }
 
-// Senders omit TYPE for the schema type, so an entry without TYPE must land in
-// that namespace; an explicit TYPE picks its own.
-TEST_F(FTInternalUpdateTest, StoresEntryUnderTypeNamespace) {
-  coordinator::MockClientPool client_pool;
-  ON_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(testing::_))
-      .WillByDefault(testing::Return(&fake_ctx_));
-  ON_CALL(*kMockValkeyModule, FreeThreadSafeContext(testing::_))
-      .WillByDefault(testing::Return());
-  ON_CALL(*kMockValkeyModule, GetMyClusterID())
-      .WillByDefault(testing::Return("fake_node_id"));
-  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(&fake_ctx_))
-      .WillRepeatedly(testing::Return(VALKEYMODULE_CTX_FLAGS_LOADING));
-  coordinator::MetadataManager::InitInstance(
-      std::make_unique<coordinator::MetadataManager>(&fake_ctx_, client_pool));
+class FTInternalUpdateTypeRoutingTest : public FTInternalUpdateTest {
+ protected:
+  void SetUp() override {
+    FTInternalUpdateTest::SetUp();
+    ON_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(testing::_))
+        .WillByDefault(testing::Return(&fake_ctx_));
+    ON_CALL(*kMockValkeyModule, FreeThreadSafeContext(testing::_))
+        .WillByDefault(testing::Return());
+    EXPECT_CALL(*kMockValkeyModule, GetContextFlags(&fake_ctx_))
+        .WillRepeatedly(testing::Return(VALKEYMODULE_CTX_FLAGS_LOADING));
+    coordinator::MetadataManager::InitInstance(
+        std::make_unique<coordinator::MetadataManager>(&fake_ctx_,
+                                                       client_pool_));
+    coordinator::MetadataManager::Instance().RegisterType(
+        "dummy_type",
+        [](const google::protobuf::Any&) -> absl::StatusOr<uint64_t> {
+          return 1;
+        },
+        [this](const coordinator::ObjName& name,
+               const google::protobuf::Any* content, uint64_t,
+               uint32_t version) {
+          callbacks_.push_back(absl::StrCat(
+              name.GetName(), content ? ":live:" : ":dead:", version));
+          return absl::OkStatus();
+        },
+        [](auto) { return vmsdk::ValkeyVersion(0); },
+        [](absl::string_view, const google::protobuf::Any&) {
+          return absl::OkStatus();
+        });
+  }
 
-  const std::string id = coordinator::ObjName(0, "idx").Encode();
-  struct Case {
-    std::vector<std::string> extra_args;
-    std::string expected_type;
-  };
-  for (const auto& test_case :
-       {Case{{}, std::string(kSchemaManagerMetadataTypeName)},
-        Case{{"TYPE", "1", "other_type"}, "other_type"}}) {
-    std::vector<std::string> args{"FT.INTERNAL_UPDATE", id, "", ""};
-    args.insert(args.end(), test_case.extra_args.begin(),
-                test_case.extra_args.end());
+  void TearDown() override {
+    coordinator::MetadataManager::InitInstance(nullptr);
+    FTInternalUpdateTest::TearDown();
+  }
+
+  absl::Status Run(std::vector<std::string> extra_args, uint32_t version = 3) {
+    coordinator::GlobalMetadataEntry entry;
+    entry.set_version(version);
+    entry.mutable_content()->set_type_url("type.googleapis.com/FakeType");
+    std::vector<std::string> args{
+        "FT.INTERNAL_UPDATE", coordinator::ObjName(0, "obj").Encode(),
+        entry.SerializeAsString(),
+        coordinator::GlobalMetadataVersionHeader().SerializeAsString()};
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
     std::vector<ValkeyModuleString*> argv;
+    argv.reserve(args.size());
     for (const auto& arg : args) {
       argv.push_back(
           TestValkeyModule_CreateStringPrintf(&fake_ctx_, "%s", arg.c_str()));
     }
-
-    VMSDK_EXPECT_OK(FTInternalUpdateCmd(&fake_ctx_, argv.data(), argv.size()));
-
-    auto metadata =
-        coordinator::MetadataManager::Instance().GetGlobalMetadata();
-    auto type_it = metadata->type_namespace_map().find(test_case.expected_type);
-    ASSERT_NE(type_it, metadata->type_namespace_map().end())
-        << test_case.expected_type;
-    EXPECT_TRUE(type_it->second.entries().contains(id))
-        << test_case.expected_type;
+    auto status = FTInternalUpdateCmd(&fake_ctx_, argv.data(), argv.size());
     for (auto* arg : argv) {
       TestValkeyModule_FreeString(&fake_ctx_, arg);
     }
+    return status;
   }
-  coordinator::MetadataManager::InitInstance(nullptr);
+
+  bool Stored(absl::string_view type_name) {
+    auto metadata =
+        coordinator::MetadataManager::Instance().GetGlobalMetadata();
+    auto it = metadata->type_namespace_map().find(type_name);
+    return it != metadata->type_namespace_map().end() &&
+           it->second.entries().contains(
+               coordinator::ObjName(0, "obj").Encode());
+  }
+
+  coordinator::MockClientPool client_pool_;
+  std::vector<std::string> callbacks_;
+};
+
+// TYPE picks the registered type's callback; a type nobody registered is
+// stored without running any callback. Senders omit TYPE for the schema type,
+// so an entry without TYPE lands in that namespace.
+TEST_F(FTInternalUpdateTypeRoutingTest, RoutesByTypeAndSkipsUnregisteredType) {
+  VMSDK_EXPECT_OK(Run({"TYPE", "1", "dummy_type"}));
+  EXPECT_THAT(callbacks_, testing::ElementsAre("obj:live:3"));
+  EXPECT_TRUE(Stored("dummy_type"));
+
+  callbacks_.clear();
+  VMSDK_EXPECT_OK(Run({"TYPE", "1", "unregistered_type"}));
+  EXPECT_THAT(callbacks_, testing::IsEmpty());
+  EXPECT_TRUE(Stored("unregistered_type"));
+
+  EXPECT_FALSE(Stored(kSchemaManagerMetadataTypeName));
+  VMSDK_EXPECT_OK(Run({}));
+  EXPECT_THAT(callbacks_, testing::IsEmpty());
+  EXPECT_TRUE(Stored(kSchemaManagerMetadataTypeName));
+}
+
+TEST_F(FTInternalUpdateTypeRoutingTest, UnknownKeywordIsSkippedByItsCount) {
+  VMSDK_EXPECT_OK(Run({"FUTURE", "2", "TYPE", "1", "TYPE", "1", "dummy_type"}));
+  EXPECT_THAT(callbacks_, testing::ElementsAre("obj:live:3"));
+  EXPECT_TRUE(Stored("dummy_type"));
+  EXPECT_FALSE(Stored(kSchemaManagerMetadataTypeName));
+}
+
+TEST_F(FTInternalUpdateTypeRoutingTest, KeywordWithoutCountIsRejected) {
+  EXPECT_FALSE(Run({"TYPE"}).ok());
+  EXPECT_TRUE(callbacks_.empty());
+  EXPECT_FALSE(Stored(kSchemaManagerMetadataTypeName));
 }
 
 TEST_F(FTInternalUpdateTest, TooManyArguments) {

@@ -19,11 +19,13 @@
 #include "src/commands/commands.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/index_schema.h"
+#include "src/query/alias_version_gate_fanout_operation.h"
 #include "src/query/cluster_info_fanout_operation.h"
 #include "src/query/fanout_operation_base.h"
 #include "src/schema_manager.h"
 #include "src/valkey_search.h"
 #include "src/valkey_search_options.h"
+#include "vmsdk/src/blocked_client.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/status/status_macros.h"
 #include "vmsdk/src/type_conversions.h"
@@ -31,8 +33,6 @@
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search {
-
-// ─── Cluster consistency fanout operations ──────────────────────────────────
 
 // Waits until an alias resolves to the expected index on all cluster nodes.
 // Used by ALIASADD and ALIASUPDATE.
@@ -98,8 +98,8 @@ class AliasRemovedConsistencyCheckFanoutOperation
 
   void OnResponse(const coordinator::InfoIndexPartitionResponse &,
                   const vmsdk::cluster_map::NodeInfo &target) override {
-    // A successful response means the alias still resolves on this node;
-    // nodes where it is gone reply NOT_FOUND and are recorded by OnError.
+    // Not expected: without an IFV, a node that still resolves the alias
+    // answers INCONSISTENT_STATE. Either way, retry.
     absl::MutexLock lock(&mutex_);
     inconsistent_state_error_nodes.push_back(target);
   }
@@ -153,54 +153,95 @@ absl::Status RejectIfMultiExecInCme(ValkeyModuleCtx *ctx) {
   return absl::OkStatus();
 }
 
-// Performs the cluster consistency fanout for alias add/update operations.
-// The primary check is alias resolution: the fanout retries until every node
-// resolves the alias name to the expected index via GetIndexSchema. The IFV
-// (fingerprint/version) check is secondary — it guards against stale index
-// state but is not the mechanism that ensures alias visibility.
-absl::Status FanoutAliasExists(ValkeyModuleCtx *ctx, absl::string_view alias,
-                               absl::string_view expected_index_name) {
+// Whether alias writes in this context are a cluster operation.
+bool IsClusterAliasWrite(ValkeyModuleCtx *ctx) {
   const bool is_loading =
       ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING;
-  if (ValkeySearch::Instance().IsCluster() &&
-      ValkeySearch::Instance().UsingCoordinator()) {
-    if (!is_loading) {
-      // NOTE: We look up the IFV after the alias is created rather than
-      // passing it from CreateEntry because the index already exists and
-      // concurrent modifications could bump its version, causing the
-      // exact-match consistency check to retry until timeout.
-      // GetAliasOwner, not GetIndexSchema(alias): a same-named real index
-      // would shadow the alias and supply the wrong IFV.
-      auto owner = SchemaManager::Instance().GetAliasOwner(
-          ValkeyModule_GetSelectedDb(ctx), alias);
-      auto schema_or = owner == expected_index_name
-                           ? SchemaManager::Instance().GetIndexSchema(
-                                 ValkeyModule_GetSelectedDb(ctx), *owner)
-                           : absl::NotFoundError("");
-      if (schema_or.ok()) {
-        coordinator::IndexFingerprintVersion ifv;
-        ifv.set_fingerprint((*schema_or)->GetFingerprint());
-        ifv.set_version((*schema_or)->GetVersion());
-        unsigned timeout_ms = options::GetFTInfoTimeoutMs().GetValue();
-        auto op = new AliasExistsConsistencyCheckFanoutOperation(
-            ValkeyModule_GetSelectedDb(ctx), std::string(alias), timeout_ms,
-            ifv);
+  return ValkeySearch::Instance().IsCluster() &&
+         ValkeySearch::Instance().UsingCoordinator() && !is_loading;
+}
+
+// Waits until every node resolves the alias (NAME_LOOKUP_ALIAS_ONLY) to an
+// index with exactly this node's fingerprint and version of the target.
+// With `blocked_client`, the fanout continues that client instead of blocking
+// the caller's; `ctx` is then only used to refresh the cluster map.
+absl::Status FanoutAliasExists(
+    ValkeyModuleCtx *ctx, uint32_t db_num, absl::string_view alias,
+    absl::string_view expected_index_name,
+    std::unique_ptr<vmsdk::BlockedClient> *blocked_client = nullptr) {
+  if (IsClusterAliasWrite(ctx) || blocked_client != nullptr) {
+    // GetAliasOwner, not GetIndexSchema(alias): a same-named real index
+    // would shadow the alias and supply the wrong IFV.
+    auto owner = SchemaManager::Instance().GetAliasOwner(db_num, alias);
+    auto schema_or =
+        owner == expected_index_name
+            ? SchemaManager::Instance().GetIndexSchema(db_num, *owner)
+            : absl::NotFoundError("");
+    if (schema_or.ok()) {
+      coordinator::IndexFingerprintVersion ifv;
+      ifv.set_fingerprint((*schema_or)->GetFingerprint());
+      ifv.set_version((*schema_or)->GetVersion());
+      unsigned timeout_ms = options::GetFTInfoTimeoutMs().GetValue();
+      auto op = new AliasExistsConsistencyCheckFanoutOperation(
+          db_num, std::string(alias), timeout_ms, ifv);
+      if (blocked_client != nullptr) {
+        op->StartOperation(ctx, std::move(*blocked_client));
+      } else {
         op->StartOperation(ctx);
-        return absl::OkStatus();
       }
-      // The alias was just committed on this node, so failing to resolve it
-      // means the change did not take effect; never report that as success.
-      return absl::InternalError(absl::StrCat("Alias '", alias,
-                                              "' did not resolve to '",
-                                              expected_index_name, "'"));
+      return absl::OkStatus();
     }
+    // The alias was just committed on this node, so failing to resolve it
+    // means the change did not take effect; never report that as success.
+    return absl::InternalError(absl::StrCat(
+        "Alias '", alias, "' did not resolve to '", expected_index_name, "'"));
   }
   ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   return absl::OkStatus();
 }
 
-// Performs the cluster consistency fanout for alias delete operations,
-// waiting until the alias is no longer resolvable on any node.
+// Runs the version gate, then checks again, writes the alias and continues the
+// client with the consistency fanout. Nothing is written if the gate fails or
+// `acl_view` (what the ACL checks saw) changed meanwhile.
+void StartAliasWriteGate(ValkeyModuleCtx *ctx, uint32_t db_num,
+                         std::string alias, std::string index_name,
+                         bool is_update) {
+  auto acl_view =
+      SchemaManager::Instance().GetAliasAclView(db_num, alias, index_name);
+  auto op = new query::alias_version_gate::AliasVersionGateFanoutOperation(
+      options::GetFTInfoTimeoutMs().GetValue(),
+      [db_num, alias = std::move(alias), index_name = std::move(index_name),
+       is_update, acl_view = std::move(acl_view)](
+          ValkeyModuleCtx *,
+          std::unique_ptr<vmsdk::BlockedClient> &blocked_client)
+          -> absl::Status {
+        auto &schema_manager = SchemaManager::Instance();
+        // The command's own checks first: if they now fail, their error says
+        // why, where "retry" would not succeed.
+        auto write = AliasWrite::kWrite;
+        if (is_update) {
+          VMSDK_ASSIGN_OR_RETURN(write, schema_manager.CheckUpdateAlias(
+                                            db_num, alias, index_name));
+        } else {
+          VMSDK_RETURN_IF_ERROR(
+              schema_manager.CheckAddAlias(db_num, alias, index_name));
+        }
+        if (write == AliasWrite::kWrite) {
+          if (schema_manager.GetAliasAclView(db_num, alias, index_name) !=
+              acl_view) {
+            // A retry runs the ACL checks against what is there now.
+            return absl::FailedPreconditionError(
+                "Alias or index changed while the command ran; retry");
+          }
+          VMSDK_RETURN_IF_ERROR(
+              schema_manager.WriteAlias(db_num, alias, index_name));
+        }
+        return FanoutAliasExists(ValkeySearch::Instance().GetBackgroundCtx(),
+                                 db_num, alias, index_name, &blocked_client);
+      });
+  op->StartOperation(ctx);
+}
+
 void FanoutAliasRemoved(ValkeyModuleCtx *ctx, absl::string_view alias) {
   const bool is_loading =
       ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING;
@@ -226,6 +267,27 @@ void ReplicateIfNeeded(ValkeyModuleCtx *ctx) {
   }
 }
 
+// An alias that is dead here may be live on nodes that know a newer version of
+// its index, and a write here overrides it there. So while an index has the
+// alias's stored target name, writing the alias needs write access to that
+// index, unless it is `new_target`, which the caller checks.
+absl::Status CheckStoredTargetAcl(ValkeyModuleCtx *ctx, uint32_t db_num,
+                                  absl::string_view alias,
+                                  absl::string_view new_target) {
+  auto index_name = SchemaManager::Instance().GetAliasIndexName(db_num, alias);
+  if (!index_name.has_value() || *index_name == new_target) {
+    return absl::OkStatus();
+  }
+  auto index_schema =
+      SchemaManager::Instance().GetIndexSchema(db_num, *index_name);
+  // GetIndexSchema also resolves aliases; require the real index.
+  if (index_schema.ok() && (*index_schema)->GetName() == *index_name) {
+    return AclPrefixCheck(ctx, acl::KeyAccess::kWrite,
+                          (*index_schema)->GetKeyPrefixes());
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 absl::Status FTAliasAddCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
@@ -247,10 +309,19 @@ absl::Status FTAliasAddCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   VMSDK_RETURN_IF_ERROR(AclPrefixCheck(ctx, acl::KeyAccess::kWrite,
                                        index_schema->GetKeyPrefixes()));
 
-  VMSDK_RETURN_IF_ERROR(SchemaManager::Instance().AddAlias(
-      ValkeyModule_GetSelectedDb(ctx), alias, index_name));
+  const uint32_t db_num = ValkeyModule_GetSelectedDb(ctx);
+  VMSDK_RETURN_IF_ERROR(
+      SchemaManager::Instance().CheckAddAlias(db_num, alias, index_name));
+  VMSDK_RETURN_IF_ERROR(CheckStoredTargetAcl(ctx, db_num, alias, index_name));
+  if (IsClusterAliasWrite(ctx)) {
+    StartAliasWriteGate(ctx, db_num, std::string(alias),
+                        std::string(index_name), /*is_update=*/false);
+    return absl::OkStatus();
+  }
+  VMSDK_RETURN_IF_ERROR(
+      SchemaManager::Instance().WriteAlias(db_num, alias, index_name));
 
-  VMSDK_RETURN_IF_ERROR(FanoutAliasExists(ctx, alias, index_name));
+  VMSDK_RETURN_IF_ERROR(FanoutAliasExists(ctx, db_num, alias, index_name));
   ReplicateIfNeeded(ctx);
   return absl::OkStatus();
 }
@@ -265,18 +336,10 @@ absl::Status FTAliasDelCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   }
 
   // A missing alias is left to RemoveAlias, which reports it.
-  auto owner = SchemaManager::Instance().GetAliasOwner(
-      ValkeyModule_GetSelectedDb(ctx), alias);
-  if (owner.has_value()) {
-    VMSDK_ASSIGN_OR_RETURN(auto index_schema,
-                           SchemaManager::Instance().GetIndexSchema(
-                               ValkeyModule_GetSelectedDb(ctx), *owner));
-    VMSDK_RETURN_IF_ERROR(AclPrefixCheck(ctx, acl::KeyAccess::kWrite,
-                                         index_schema->GetKeyPrefixes()));
-  }
+  const uint32_t db_num = ValkeyModule_GetSelectedDb(ctx);
+  VMSDK_RETURN_IF_ERROR(CheckStoredTargetAcl(ctx, db_num, alias, ""));
 
-  VMSDK_RETURN_IF_ERROR(SchemaManager::Instance().RemoveAlias(
-      ValkeyModule_GetSelectedDb(ctx), alias));
+  VMSDK_RETURN_IF_ERROR(SchemaManager::Instance().RemoveAlias(db_num, alias));
 
   FanoutAliasRemoved(ctx, alias);
   ReplicateIfNeeded(ctx);
@@ -303,20 +366,26 @@ absl::Status FTAliasUpdateCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
                                        index_schema->GetKeyPrefixes()));
 
   // Moving the alias off its current owner needs write access there too.
-  auto owner = SchemaManager::Instance().GetAliasOwner(
-      ValkeyModule_GetSelectedDb(ctx), alias);
-  if (owner.has_value() && *owner != index_name) {
-    VMSDK_ASSIGN_OR_RETURN(auto owner_schema,
-                           SchemaManager::Instance().GetIndexSchema(
-                               ValkeyModule_GetSelectedDb(ctx), *owner));
-    VMSDK_RETURN_IF_ERROR(AclPrefixCheck(ctx, acl::KeyAccess::kWrite,
-                                         owner_schema->GetKeyPrefixes()));
+  const uint32_t db_num = ValkeyModule_GetSelectedDb(ctx);
+  VMSDK_RETURN_IF_ERROR(CheckStoredTargetAcl(ctx, db_num, alias, index_name));
+  VMSDK_ASSIGN_OR_RETURN(
+      auto action,
+      SchemaManager::Instance().CheckUpdateAlias(db_num, alias, index_name));
+  if (action == AliasWrite::kNoop) {
+    // Nothing to write here, but in a cluster the other nodes may not resolve
+    // the alias yet (e.g. a retry after a timed-out FT.ALIASADD): wait for them
+    // as a write would.
+    return FanoutAliasExists(ctx, db_num, alias, index_name);
   }
+  if (IsClusterAliasWrite(ctx)) {
+    StartAliasWriteGate(ctx, db_num, std::string(alias),
+                        std::string(index_name), /*is_update=*/true);
+    return absl::OkStatus();
+  }
+  VMSDK_RETURN_IF_ERROR(
+      SchemaManager::Instance().WriteAlias(db_num, alias, index_name));
 
-  VMSDK_RETURN_IF_ERROR(SchemaManager::Instance().UpdateAlias(
-      ValkeyModule_GetSelectedDb(ctx), alias, index_name));
-
-  VMSDK_RETURN_IF_ERROR(FanoutAliasExists(ctx, alias, index_name));
+  VMSDK_RETURN_IF_ERROR(FanoutAliasExists(ctx, db_num, alias, index_name));
   ReplicateIfNeeded(ctx);
   return absl::OkStatus();
 }

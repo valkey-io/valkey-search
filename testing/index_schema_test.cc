@@ -4010,6 +4010,25 @@ TEST_F(IndexSchemaTest, IsInDBMatchesDbNum) {
   EXPECT_FALSE(index_schema->IsInDB(1));
 }
 
+// Version 0 is a real metadata version, so a schema that was never stamped
+// must be told apart from one stamped with 0.
+TEST_F(IndexSchemaTest, VersionStampedOnlyAfterSetVersion) {
+  auto index_schema = CreateIndexSchema("stamped").value();
+  EXPECT_FALSE(index_schema->IsVersionStamped());
+  EXPECT_EQ(index_schema->GetVersion(), 0);
+
+  index_schema->SetFingerprint(7);
+  EXPECT_FALSE(index_schema->IsVersionStamped());
+
+  index_schema->SetVersion(0);
+  EXPECT_TRUE(index_schema->IsVersionStamped());
+  EXPECT_EQ(index_schema->GetVersion(), 0);
+
+  index_schema->SetVersion(5);
+  EXPECT_TRUE(index_schema->IsVersionStamped());
+  EXPECT_EQ(index_schema->GetVersion(), 5);
+}
+
 // GetMinVersion must move an index schema to the 1.3 floor if and ONLY IF it
 // uses one of the new low-precision vector storage types. Nothing else about a
 // schema may push it to 1.3, or older modules would needlessly refuse to load
@@ -4077,8 +4096,7 @@ TEST(IndexSchemaMinVersionTest, DbNumDoesNotRequire13) {
   EXPECT_EQ(MinVersionOf(schema), kRelease11);
 }
 
-// Low precision wins over every other contributor, since 1.3 is the highest
-// floor any of them can demand.
+// Low precision wins over the lower contributors: db_num and a text index.
 TEST(IndexSchemaMinVersionTest, LowPrecisionDominatesOtherContributors) {
   auto schema = MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_BFLOAT16);
   schema.set_db_num(3);
@@ -4089,19 +4107,28 @@ TEST(IndexSchemaMinVersionTest, LowPrecisionDominatesOtherContributors) {
   EXPECT_EQ(MinVersionOf(schema), kRelease13);
 }
 
-// An index with an alias requires 1.3.0, same as a FILTER: an older module
-// does not know the aliases field, so it would silently drop them on load.
-TEST(IndexSchemaMinVersionTest, AliasRequires13) {
-  data_model::IndexSchema schema;
-  schema.set_name("idx");
-  auto *attr = schema.add_attributes();
+// An index with an alias requires 1.4.0, over every lower contributor: an
+// older module does not know the aliases field and would drop it on load.
+TEST(IndexSchemaMinVersionTest, AliasDominatesFilterAndLowPrecision) {
+  data_model::IndexSchema with_text;
+  with_text.set_name("idx");
+  auto *attr = with_text.add_attributes();
   attr->set_alias("t");
   attr->set_identifier("t");
   attr->mutable_index()->mutable_text_index();
-  auto *alias = schema.add_aliases();
-  alias->set_name("idx_alias");
-  alias->set_epoch(1);
-  EXPECT_EQ(MinVersionOf(schema), kRelease13);
+  with_text.add_aliases("idx_alias");
+  EXPECT_EQ(MinVersionOf(with_text), kRelease14);
+
+  auto with_filter =
+      MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_FLOAT32);
+  with_filter.set_filter("@x > 1");
+  with_filter.add_aliases("idx_alias");
+  EXPECT_EQ(MinVersionOf(with_filter), kRelease14);
+
+  auto with_float16 =
+      MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_FLOAT16);
+  with_float16.add_aliases("idx_alias");
+  EXPECT_EQ(MinVersionOf(with_float16), kRelease14);
 }
 
 }  // namespace

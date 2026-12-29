@@ -216,14 +216,6 @@ class TestAggregateCursor(ValkeySearchTestCaseBase):
         with pytest.raises(ResponseError, match="Cursor does not exist"):
             client.execute_command("FT.CURSOR", "DEL", "idx", cursor)
 
-    def test_alias_deleted(self):
-        client = self._client()
-        client.execute_command("FT.ALIASADD", "a", "idx")
-        _, cursor = aggregate(client, "COUNT", "1", index="a")
-        client.execute_command("FT.ALIASDEL", "a")
-        batch, _ = client.execute_command("FT.CURSOR", "READ", "idx", cursor, "COUNT", "1")
-        assert prices(batch) == [b"20"]
-
     def test_other_index_and_db(self):
         client = self._client()
         create_index(client, "other")

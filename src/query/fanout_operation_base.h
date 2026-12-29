@@ -46,8 +46,17 @@ class FanoutOperationBase {
   virtual ~FanoutOperationBase() = default;
 
   void StartOperation(ValkeyModuleCtx *ctx) {
-    blocked_client_ = std::make_unique<vmsdk::BlockedClient>(
-        ctx, &Reply, &Timeout, &Free, kNoValkeyTimeout);
+    StartOperation(ctx, std::make_unique<vmsdk::BlockedClient>(
+                            ctx, &Reply, &Timeout, &Free, kNoValkeyTimeout));
+  }
+
+  // Continues a client blocked by another operation of the same
+  // FanoutOperationBase instantiation: the callbacks it was blocked with are
+  // this class's Reply and Free, so this operation produces the reply and is
+  // freed with it.
+  void StartOperation(ValkeyModuleCtx *ctx,
+                      std::unique_ptr<vmsdk::BlockedClient> blocked_client) {
+    blocked_client_ = std::move(blocked_client);
     blocked_client_->MeasureTimeStart();
     deadline_tp_ = std::chrono::steady_clock::now() +
                    std::chrono::milliseconds(GetTimeoutMs());

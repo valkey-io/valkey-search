@@ -63,12 +63,8 @@ absl::Status FTInternalUpdateCmd(ValkeyModuleCtx *ctx,
   auto id_view = vmsdk::ToStringView(argv[1]);
   std::string id(id_view);
 
-  // Parse optional arguments (argv[4..argc-1]) using keyword/count/args
-  // format: KEYWORD <arg_count> <arg1> ... <argN>.
-  // Unrecognized keywords are silently skipped (using their declared count)
-  // for forward compatibility.
-  // Senders omit TYPE for this default; see MetadataManager's
-  // FT.INTERNAL_UPDATE call and replicate paths.
+  // Optional KEYWORD <count> <args...> groups follow; unknown keywords are
+  // skipped by their count. Senders omit TYPE for the index type.
   absl::string_view type_name = kSchemaManagerMetadataTypeName;
   for (int i = kFTInternalUpdateMinArgCount; i < argc;) {
     auto key = vmsdk::ToStringView(argv[i]);

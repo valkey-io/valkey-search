@@ -7,69 +7,43 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
+#include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
-#include "absl/container/flat_hash_set.h"
+#include "absl/algorithm/container.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "gmock/gmock.h"
 #include "google/protobuf/any.pb.h"
-#include "google/protobuf/text_format.h"
 #include "google/protobuf/util/message_differencer.h"
 #include "gtest/gtest.h"
 #include "src/commands/ft_create_parser.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/metadata_manager.h"
 #include "src/index_schema.pb.h"
+#include "src/metrics.h"
 #include "src/schema_manager.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
 #include "vmsdk/src/debug.h"
 #include "vmsdk/src/testing_infra/module.h"
 #include "vmsdk/src/testing_infra/utils.h"
+#include "vmsdk/src/type_conversions.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search {
 namespace {
-
-// Generates a random alphanumeric string of length [1, max_len].
-std::string RandomString(std::mt19937 &rng, int max_len = 12) {
-  static const char kChars[] =
-      "abcdefghijklmnopqrstuvwxyz"
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-      "0123456789";
-  std::uniform_int_distribution<int> len_dist(1, max_len);
-  std::uniform_int_distribution<int> char_dist(0, sizeof(kChars) - 2);
-  int len = len_dist(rng);
-  std::string result;
-  result.reserve(len);
-  for (int i = 0; i < len; ++i) {
-    result.push_back(kChars[char_dist(rng)]);
-  }
-  return result;
-}
-
-// Generates a random sorted list of unique aliases.
-std::vector<std::string> RandomAliases(std::mt19937 &rng, int max_count = 5) {
-  std::uniform_int_distribution<int> count_dist(0, max_count);
-  int count = count_dist(rng);
-  std::vector<std::string> aliases;
-  aliases.reserve(count);
-  for (int i = 0; i < count; ++i) {
-    std::string alias = "alias_" + RandomString(rng, 8);
-    // Ensure uniqueness within this set.
-    if (std::find(aliases.begin(), aliases.end(), alias) == aliases.end()) {
-      aliases.push_back(std::move(alias));
-    }
-  }
-  std::sort(aliases.begin(), aliases.end());
-  return aliases;
-}
 
 // Shared fixture: installs the module mocks MetadataManager needs, builds a
 // SchemaManager (coordinator-enabled unless CoordinatorEnabled() says
@@ -151,1524 +125,16 @@ class AliasPropertyTestBase : public vmsdk::ValkeyTest {
         &fake_ctx_, []() {}, nullptr, coordinator_enabled));
   }
 
-  static constexpr int kDbNum = 0;
-  ValkeyModuleCtx fake_ctx_;
-  std::unique_ptr<coordinator::MockClientPool> mock_client_pool_;
-};
-
-// Alias-only proto change does not trigger index rebuild.
-//
-// When OnMetadataCallback receives a proto where only `aliases` and/or `stats`
-// changed, it calls RebuildAliasMapsForIndex instead of tearing down and
-// recreating the index, preserving the in-memory IndexSchema identity.
-class AliasOnlyChangeNoRebuildTest : public AliasPropertyTestBase {};
-
-TEST_F(AliasOnlyChangeNoRebuildTest, PropertyAliasOnlyChangePreservesIndex) {
-  // Run 100 iterations with different random seeds for coverage.
-  constexpr int kIterations = 100;
-
-  for (int iteration = 0; iteration < kIterations; ++iteration) {
-    InitManagers(/*coordinator_enabled=*/true);
-
-    std::mt19937 rng(42 + iteration);
-    std::string index_name = "idx_" + std::to_string(iteration);
-
-    // 1. Create a base proto and create the index.
-    data_model::IndexSchema base_proto;
-    base_proto.set_name(index_name);
-    base_proto.set_db_num(kDbNum);
-    base_proto.add_subscribed_key_prefixes("prefix_" + RandomString(rng, 4));
-    base_proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-
-    // Add one vector attribute (required for a valid index).
-    auto *attr = base_proto.add_attributes();
-    attr->set_alias("vec_alias");
-    attr->set_identifier("vec_id");
-    auto *vec = attr->mutable_index()->mutable_vector_index();
-    vec->set_dimension_count(10);
-    vec->set_normalize(true);
-    vec->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-    vec->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-    vec->set_initial_cap(100);
-    auto *hnsw = vec->mutable_hnsw_algorithm();
-    hnsw->set_m(16);
-    hnsw->set_ef_construction(200);
-    hnsw->set_ef_runtime(10);
-
-    // Assign initial random aliases.
-    auto initial_aliases = RandomAliases(rng);
-    for (const auto &alias : initial_aliases) {
-      base_proto.add_aliases()->set_name(alias);
-    }
-
-    // Create the index via coordinator path (triggers OnMetadataCallback
-    // for first creation).
-    auto create_result =
-        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-    ASSERT_TRUE(create_result.ok())
-        << "Iteration " << iteration
-        << ": CreateIndexSchema failed: " << create_result.status();
-
-    // 2. Get the shared_ptr to the IndexSchema — this is our identity check.
-    auto index_schema_or =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, index_name);
-    ASSERT_TRUE(index_schema_or.ok()) << "Iteration " << iteration;
-    IndexSchema *original_ptr = index_schema_or.value().get();
-
-    // 3. Create a mutated proto that only changes aliases and/or stats,
-    //    starting from the EXISTING index's ToProto() output to ensure the
-    //    structural fields are identical.
-    auto mutated_proto = *index_schema_or.value()->ToProto();
-    mutated_proto.clear_aliases();
-    auto new_aliases = RandomAliases(rng);
-    for (const auto &alias : new_aliases) {
-      mutated_proto.add_aliases()->set_name(alias);
-    }
-
-    // Optionally mutate stats field (random documents_count).
-    std::uniform_int_distribution<uint32_t> stats_dist(0, 1000);
-    mutated_proto.mutable_stats()->set_documents_count(stats_dist(rng));
-
-    // 4. Pack mutated proto and call CreateEntry on MetadataManager to
-    //    trigger OnMetadataCallback.
-    auto packed = std::make_unique<google::protobuf::Any>();
-    packed->PackFrom(mutated_proto);
-
-    auto entry_result = coordinator::MetadataManager::Instance().CreateEntry(
-        kSchemaManagerMetadataTypeName,
-        coordinator::ObjName(kDbNum, index_name), std::move(packed));
-    ASSERT_TRUE(entry_result.ok())
-        << "Iteration " << iteration
-        << ": CreateEntry failed: " << entry_result.status();
-
-    // 5. Verify the IndexSchema pointer is the SAME (no rebuild occurred).
-    auto after_schema_or =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, index_name);
-    ASSERT_TRUE(after_schema_or.ok()) << "Iteration " << iteration;
-    IndexSchema *after_ptr = after_schema_or.value().get();
-
-    EXPECT_EQ(original_ptr, after_ptr)
-        << "Iteration " << iteration
-        << ": IndexSchema was rebuilt (pointer changed) for alias-only "
-           "change";
-
-    // 6. Verify the forward alias map reflects the new aliases.
-    auto all_aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-    std::vector<std::pair<std::string, std::string>> expected;
-    expected.reserve(new_aliases.size());
-    for (const auto &alias : new_aliases) {
-      expected.emplace_back(alias, index_name);
-    }
-    std::sort(expected.begin(), expected.end());
-
-    EXPECT_EQ(all_aliases, expected)
-        << "Iteration " << iteration
-        << ": Forward alias map does not match expected aliases";
-  }
-}
-
-// Forward alias map consistency after RebuildAliasMapsForIndex.
-//
-// After an alias-only metadata update, the forward alias map entries for
-// a given index exactly match the proto's aliases field with no stale
-// entries from previous iterations.
-TEST_F(AliasOnlyChangeNoRebuildTest,
-       PropertyForwardAliasMapConsistencyAfterRebuild) {
-  // This test creates a single index and performs 150 sequential alias-only
-  // updates with randomized alias sets (0 to 20 aliases each). After each
-  // update it verifies the forward map exactly matches the latest proto's
-  // aliases field with no stale entries from any prior iteration.
-  constexpr int kIterations = 150;
-  constexpr int kMaxAliases = 20;
-  constexpr uint64_t kSeed = 7919;  // Fixed seed for reproducibility.
-
-  InitManagers(/*coordinator_enabled=*/true);
-
-  const std::string index_name = "prop3_index";
-
-  // Build a base proto for the index.
-  data_model::IndexSchema base_proto;
-  base_proto.set_name(index_name);
-  base_proto.set_db_num(kDbNum);
-  base_proto.add_subscribed_key_prefixes("prefix_");
-  base_proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-
-  auto *attr = base_proto.add_attributes();
-  attr->set_alias("vec_alias");
-  attr->set_identifier("vec_id");
-  auto *vec = attr->mutable_index()->mutable_vector_index();
-  vec->set_dimension_count(4);
-  vec->set_normalize(false);
-  vec->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-  vec->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-  vec->set_initial_cap(10);
-  auto *hnsw = vec->mutable_hnsw_algorithm();
-  hnsw->set_m(16);
-  hnsw->set_ef_construction(200);
-  hnsw->set_ef_runtime(10);
-
-  // Create the index initially (no aliases in proto).
-  auto create_result =
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-  ASSERT_TRUE(create_result.ok())
-      << "CreateIndexSchema failed: " << create_result.status();
-
-  // Verify initial state: no aliases.
-  auto initial_aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-  ASSERT_TRUE(initial_aliases.empty());
-
-  std::mt19937 rng(kSeed);
-
-  for (int iter = 0; iter < kIterations; ++iter) {
-    // Generate a random alias set for this iteration (0 to kMaxAliases).
-    std::uniform_int_distribution<int> count_dist(0, kMaxAliases);
-    int alias_count = count_dist(rng);
-    std::vector<std::string> expected_aliases;
-    expected_aliases.reserve(alias_count);
-    // Use a set to ensure uniqueness.
-    absl::flat_hash_set<std::string> alias_dedup;
-    while (static_cast<int>(alias_dedup.size()) < alias_count) {
-      alias_dedup.insert("a_" + RandomString(rng, 10));
-    }
-    for (const auto &a : alias_dedup) {
-      expected_aliases.push_back(a);
-    }
-    std::sort(expected_aliases.begin(), expected_aliases.end());
-
-    // Build a proto with the same structural fields but different aliases.
-    // IMPORTANT: We must use ToProto() of the existing index to ensure all
-    // fields match exactly (proto defaults vs explicitly set values). If we
-    // use base_proto directly, the MessageDifferencer sees unset default fields
-    // as different from explicitly-set-to-default fields in ToProto() output.
-    auto existing_schema_or =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, index_name);
-    ASSERT_TRUE(existing_schema_or.ok()) << "Iteration " << iter;
-    data_model::IndexSchema alias_proto =
-        *existing_schema_or.value()->ToProto();
-    alias_proto.clear_aliases();
-    for (const auto &alias : expected_aliases) {
-      alias_proto.add_aliases()->set_name(alias);
-    }
-
-    // Send alias-only update via CreateEntry (triggers OnMetadataCallback →
-    // RebuildAliasMapsForIndex since structure is unchanged).
-    auto packed = std::make_unique<google::protobuf::Any>();
-    packed->PackFrom(alias_proto);
-    auto entry_result = coordinator::MetadataManager::Instance().CreateEntry(
-        kSchemaManagerMetadataTypeName,
-        coordinator::ObjName(kDbNum, index_name), std::move(packed));
-    ASSERT_TRUE(entry_result.ok())
-        << "Iteration " << iter
-        << ": CreateEntry failed: " << entry_result.status();
-
-    // Verify forward map via GetAllAliases.
-    auto all_aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-
-    // Build expected (alias, index_name) pairs, sorted.
-    std::vector<std::pair<std::string, std::string>> expected_pairs;
-    expected_pairs.reserve(expected_aliases.size());
-    for (const auto &alias : expected_aliases) {
-      expected_pairs.emplace_back(alias, index_name);
-    }
-    std::sort(expected_pairs.begin(), expected_pairs.end());
-
-    // The forward map should EXACTLY match the proto's aliases — no stale
-    // entries from prior iterations.
-    ASSERT_EQ(all_aliases.size(), expected_pairs.size())
-        << "Iteration " << iter << ": alias count mismatch. Expected "
-        << expected_pairs.size() << " but got " << all_aliases.size();
-    ASSERT_EQ(all_aliases, expected_pairs)
-        << "Iteration " << iter
-        << ": forward alias map does not match proto aliases";
-  }
-}
-
-// Structural proto change triggers full rebuild.
-//
-// When any field other than `aliases` or `stats` changes (e.g., attributes,
-// key prefixes), OnMetadataCallback performs RemoveIndexSchemaInternal followed
-// by CreateIndexSchemaInternal, resulting in a new IndexSchema object.
-
-// Enum representing different structural mutation types.
-enum class StructuralMutation {
-  kChangeKeyPrefix,
-  kAddKeyPrefix,
-  kRemoveKeyPrefix,
-  kChangeAttributeDataType,
-  kChangeLanguage,
-  kChangePunctuation,
-  kChangeWithOffsets,
-  kChangeMinStemSize,
-  kChangeSkipInitialScan,
-  kAddAttribute,
-  kRemoveAttribute,
-  kChangeAttributeAlias,
-  kChangeAttributeIdentifier,
-  kChangeVectorDimension,
-  kChangeVectorNormalize,
-  kChangeDistanceMetric,
-  kChangeVectorDataType,
-  kChangeInitialCap,
-  kChangeHnswM,
-  kChangeHnswEfConstruction,
-  kChangeHnswEfRuntime,
-  kAddStopWord,
-  kChangeScore,
-  kChangeScoreField,
-  kCount  // Must be last
-};
-
-std::string MutationName(StructuralMutation m) {
-  switch (m) {
-    case StructuralMutation::kChangeKeyPrefix:
-      return "ChangeKeyPrefix";
-    case StructuralMutation::kAddKeyPrefix:
-      return "AddKeyPrefix";
-    case StructuralMutation::kRemoveKeyPrefix:
-      return "RemoveKeyPrefix";
-    case StructuralMutation::kChangeAttributeDataType:
-      return "ChangeAttributeDataType";
-    case StructuralMutation::kChangeLanguage:
-      return "ChangeLanguage";
-    case StructuralMutation::kChangePunctuation:
-      return "ChangePunctuation";
-    case StructuralMutation::kChangeWithOffsets:
-      return "ChangeWithOffsets";
-    case StructuralMutation::kChangeMinStemSize:
-      return "ChangeMinStemSize";
-    case StructuralMutation::kChangeSkipInitialScan:
-      return "ChangeSkipInitialScan";
-    case StructuralMutation::kAddAttribute:
-      return "AddAttribute";
-    case StructuralMutation::kRemoveAttribute:
-      return "RemoveAttribute";
-    case StructuralMutation::kChangeAttributeAlias:
-      return "ChangeAttributeAlias";
-    case StructuralMutation::kChangeAttributeIdentifier:
-      return "ChangeAttributeIdentifier";
-    case StructuralMutation::kChangeVectorDimension:
-      return "ChangeVectorDimension";
-    case StructuralMutation::kChangeVectorNormalize:
-      return "ChangeVectorNormalize";
-    case StructuralMutation::kChangeDistanceMetric:
-      return "ChangeDistanceMetric";
-    case StructuralMutation::kChangeVectorDataType:
-      return "ChangeVectorDataType";
-    case StructuralMutation::kChangeInitialCap:
-      return "ChangeInitialCap";
-    case StructuralMutation::kChangeHnswM:
-      return "ChangeHnswM";
-    case StructuralMutation::kChangeHnswEfConstruction:
-      return "ChangeHnswEfConstruction";
-    case StructuralMutation::kChangeHnswEfRuntime:
-      return "ChangeHnswEfRuntime";
-    case StructuralMutation::kAddStopWord:
-      return "AddStopWord";
-    case StructuralMutation::kChangeScore:
-      return "ChangeScore";
-    case StructuralMutation::kChangeScoreField:
-      return "ChangeScoreField";
-    default:
-      return "Unknown";
-  }
-}
-
-// Apply a structural mutation to the proto based on the mutation type
-// and a random seed for variation.
-data_model::IndexSchema ApplyStructuralMutation(
-    const data_model::IndexSchema &base, StructuralMutation mutation,
-    uint32_t seed) {
-  data_model::IndexSchema modified = base;
-
-  switch (mutation) {
-    case StructuralMutation::kChangeKeyPrefix: {
-      if (modified.subscribed_key_prefixes_size() > 0) {
-        modified.set_subscribed_key_prefixes(
-            0, absl::StrCat("changed_prefix_", seed, ":"));
-      }
-      break;
-    }
-    case StructuralMutation::kAddKeyPrefix: {
-      modified.add_subscribed_key_prefixes(
-          absl::StrCat("new_prefix_", seed, ":"));
-      break;
-    }
-    case StructuralMutation::kRemoveKeyPrefix: {
-      // Change the only prefix (removing all prefixes may be invalid).
-      if (modified.subscribed_key_prefixes_size() > 0) {
-        modified.set_subscribed_key_prefixes(
-            0, absl::StrCat("alt_prefix_", seed, ":"));
-      }
-      break;
-    }
-    case StructuralMutation::kChangeAttributeDataType: {
-      // Note: we can't switch to JSON type as it requires the JSON module.
-      // Instead, toggle between HASH and UNSPECIFIED which is a structural
-      // change the MessageDifferencer will detect.
-      modified.set_attribute_data_type(
-          modified.attribute_data_type() == data_model::ATTRIBUTE_DATA_TYPE_HASH
-              ? data_model::ATTRIBUTE_DATA_TYPE_UNSPECIFIED
-              : data_model::ATTRIBUTE_DATA_TYPE_HASH);
-      break;
-    }
-    case StructuralMutation::kChangeLanguage: {
-      modified.set_language(modified.language() == data_model::LANGUAGE_ENGLISH
-                                ? data_model::LANGUAGE_UNSPECIFIED
-                                : data_model::LANGUAGE_ENGLISH);
-      break;
-    }
-    case StructuralMutation::kChangePunctuation: {
-      modified.set_punctuation(absl::StrCat("punct_", seed));
-      break;
-    }
-    case StructuralMutation::kChangeWithOffsets: {
-      modified.set_with_offsets(!modified.with_offsets());
-      break;
-    }
-    case StructuralMutation::kChangeMinStemSize: {
-      modified.set_min_stem_size(modified.min_stem_size() + 1 + (seed % 5));
-      break;
-    }
-    case StructuralMutation::kChangeSkipInitialScan: {
-      modified.set_skip_initial_scan(!modified.skip_initial_scan());
-      break;
-    }
-    case StructuralMutation::kAddAttribute: {
-      auto *new_attr = modified.add_attributes();
-      new_attr->set_alias(absl::StrCat("new_attr_", seed));
-      new_attr->set_identifier(absl::StrCat("new_field_", seed));
-      new_attr->mutable_index()->mutable_numeric_index();
-      break;
-    }
-    case StructuralMutation::kRemoveAttribute: {
-      if (modified.attributes_size() > 1) {
-        modified.mutable_attributes()->RemoveLast();
-      } else {
-        // Modify the existing attribute instead of leaving index with 0.
-        modified.mutable_attributes(0)->set_alias(
-            absl::StrCat("modified_alias_", seed));
-      }
-      break;
-    }
-    case StructuralMutation::kChangeAttributeAlias: {
-      if (modified.attributes_size() > 0) {
-        modified.mutable_attributes(0)->set_alias(
-            absl::StrCat("attr_alias_", seed));
-      }
-      break;
-    }
-    case StructuralMutation::kChangeAttributeIdentifier: {
-      if (modified.attributes_size() > 0) {
-        modified.mutable_attributes(0)->set_identifier(
-            absl::StrCat("attr_id_", seed));
-      }
-      break;
-    }
-    case StructuralMutation::kChangeVectorDimension: {
-      if (modified.attributes_size() > 0 &&
-          modified.attributes(0).index().has_vector_index()) {
-        modified.mutable_attributes(0)
-            ->mutable_index()
-            ->mutable_vector_index()
-            ->set_dimension_count(20 + (seed % 100));
-      }
-      break;
-    }
-    case StructuralMutation::kChangeVectorNormalize: {
-      if (modified.attributes_size() > 0 &&
-          modified.attributes(0).index().has_vector_index()) {
-        auto *vi = modified.mutable_attributes(0)
-                       ->mutable_index()
-                       ->mutable_vector_index();
-        vi->set_normalize(!vi->normalize());
-      }
-      break;
-    }
-    case StructuralMutation::kChangeDistanceMetric: {
-      if (modified.attributes_size() > 0 &&
-          modified.attributes(0).index().has_vector_index()) {
-        auto *vi = modified.mutable_attributes(0)
-                       ->mutable_index()
-                       ->mutable_vector_index();
-        vi->set_distance_metric(vi->distance_metric() ==
-                                        data_model::DISTANCE_METRIC_COSINE
-                                    ? data_model::DISTANCE_METRIC_L2
-                                    : data_model::DISTANCE_METRIC_COSINE);
-      }
-      break;
-    }
-    case StructuralMutation::kChangeVectorDataType: {
-      if (modified.attributes_size() > 0 &&
-          modified.attributes(0).index().has_vector_index()) {
-        auto *vi = modified.mutable_attributes(0)
-                       ->mutable_index()
-                       ->mutable_vector_index();
-        vi->set_vector_data_type(vi->vector_data_type() ==
-                                         data_model::VECTOR_DATA_TYPE_FLOAT32
-                                     ? data_model::VECTOR_DATA_TYPE_UNSPECIFIED
-                                     : data_model::VECTOR_DATA_TYPE_FLOAT32);
-      }
-      break;
-    }
-    case StructuralMutation::kChangeInitialCap: {
-      if (modified.attributes_size() > 0 &&
-          modified.attributes(0).index().has_vector_index()) {
-        modified.mutable_attributes(0)
-            ->mutable_index()
-            ->mutable_vector_index()
-            ->set_initial_cap(200 + (seed % 500));
-      }
-      break;
-    }
-    case StructuralMutation::kChangeHnswM: {
-      if (modified.attributes_size() > 0 &&
-          modified.attributes(0).index().has_vector_index() &&
-          modified.attributes(0).index().vector_index().has_hnsw_algorithm()) {
-        modified.mutable_attributes(0)
-            ->mutable_index()
-            ->mutable_vector_index()
-            ->mutable_hnsw_algorithm()
-            ->set_m(32 + (seed % 64));
-      }
-      break;
-    }
-    case StructuralMutation::kChangeHnswEfConstruction: {
-      if (modified.attributes_size() > 0 &&
-          modified.attributes(0).index().has_vector_index() &&
-          modified.attributes(0).index().vector_index().has_hnsw_algorithm()) {
-        modified.mutable_attributes(0)
-            ->mutable_index()
-            ->mutable_vector_index()
-            ->mutable_hnsw_algorithm()
-            ->set_ef_construction(300 + (seed % 200));
-      }
-      break;
-    }
-    case StructuralMutation::kChangeHnswEfRuntime: {
-      if (modified.attributes_size() > 0 &&
-          modified.attributes(0).index().has_vector_index() &&
-          modified.attributes(0).index().vector_index().has_hnsw_algorithm()) {
-        modified.mutable_attributes(0)
-            ->mutable_index()
-            ->mutable_vector_index()
-            ->mutable_hnsw_algorithm()
-            ->set_ef_runtime(50 + (seed % 100));
-      }
-      break;
-    }
-    case StructuralMutation::kAddStopWord: {
-      modified.add_stop_words(absl::StrCat("stopword_", seed));
-      break;
-    }
-    case StructuralMutation::kChangeScore: {
-      float new_score = static_cast<float>(seed % 100) / 100.0f;
-      modified.set_score(new_score);
-      break;
-    }
-    case StructuralMutation::kChangeScoreField: {
-      modified.set_score_field(absl::StrCat("score_field_", seed));
-      break;
-    }
-    default:
-      break;
-  }
-  return modified;
-}
-
-// Test case structure for parameterized test.
-struct StructuralChangeTestCase {
-  StructuralMutation mutation;
-  uint32_t seed;
-
-  std::string TestName() const {
-    return absl::StrCat(MutationName(mutation), "_seed", seed);
-  }
-};
-
-class StructuralProtoChangeRebuildTest : public AliasPropertyTestBase {};
-
-// Generate test cases covering all structural mutation types (one per type).
-std::vector<StructuralChangeTestCase> GenerateStructuralTestCases() {
-  std::vector<StructuralChangeTestCase> cases;
-  const int num_mutations = static_cast<int>(StructuralMutation::kCount);
-
-  std::mt19937 rng(42);  // Fixed seed for reproducibility.
-  cases.reserve(num_mutations);
-  for (int m = 0; m < num_mutations; ++m) {
-    cases.push_back(
-        {static_cast<StructuralMutation>(m), static_cast<uint32_t>(rng())});
-  }
-  return cases;
-}
-
-// Structural proto change triggers full rebuild.
-//
-// For each structural mutation type, creates a fresh index, applies the
-// mutation via CreateEntry, and verifies the IndexSchema pointer changes
-// (proving full teardown + rebuild occurred).
-TEST_F(StructuralProtoChangeRebuildTest,
-       PropertyStructuralChangeTriggersFullRebuild) {
-  auto test_cases = GenerateStructuralTestCases();
-  ASSERT_GE(test_cases.size(), 20u)
-      << "Expected at least 20 test cases (one per mutation type)";
-
-  constexpr int kIterations = 100;
-  int valid_cases = 0;
-
-  const int loop_count =
-      std::min(kIterations, static_cast<int>(test_cases.size()));
-  for (int i = 0; i < loop_count; ++i) {
-    const auto &tc = test_cases[i];
-
-    InitManagers(/*coordinator_enabled=*/true);
-
-    std::string index_name = absl::StrCat("idx_", i);
-
-    // 1. Build a base proto.
-    data_model::IndexSchema base_proto;
-    base_proto.set_name(index_name);
-    base_proto.set_db_num(kDbNum);
-    base_proto.add_subscribed_key_prefixes("prefix:");
-    base_proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-    base_proto.set_language(data_model::LANGUAGE_ENGLISH);
-    base_proto.set_punctuation(".,!?");
-    base_proto.set_with_offsets(true);
-    base_proto.set_min_stem_size(3);
-    base_proto.set_skip_initial_scan(true);
-
-    auto *attr = base_proto.add_attributes();
-    attr->set_alias("vec_attr");
-    attr->set_identifier("vec_field");
-    auto *vec = attr->mutable_index()->mutable_vector_index();
-    vec->set_dimension_count(4);
-    vec->set_normalize(true);
-    vec->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-    vec->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-    vec->set_initial_cap(10);
-    auto *hnsw = vec->mutable_hnsw_algorithm();
-    hnsw->set_m(16);
-    hnsw->set_ef_construction(200);
-    hnsw->set_ef_runtime(10);
-
-    // Create the index via SchemaManager (coordinator mode internally uses
-    // MetadataManager::CreateEntry which triggers OnMetadataCallback).
-    auto create_result =
-        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-    ASSERT_TRUE(create_result.ok())
-        << "Iteration " << i << " (" << MutationName(tc.mutation)
-        << "): CreateIndexSchema failed: " << create_result.status();
-
-    // 2. Get the pointer to the current IndexSchema.
-    auto original_or =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, index_name);
-    ASSERT_TRUE(original_or.ok())
-        << "Iteration " << i << ": GetIndexSchema failed";
-    IndexSchema *original_ptr = original_or.value().get();
-    ASSERT_NE(original_ptr, nullptr);
-
-    // 3. Apply a structural mutation.
-    auto modified_proto =
-        ApplyStructuralMutation(base_proto, tc.mutation, tc.seed);
-
-    // 4. Re-commit the modified proto via CreateEntry
-    //    (triggers OnMetadataCallback → detects structural change → rebuild).
-    auto packed_modified = std::make_unique<google::protobuf::Any>();
-    packed_modified->PackFrom(modified_proto);
-    auto update_result = coordinator::MetadataManager::Instance().CreateEntry(
-        kSchemaManagerMetadataTypeName,
-        coordinator::ObjName(kDbNum, index_name), std::move(packed_modified));
-    // Some mutations may produce an invalid proto that gets rejected
-    // (e.g., unsupported attribute type). Skip these.
-    if (!update_result.ok()) {
-      continue;
-    }
-
-    // 5. Verify the IndexSchema pointer CHANGED (full rebuild occurred).
-    auto new_or = SchemaManager::Instance().GetIndexSchema(kDbNum, index_name);
-    if (!new_or.ok()) {
-      // Index was removed but recreation failed — still confirms structural
-      // change was detected (the Remove happened).
-      ++valid_cases;
-      continue;
-    }
-    IndexSchema *new_ptr = new_or.value().get();
-    ASSERT_NE(new_ptr, nullptr);
-
-    EXPECT_NE(new_ptr, original_ptr)
-        << "Iteration " << i << " (" << MutationName(tc.mutation)
-        << ", seed=" << tc.seed
-        << "): structural change did NOT trigger full rebuild. "
-        << "IndexSchema pointer should have changed.";
-    ++valid_cases;
-  }
-
-  // Ensure we validated a significant number of cases.
-  EXPECT_GE(valid_cases, static_cast<int>(test_cases.size()) * 80 / 100)
-      << "Too many test cases were skipped due to validation errors";
-}
-
-// Alias list sort invariant.
-//
-// After any sequence of AddAlias/RemoveAlias operations, the aliases list
-// is always in lexicographic ascending order.
-class AliasListDeterminismTest : public AliasPropertyTestBase {
- public:
-  bool CoordinatorEnabled() const override { return false; }
-};
-
-TEST_F(AliasListDeterminismTest, PropertyAliasListAlwaysSorted) {
-  constexpr int kIterations = 150;
-  constexpr uint64_t kSeed = 31337;
-
-  const std::string index_name = "sort_invariant_idx";
-
-  // Build a base proto for the index.
-  data_model::IndexSchema base_proto;
-  base_proto.set_name(index_name);
-  base_proto.set_db_num(kDbNum);
-  base_proto.add_subscribed_key_prefixes("prefix:");
-  base_proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-
-  auto *attr = base_proto.add_attributes();
-  attr->set_alias("vec_attr");
-  attr->set_identifier("vec_field");
-  auto *vec = attr->mutable_index()->mutable_vector_index();
-  vec->set_dimension_count(4);
-  vec->set_normalize(false);
-  vec->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-  vec->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-  vec->set_initial_cap(10);
-  auto *hnsw = vec->mutable_hnsw_algorithm();
-  hnsw->set_m(16);
-  hnsw->set_ef_construction(200);
-  hnsw->set_ef_runtime(10);
-
-  // Create the index in standalone mode.
-  auto create_result =
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-  ASSERT_TRUE(create_result.ok())
-      << "CreateIndexSchema failed: " << create_result.status();
-
-  std::mt19937 rng(kSeed);
-  // Track which aliases are currently active so we can selectively remove.
-  absl::flat_hash_set<std::string> active_aliases;
-
-  for (int iter = 0; iter < kIterations; ++iter) {
-    // Decide whether to add or remove an alias.
-    // Bias toward add (70%) when few aliases exist, toward remove (50%) when
-    // many exist.
-    std::uniform_int_distribution<int> action_dist(0, 99);
-    int action = action_dist(rng);
-    bool do_add =
-        active_aliases.empty() || (action < 70 && active_aliases.size() < 30);
-
-    if (do_add) {
-      // Generate a random alias name.
-      std::string alias = "alias_" + RandomString(rng, 10);
-      auto status =
-          SchemaManager::Instance().AddAlias(kDbNum, alias, index_name);
-      if (status.ok()) {
-        active_aliases.insert(alias);
-      }
-      // If it fails (e.g., duplicate), that's fine — we still check sorting.
-    } else {
-      // Remove a random active alias.
-      std::uniform_int_distribution<int> idx_dist(
-          0, static_cast<int>(active_aliases.size()) - 1);
-      auto it = active_aliases.begin();
-      std::advance(it, idx_dist(rng));
-      std::string alias_to_remove = *it;
-      auto status =
-          SchemaManager::Instance().RemoveAlias(kDbNum, alias_to_remove);
-      if (status.ok()) {
-        active_aliases.erase(alias_to_remove);
-      }
-    }
-
-    // After each operation, verify the index's aliases are sorted. Aliases now
-    // live solely in SchemaManager's Forward_Alias_Map.
-    auto schema_or =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, index_name);
-    ASSERT_TRUE(schema_or.ok()) << "Iteration " << iter;
-
-    const auto aliases =
-        SchemaManager::Instance().GetAliasesForIndex(kDbNum, index_name);
-
-    // Verify lexicographic ascending order.
-    for (size_t i = 1; i < aliases.size(); ++i) {
-      ASSERT_LT(aliases[i - 1], aliases[i])
-          << "Iteration " << iter
-          << ": aliases not in sorted order at positions " << (i - 1) << " and "
-          << i << ": \"" << aliases[i - 1] << "\" >= \"" << aliases[i] << "\"";
-    }
-
-    // Also verify the alias count matches our tracking set.
-    ASSERT_EQ(aliases.size(), active_aliases.size())
-        << "Iteration " << iter
-        << ": alias count mismatch between IndexSchema and tracking set";
-
-    // Verify GetAllAliases() also returns sorted results.
-    auto all_aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-    for (size_t i = 1; i < all_aliases.size(); ++i) {
-      ASSERT_LE(all_aliases[i - 1].first, all_aliases[i].first)
-          << "Iteration " << iter
-          << ": GetAllAliases() not in sorted order at positions " << (i - 1)
-          << " and " << i << ": \"" << all_aliases[i - 1].first << "\" > \""
-          << all_aliases[i].first << "\"";
-    }
-
-    // Verify GetAllAliases() count matches active aliases.
-    ASSERT_EQ(all_aliases.size(), active_aliases.size())
-        << "Iteration " << iter
-        << ": GetAllAliases() count mismatch with tracking set";
-  }
-}
-
-// ALIASUPDATE atomicity: after UpdateAlias completes, the alias exists in
-// exactly the target index and is absent from the source. The update is atomic
-// (single lock scope), so the alias is never absent from both indexes.
-class AliasUpdateReachabilityTest : public AliasPropertyTestBase {
- public:
-  bool CoordinatorEnabled() const override { return false; }
-};
-
-TEST_F(AliasUpdateReachabilityTest,
-       PropertyAddBeforeRemovePreservesReachability) {
-  constexpr int kIterations = 150;
-  constexpr uint64_t kSeed = 99991;
-
-  std::mt19937 rng(kSeed);
-
-  for (int iter = 0; iter < kIterations; ++iter) {
-    // Fresh singleton state per iteration so indexes don't accumulate.
-    InitManagers(/*coordinator_enabled=*/false);
-
-    // Generate random index names for X and Y (ensure they differ).
-    std::string index_x = "idx_x_" + RandomString(rng, 8);
-    std::string index_y = "idx_y_" + RandomString(rng, 8);
-    // Ensure X and Y are distinct.
-    while (index_y == index_x) {
-      index_y = "idx_y_" + RandomString(rng, 8);
-    }
-
-    // Generate a random alias name.
-    std::string alias = "alias_" + RandomString(rng, 8);
-
-    // Create index X.
-    data_model::IndexSchema proto_x;
-    proto_x.set_name(index_x);
-    proto_x.set_db_num(kDbNum);
-    proto_x.add_subscribed_key_prefixes("px_" + RandomString(rng, 3) + ":");
-    proto_x.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-    auto *attr_x = proto_x.add_attributes();
-    attr_x->set_alias("vec_attr");
-    attr_x->set_identifier("vec_field");
-    auto *vec_x = attr_x->mutable_index()->mutable_vector_index();
-    vec_x->set_dimension_count(4);
-    vec_x->set_normalize(false);
-    vec_x->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-    vec_x->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-    vec_x->set_initial_cap(10);
-    auto *hnsw_x = vec_x->mutable_hnsw_algorithm();
-    hnsw_x->set_m(16);
-    hnsw_x->set_ef_construction(200);
-    hnsw_x->set_ef_runtime(10);
-
-    auto create_x =
-        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto_x);
-    ASSERT_TRUE(create_x.ok())
-        << "Iteration " << iter
-        << ": CreateIndexSchema(X) failed: " << create_x.status();
-
-    // Create index Y.
-    data_model::IndexSchema proto_y;
-    proto_y.set_name(index_y);
-    proto_y.set_db_num(kDbNum);
-    proto_y.add_subscribed_key_prefixes("py_" + RandomString(rng, 3) + ":");
-    proto_y.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-    auto *attr_y = proto_y.add_attributes();
-    attr_y->set_alias("vec_attr");
-    attr_y->set_identifier("vec_field");
-    auto *vec_y = attr_y->mutable_index()->mutable_vector_index();
-    vec_y->set_dimension_count(4);
-    vec_y->set_normalize(false);
-    vec_y->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-    vec_y->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-    vec_y->set_initial_cap(10);
-    auto *hnsw_y = vec_y->mutable_hnsw_algorithm();
-    hnsw_y->set_m(16);
-    hnsw_y->set_ef_construction(200);
-    hnsw_y->set_ef_runtime(10);
-
-    auto create_y =
-        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto_y);
-    ASSERT_TRUE(create_y.ok())
-        << "Iteration " << iter
-        << ": CreateIndexSchema(Y) failed: " << create_y.status();
-
-    // Add alias A to index X.
-    auto add_status =
-        SchemaManager::Instance().AddAlias(kDbNum, alias, index_x);
-    ASSERT_TRUE(add_status.ok())
-        << "Iteration " << iter << ": AddAlias failed: " << add_status;
-
-    // Verify alias is in X before update.
-    auto schema_x_before =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, index_x);
-    ASSERT_TRUE(schema_x_before.ok()) << "Iteration " << iter;
-    const auto x_aliases_before =
-        SchemaManager::Instance().GetAliasesForIndex(kDbNum, index_x);
-    ASSERT_NE(
-        std::find(x_aliases_before.begin(), x_aliases_before.end(), alias),
-        x_aliases_before.end())
-        << "Iteration " << iter << ": alias not found in X before UpdateAlias";
-
-    // Perform UpdateAlias: move alias from X to Y.
-    auto update_status =
-        SchemaManager::Instance().UpdateAlias(kDbNum, alias, index_y);
-    ASSERT_TRUE(update_status.ok())
-        << "Iteration " << iter << ": UpdateAlias failed: " << update_status;
-
-    // Property verification: alias must be reachable — present in exactly
-    // the target index Y.
-    auto schema_x_after =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, index_x);
-    ASSERT_TRUE(schema_x_after.ok()) << "Iteration " << iter;
-    const auto x_aliases_after =
-        SchemaManager::Instance().GetAliasesForIndex(kDbNum, index_x);
-    bool alias_in_x = std::find(x_aliases_after.begin(), x_aliases_after.end(),
-                                alias) != x_aliases_after.end();
-
-    auto schema_y_after =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, index_y);
-    ASSERT_TRUE(schema_y_after.ok()) << "Iteration " << iter;
-    const auto y_aliases_after =
-        SchemaManager::Instance().GetAliasesForIndex(kDbNum, index_y);
-    bool alias_in_y = std::find(y_aliases_after.begin(), y_aliases_after.end(),
-                                alias) != y_aliases_after.end();
-
-    // Core property: alias must NEVER be absent from both indexes.
-    ASSERT_TRUE(alias_in_x || alias_in_y)
-        << "Iteration " << iter << ": REACHABILITY VIOLATION — alias \""
-        << alias << "\" is absent from both index X (\"" << index_x
-        << "\") and index Y (\"" << index_y << "\") after UpdateAlias";
-
-    // After a successful UpdateAlias, alias should be in Y and NOT in X.
-    EXPECT_TRUE(alias_in_y) << "Iteration " << iter << ": alias \"" << alias
-                            << "\" not found in target index Y (\"" << index_y
-                            << "\") after UpdateAlias";
-    EXPECT_FALSE(alias_in_x) << "Iteration " << iter << ": alias \"" << alias
-                             << "\" still present in source index X (\""
-                             << index_x << "\") after UpdateAlias";
-
-    // Also verify the forward alias map points to Y.
-    auto all_aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-    bool found_in_map = false;
-    for (const auto &[a, idx] : all_aliases) {
-      if (a == alias) {
-        EXPECT_EQ(idx, index_y)
-            << "Iteration " << iter << ": Forward alias map has alias \""
-            << alias << "\" pointing to \"" << idx << "\" instead of \""
-            << index_y << "\"";
-        found_in_map = true;
-        break;
-      }
-    }
-    EXPECT_TRUE(found_in_map)
-        << "Iteration " << iter << ": alias \"" << alias
-        << "\" not found in forward alias map after UpdateAlias";
-  }
-}
-
-// Null-byte alias acceptance: aliases with embedded null bytes are valid.
-class NullByteAliasAcceptanceTest : public AliasPropertyTestBase {
- public:
-  bool CoordinatorEnabled() const override { return false; }
-};
-
-TEST_F(NullByteAliasAcceptanceTest, PropertyNullByteAliasesAccepted) {
-  const std::string index_name = "null_byte_test_idx";
-
-  // Build a base proto for the index.
-  data_model::IndexSchema base_proto;
-  base_proto.set_name(index_name);
-  base_proto.set_db_num(kDbNum);
-  base_proto.add_subscribed_key_prefixes("prefix:");
-  base_proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-
-  auto *attr = base_proto.add_attributes();
-  attr->set_alias("vec_attr");
-  attr->set_identifier("vec_field");
-  auto *vec = attr->mutable_index()->mutable_vector_index();
-  vec->set_dimension_count(4);
-  vec->set_normalize(false);
-  vec->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-  vec->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-  vec->set_initial_cap(10);
-  auto *hnsw = vec->mutable_hnsw_algorithm();
-  hnsw->set_m(16);
-  hnsw->set_ef_construction(200);
-  hnsw->set_ef_runtime(10);
-
-  // Create the index in standalone mode.
-  auto create_result =
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-  ASSERT_TRUE(create_result.ok())
-      << "CreateIndexSchema failed: " << create_result.status();
-
-  // Alias containing a null byte.
-  std::string null_alias = "alias_with";
-  null_alias.push_back('\0');
-  null_alias += "null";
-
-  auto add_status =
-      SchemaManager::Instance().AddAlias(kDbNum, null_alias, index_name);
-  EXPECT_TRUE(add_status.ok()) << add_status;
-
-  auto aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-  EXPECT_EQ(aliases.size(), 1);
-
-  auto remove_status =
-      SchemaManager::Instance().RemoveAlias(kDbNum, null_alias);
-  EXPECT_TRUE(remove_status.ok()) << remove_status;
-
-  // UpdateAlias with a null-byte alias.
-  std::string null_alias2 = "other";
-  null_alias2.push_back('\0');
-  null_alias2 += "alias";
-
-  auto update_status =
-      SchemaManager::Instance().UpdateAlias(kDbNum, null_alias2, index_name);
-  EXPECT_TRUE(update_status.ok()) << update_status;
-}
-
-// Hashtag validation for single-slot indexes.
-class HashtagAliasValidationTest : public AliasPropertyTestBase {
- public:
-  bool CoordinatorEnabled() const override { return false; }
-};
-
-TEST_F(HashtagAliasValidationTest, AliasWithMatchingHashtagSucceeds) {
-  const std::string index_name = "my_idx{slot1}";
-
-  data_model::IndexSchema base_proto;
-  base_proto.set_name(index_name);
-  base_proto.set_db_num(kDbNum);
-  base_proto.add_subscribed_key_prefixes("doc:{slot1}:");
-  base_proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-
-  auto *attr = base_proto.add_attributes();
-  attr->set_alias("tag_attr");
-  attr->set_identifier("tag_field");
-  attr->mutable_index()->mutable_tag_index();
-
-  auto create_result =
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-  ASSERT_TRUE(create_result.ok()) << create_result.status();
-
-  auto status =
-      SchemaManager::Instance().AddAlias(kDbNum, "alias{slot1}", index_name);
-  EXPECT_TRUE(status.ok()) << status;
-
-  auto update_status = SchemaManager::Instance().UpdateAlias(
-      kDbNum, "other_alias{slot1}", index_name);
-  EXPECT_TRUE(update_status.ok()) << update_status;
-}
-
-TEST_F(HashtagAliasValidationTest, AliasWithoutHashtagRejected) {
-  const std::string index_name = "my_idx{slot1}";
-
-  data_model::IndexSchema base_proto;
-  base_proto.set_name(index_name);
-  base_proto.set_db_num(kDbNum);
-  base_proto.add_subscribed_key_prefixes("doc:{slot1}:");
-  base_proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-
-  auto *attr = base_proto.add_attributes();
-  attr->set_alias("tag_attr");
-  attr->set_identifier("tag_field");
-  attr->mutable_index()->mutable_tag_index();
-
-  auto create_result =
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-  ASSERT_TRUE(create_result.ok()) << create_result.status();
-
-  auto status =
-      SchemaManager::Instance().AddAlias(kDbNum, "plain_alias", index_name);
-  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
-  EXPECT_THAT(status.message(), testing::HasSubstr("hashtag does not match"));
-
-  auto update_status =
-      SchemaManager::Instance().UpdateAlias(kDbNum, "plain_alias", index_name);
-  EXPECT_EQ(update_status.code(), absl::StatusCode::kInvalidArgument);
-  EXPECT_THAT(update_status.message(),
-              testing::HasSubstr("hashtag does not match"));
-}
-
-TEST_F(HashtagAliasValidationTest, AliasWithDifferentHashtagRejected) {
-  const std::string index_name = "my_idx{slot1}";
-
-  data_model::IndexSchema base_proto;
-  base_proto.set_name(index_name);
-  base_proto.set_db_num(kDbNum);
-  base_proto.add_subscribed_key_prefixes("doc:{slot1}:");
-  base_proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-
-  auto *attr = base_proto.add_attributes();
-  attr->set_alias("tag_attr");
-  attr->set_identifier("tag_field");
-  attr->mutable_index()->mutable_tag_index();
-
-  auto create_result =
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-  ASSERT_TRUE(create_result.ok()) << create_result.status();
-
-  auto status = SchemaManager::Instance().AddAlias(kDbNum, "alias{different}",
-                                                   index_name);
-  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
-  EXPECT_THAT(status.message(), testing::HasSubstr("hashtag does not match"));
-}
-
-TEST_F(HashtagAliasValidationTest, NonHashtagIndexAllowsAnyAlias) {
-  const std::string index_name = "regular_index";
-
-  data_model::IndexSchema base_proto;
-  base_proto.set_name(index_name);
-  base_proto.set_db_num(kDbNum);
-  base_proto.add_subscribed_key_prefixes("doc:");
-  base_proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-
-  auto *attr = base_proto.add_attributes();
-  attr->set_alias("tag_attr");
-  attr->set_identifier("tag_field");
-  attr->mutable_index()->mutable_tag_index();
-
-  auto create_result =
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-  ASSERT_TRUE(create_result.ok()) << create_result.status();
-
-  auto status1 =
-      SchemaManager::Instance().AddAlias(kDbNum, "plain_alias", index_name);
-  EXPECT_TRUE(status1.ok()) << status1;
-
-  auto status2 =
-      SchemaManager::Instance().AddAlias(kDbNum, "alias{anything}", index_name);
-  EXPECT_TRUE(status2.ok()) << status2;
-}
-
-// Duplicate ALIASADD rejection.
-//
-// Calling AddAlias twice with the same alias returns AlreadyExists on the
-// second call. The alias appears exactly once in the stored proto and
-// GetAllAliases count does not increase on retry.
-class DuplicateAliasAddTest : public AliasPropertyTestBase {};
-
-TEST_F(DuplicateAliasAddTest, PropertyDuplicateAddReturnsAlreadyExists) {
-  constexpr int kIterations = 120;
-  constexpr uint64_t kSeed = 11213;
-
-  const std::string index_name = "idempotent_add_idx";
-
-  // Build a base proto for the index.
-  data_model::IndexSchema base_proto;
-  base_proto.set_name(index_name);
-  base_proto.set_db_num(kDbNum);
-  base_proto.add_subscribed_key_prefixes("prefix:");
-  base_proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-
-  auto *attr = base_proto.add_attributes();
-  attr->set_alias("vec_attr");
-  attr->set_identifier("vec_field");
-  auto *vec = attr->mutable_index()->mutable_vector_index();
-  vec->set_dimension_count(4);
-  vec->set_normalize(false);
-  vec->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-  vec->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-  vec->set_initial_cap(10);
-  auto *hnsw = vec->mutable_hnsw_algorithm();
-  hnsw->set_m(16);
-  hnsw->set_ef_construction(200);
-  hnsw->set_ef_runtime(10);
-
-  // Create the index in coordinator mode.
-  auto create_result =
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-  ASSERT_TRUE(create_result.ok())
-      << "CreateIndexSchema failed: " << create_result.status();
-
-  std::mt19937 rng(kSeed);
-
-  for (int iter = 0; iter < kIterations; ++iter) {
-    // Generate a unique random alias for this iteration.
-    std::string alias =
-        "alias_" + std::to_string(iter) + "_" + RandomString(rng, 8);
-
-    // First AddAlias — should succeed.
-    auto first_add =
-        SchemaManager::Instance().AddAlias(kDbNum, alias, index_name);
-    ASSERT_TRUE(first_add.ok())
-        << "Iteration " << iter << ": First AddAlias failed: " << first_add;
-
-    // Record alias count after first add.
-    auto aliases_after_first = SchemaManager::Instance().GetAllAliases(kDbNum);
-    size_t count_after_first = aliases_after_first.size();
-
-    // Second AddAlias with the SAME alias to the SAME index — rejected.
-    auto second_add =
-        SchemaManager::Instance().AddAlias(kDbNum, alias, index_name);
-    EXPECT_EQ(second_add.code(), absl::StatusCode::kAlreadyExists)
-        << "Iteration " << iter
-        << ": Second AddAlias should return AlreadyExists, got: " << second_add;
-
-    // Verify GetAllAliases count did NOT increase on duplicate attempt.
-    auto aliases_after_second = SchemaManager::Instance().GetAllAliases(kDbNum);
-    size_t count_after_second = aliases_after_second.size();
-    EXPECT_EQ(count_after_second, count_after_first)
-        << "Iteration " << iter
-        << ": GetAllAliases count increased after duplicate attempt. "
-        << "Expected " << count_after_first << " but got "
-        << count_after_second;
-
-    // Verify the alias appears exactly ONCE in the stored proto.
-    auto entry_or = coordinator::MetadataManager::Instance().GetEntryContent(
-        kSchemaManagerMetadataTypeName,
-        coordinator::ObjName(kDbNum, index_name));
-    ASSERT_TRUE(entry_or.ok())
-        << "Iteration " << iter
-        << ": GetEntryContent failed: " << entry_or.status();
-
-    data_model::IndexSchema stored_proto;
-    ASSERT_TRUE(entry_or.value().UnpackTo(&stored_proto))
-        << "Iteration " << iter << ": Failed to unpack stored IndexSchema";
-
-    // Count occurrences of the alias in the proto's aliases field.
-    int alias_count = 0;
-    for (int j = 0; j < stored_proto.aliases_size(); ++j) {
-      if (stored_proto.aliases(j).name() == alias) {
-        ++alias_count;
-      }
-    }
-    EXPECT_EQ(alias_count, 1)
-        << "Iteration " << iter << ": Alias \"" << alias << "\" appears "
-        << alias_count << " times in stored proto (expected exactly 1). "
-        << "Duplicate attempt must not introduce a duplicate.";
-  }
-}
-
-// Index drop removes all aliases atomically.
-//
-// When an index with aliases is dropped via RemoveIndexSchema, all its
-// aliases are removed from the forward alias map with no dangling entries.
-class IndexDropAliasAtomicityTest : public AliasPropertyTestBase {
- public:
-  bool CoordinatorEnabled() const override { return false; }
-};
-
-TEST_F(IndexDropAliasAtomicityTest, PropertyIndexDropRemovesAllAliases) {
-  constexpr int kIterations = 150;
-  constexpr uint64_t kSeed = 80021;
-
-  std::mt19937 rng(kSeed);
-
-  for (int iter = 0; iter < kIterations; ++iter) {
-    // Fresh singleton state per iteration so indexes don't accumulate.
-    InitManagers(/*coordinator_enabled=*/false);
-
-    // Generate a random index name.
-    std::string index_name = "idx_drop_" + RandomString(rng, 8);
-
-    // Create the index.
-    data_model::IndexSchema proto;
-    proto.set_name(index_name);
-    proto.set_db_num(kDbNum);
-    proto.add_subscribed_key_prefixes("dp_" + RandomString(rng, 3) + ":");
-    proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-    auto *attr = proto.add_attributes();
-    attr->set_alias("vec_attr");
-    attr->set_identifier("vec_field");
-    auto *vec = attr->mutable_index()->mutable_vector_index();
-    vec->set_dimension_count(4);
-    vec->set_normalize(false);
-    vec->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-    vec->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-    vec->set_initial_cap(10);
-    auto *hnsw = vec->mutable_hnsw_algorithm();
-    hnsw->set_m(16);
-    hnsw->set_ef_construction(200);
-    hnsw->set_ef_runtime(10);
-
-    auto create_result =
-        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto);
-    ASSERT_TRUE(create_result.ok())
-        << "Iteration " << iter
-        << ": CreateIndexSchema failed: " << create_result.status();
-
-    // Add a random number of aliases (1-10) to the index.
-    std::uniform_int_distribution<int> alias_count_dist(1, 10);
-    int alias_count = alias_count_dist(rng);
-    std::vector<std::string> aliases;
-    aliases.reserve(alias_count);
-    for (int i = 0; i < alias_count; ++i) {
-      std::string alias = "alias_" + RandomString(rng, 8);
-      auto status =
-          SchemaManager::Instance().AddAlias(kDbNum, alias, index_name);
-      if (status.ok()) {
-        aliases.push_back(alias);
-      }
-    }
-
-    // Verify all aliases exist in the forward map before drop.
-    auto aliases_before = SchemaManager::Instance().GetAllAliases(kDbNum);
-    ASSERT_EQ(aliases_before.size(), aliases.size())
-        << "Iteration " << iter << ": Expected " << aliases.size()
-        << " aliases before drop, got " << aliases_before.size();
-
-    // Drop the index.
-    auto remove_status =
-        SchemaManager::Instance().RemoveIndexSchema(kDbNum, index_name);
-    ASSERT_TRUE(remove_status.ok())
-        << "Iteration " << iter
-        << ": RemoveIndexSchema failed: " << remove_status;
-
-    // Verify ALL aliases are gone from the forward map (no dangling entries).
-    auto aliases_after = SchemaManager::Instance().GetAllAliases(kDbNum);
-    EXPECT_TRUE(aliases_after.empty())
-        << "Iteration " << iter
-        << ": Expected empty alias map after index drop, but got "
-        << aliases_after.size() << " dangling entries";
-
-    // Additionally verify the index itself is gone.
-    auto schema_or =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, index_name);
-    EXPECT_EQ(schema_or.status().code(), absl::StatusCode::kNotFound)
-        << "Iteration " << iter
-        << ": Index should not exist after RemoveIndexSchema";
-  }
-}
-
-// SwapDB alias map atomicity.
-//
-// OnSwapDB atomically swaps the forward alias maps so that db 0's aliases
-// after the swap equal db 1's aliases before the swap, and vice versa.
-class SwapDBAliasAtomicityTest : public AliasPropertyTestBase {
- public:
-  bool CoordinatorEnabled() const override { return false; }
-  static constexpr int kDbNum0 = 0;
-  static constexpr int kDbNum1 = 1;
-};
-
-TEST_F(SwapDBAliasAtomicityTest, PropertySwapDBSwapsAliasMaps) {
-  constexpr int kIterations = 150;
-  constexpr uint64_t kSeed = 55781;
-
-  std::mt19937 rng(kSeed);
-
-  for (int iter = 0; iter < kIterations; ++iter) {
-    // Fresh singleton state per iteration.
-    InitManagers(/*coordinator_enabled=*/false);
-
-    // --- Create an index in db 0 with random aliases ---
-    std::string index_name_0 = "idx_db0_" + RandomString(rng, 6);
-
-    data_model::IndexSchema proto_0;
-    proto_0.set_name(index_name_0);
-    proto_0.set_db_num(kDbNum0);
-    proto_0.add_subscribed_key_prefixes("p0_" + RandomString(rng, 3) + ":");
-    proto_0.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-    auto *attr_0 = proto_0.add_attributes();
-    attr_0->set_alias("vec_attr");
-    attr_0->set_identifier("vec_field");
-    auto *vec_0 = attr_0->mutable_index()->mutable_vector_index();
-    vec_0->set_dimension_count(4);
-    vec_0->set_normalize(false);
-    vec_0->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-    vec_0->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-    vec_0->set_initial_cap(10);
-    auto *hnsw_0 = vec_0->mutable_hnsw_algorithm();
-    hnsw_0->set_m(16);
-    hnsw_0->set_ef_construction(200);
-    hnsw_0->set_ef_runtime(10);
-
-    auto create_0 =
-        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto_0);
-    ASSERT_TRUE(create_0.ok())
-        << "Iteration " << iter
-        << ": CreateIndexSchema(db0) failed: " << create_0.status();
-
-    // Add random aliases to db 0's index.
-    std::uniform_int_distribution<int> alias_count_dist(0, 5);
-    int alias_count_0 = alias_count_dist(rng);
-    for (int i = 0; i < alias_count_0; ++i) {
-      std::string alias = "a0_" + RandomString(rng, 6);
-      SchemaManager::Instance()
-          .AddAlias(kDbNum0, alias, index_name_0)
-          .IgnoreError();
-    }
-
-    // --- Create an index in db 1 with random aliases ---
-    std::string index_name_1 = "idx_db1_" + RandomString(rng, 6);
-
-    data_model::IndexSchema proto_1;
-    proto_1.set_name(index_name_1);
-    proto_1.set_db_num(kDbNum1);
-    proto_1.add_subscribed_key_prefixes("p1_" + RandomString(rng, 3) + ":");
-    proto_1.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-    auto *attr_1 = proto_1.add_attributes();
-    attr_1->set_alias("vec_attr");
-    attr_1->set_identifier("vec_field");
-    auto *vec_1 = attr_1->mutable_index()->mutable_vector_index();
-    vec_1->set_dimension_count(4);
-    vec_1->set_normalize(false);
-    vec_1->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-    vec_1->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-    vec_1->set_initial_cap(10);
-    auto *hnsw_1 = vec_1->mutable_hnsw_algorithm();
-    hnsw_1->set_m(16);
-    hnsw_1->set_ef_construction(200);
-    hnsw_1->set_ef_runtime(10);
-
-    auto create_1 =
-        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto_1);
-    ASSERT_TRUE(create_1.ok())
-        << "Iteration " << iter
-        << ": CreateIndexSchema(db1) failed: " << create_1.status();
-
-    // Add random aliases to db 1's index.
-    int alias_count_1 = alias_count_dist(rng);
-    for (int i = 0; i < alias_count_1; ++i) {
-      std::string alias = "a1_" + RandomString(rng, 6);
-      SchemaManager::Instance()
-          .AddAlias(kDbNum1, alias, index_name_1)
-          .IgnoreError();
-    }
-
-    // Record the alias maps for both databases before the swap.
-    auto aliases_db0_before = SchemaManager::Instance().GetAllAliases(kDbNum0);
-    auto aliases_db1_before = SchemaManager::Instance().GetAllAliases(kDbNum1);
-
-    // Simulate SwapDB.
-    ValkeyModuleSwapDbInfo swap_info;
-    swap_info.version = VALKEYMODULE_SWAPDBINFO_VERSION;
-    swap_info.dbnum_first = kDbNum0;
-    swap_info.dbnum_second = kDbNum1;
-    SchemaManager::Instance().OnSwapDB(&swap_info);
-
-    // Verify: alias map for db 0 now equals what db 1 had before.
-    auto aliases_db0_after = SchemaManager::Instance().GetAllAliases(kDbNum0);
-    // Verify: alias map for db 1 now equals what db 0 had before.
-    auto aliases_db1_after = SchemaManager::Instance().GetAllAliases(kDbNum1);
-
-    EXPECT_EQ(aliases_db0_after, aliases_db1_before)
-        << "Iteration " << iter
-        << ": After SwapDB, db 0's alias map should equal db 1's "
-           "original alias map";
-
-    EXPECT_EQ(aliases_db1_after, aliases_db0_before)
-        << "Iteration " << iter
-        << ": After SwapDB, db 1's alias map should equal db 0's "
-           "original alias map";
-  }
-}
-
-// ============================================================================
-// Fingerprint/Consistency Regression Tests
-// (Consolidated from alias_cluster_search_propagation_test.cc)
-// ============================================================================
-
-constexpr absl::string_view kFingerprintTestProto = R"(
-  name: "test_idx"
-  db_num: 0
-  subscribed_key_prefixes: "prefix:"
-  attribute_data_type: ATTRIBUTE_DATA_TYPE_HASH
-  language: LANGUAGE_ENGLISH
-  with_offsets: true
-  min_stem_size: 4
-  score: 1.0
-  attributes: {
-    alias: "vec_attr"
-    identifier: "vec_field"
-    index: {
-      vector_index: {
-        dimension_count: 10
-        normalize: true
-        distance_metric: DISTANCE_METRIC_COSINE
-        vector_data_type: VECTOR_DATA_TYPE_FLOAT32
-        initial_cap: 100
-        hnsw_algorithm {
-          m: 16
-          ef_construction: 200
-          ef_runtime: 10
-        }
-      }
-    }
-  }
-)";
-
-// ComputeFingerprint produces distinct values for structural changes.
-TEST(AliasFingerprint, ComputeFingerprintDistinguishesStructuralChanges) {
-  data_model::IndexSchema base_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kFingerprintTestProto), &base_proto));
-
-  google::protobuf::Any any_base;
-  any_base.PackFrom(base_proto);
-  auto fp_base = SchemaManager::ComputeFingerprint(any_base);
-  ASSERT_TRUE(fp_base.ok()) << fp_base.status();
-
-  // Different dimension count.
-  data_model::IndexSchema varied = base_proto;
-  varied.mutable_attributes(0)
-      ->mutable_index()
-      ->mutable_vector_index()
-      ->set_dimension_count(128);
-  google::protobuf::Any any_varied;
-  any_varied.PackFrom(varied);
-  auto fp_varied = SchemaManager::ComputeFingerprint(any_varied);
-  ASSERT_TRUE(fp_varied.ok()) << fp_varied.status();
-  EXPECT_NE(*fp_base, *fp_varied);
-}
-
-// Stored proto round-trips correctly through MetadataManager.
-class StoredProtoRoundTripTest : public AliasPropertyTestBase {};
-
-TEST_F(StoredProtoRoundTripTest, StoredProtoMatchesToProto) {
-  data_model::IndexSchema base_proto;
-  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
-      std::string(kFingerprintTestProto), &base_proto));
-  auto create_result =
-      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, base_proto);
-  ASSERT_TRUE(create_result.ok()) << create_result.status();
-
-  auto entry_or = coordinator::MetadataManager::Instance().GetEntryContent(
-      kSchemaManagerMetadataTypeName, coordinator::ObjName(0, "test_idx"));
-  ASSERT_TRUE(entry_or.ok()) << entry_or.status();
-  data_model::IndexSchema stored_proto;
-  ASSERT_TRUE(entry_or.value().UnpackTo(&stored_proto));
-
-  auto schema_or = SchemaManager::Instance().GetIndexSchema(0, "test_idx");
-  ASSERT_TRUE(schema_or.ok()) << schema_or.status();
-  auto live_proto = schema_or.value()->ToProto();
-
-  google::protobuf::util::MessageDifferencer differ;
-  const auto *descriptor = data_model::IndexSchema::descriptor();
-  differ.IgnoreField(descriptor->FindFieldByName("aliases"));
-  differ.IgnoreField(descriptor->FindFieldByName("stats"));
-  EXPECT_TRUE(differ.Compare(*live_proto, stored_proto));
-}
-
-// Cross-index alias conflict resolution: higher alias epoch wins, then
-// lexicographically greater index name breaks ties. Index metadata versions
-// play no part.
-class CrossIndexAliasConflictTest : public AliasPropertyTestBase {
- public:
-  void CreateIndex(const std::string &name,
-                   std::vector<std::string> key_prefixes = {}) {
+  // A small HNSW vector index over `key_prefixes` (default "prefix_<name>:").
+  static data_model::IndexSchema VectorIndex(
+      const std::string &name, std::vector<std::string> key_prefixes = {},
+      int db_num = kDbNum) {
     if (key_prefixes.empty()) {
       key_prefixes = {"prefix_" + name + ":"};
     }
     data_model::IndexSchema proto;
     proto.set_name(name);
-    proto.set_db_num(kDbNum);
+    proto.set_db_num(db_num);
     for (const auto &prefix : key_prefixes) {
       proto.add_subscribed_key_prefixes(prefix);
     }
@@ -1686,211 +152,126 @@ class CrossIndexAliasConflictTest : public AliasPropertyTestBase {
     hnsw->set_m(16);
     hnsw->set_ef_construction(200);
     hnsw->set_ef_runtime(10);
+    return proto;
+  }
 
-    auto result =
-        SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto);
+  void CreateIndex(const std::string &name,
+                   std::vector<std::string> key_prefixes = {},
+                   int db_num = kDbNum) {
+    auto result = SchemaManager::Instance().CreateIndexSchema(
+        &fake_ctx_, VectorIndex(name, std::move(key_prefixes), db_num));
     ASSERT_TRUE(result.ok()) << result.status();
   }
 
-  void SimulateAliasCallback(const std::string &index_name,
-                             const std::vector<std::string> &aliases,
-                             uint64_t epoch = 1) {
-    auto schema_or =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, index_name);
-    ASSERT_TRUE(schema_or.ok()) << schema_or.status();
-    auto proto = schema_or.value()->ToProto();
-    proto->clear_aliases();
-    for (const auto &alias : aliases) {
-      auto *entry = proto->add_aliases();
-      entry->set_name(alias);
-      entry->set_epoch(epoch);
-    }
-    std::sort(proto->mutable_aliases()->begin(),
-              proto->mutable_aliases()->end(),
-              [](const auto &a, const auto &b) { return a.name() < b.name(); });
+  static constexpr int kDbNum = 0;
+  ValkeyModuleCtx fake_ctx_;
+  std::unique_ptr<coordinator::MockClientPool> mock_client_pool_;
+};
 
-    auto packed = std::make_unique<google::protobuf::Any>();
-    packed->PackFrom(*proto);
-    auto entry_result = coordinator::MetadataManager::Instance().CreateEntry(
-        kSchemaManagerMetadataTypeName,
-        coordinator::ObjName(kDbNum, index_name), std::move(packed));
-    ASSERT_TRUE(entry_result.ok()) << entry_result.status();
+// Hashtag validation for single-slot indexes.
+class HashtagAliasValidationTest : public AliasPropertyTestBase {
+ public:
+  bool CoordinatorEnabled() const override { return false; }
+};
+
+TEST_F(HashtagAliasValidationTest, AliasHashtagMustMatchTheIndex) {
+  CreateIndex("my_idx{slot1}", {"doc:{slot1}:"});
+  CreateIndex("regular_index", {"doc:"});
+  struct Case {
+    const char *index;
+    const char *alias;
+    bool accepted;
+  };
+  for (const auto &c : std::vector<Case>{
+           {"my_idx{slot1}", "alias{slot1}", true},
+           {"my_idx{slot1}", "plain_alias", false},
+           {"my_idx{slot1}", "alias{different}", false},
+           {"regular_index", "plain_alias", true},
+           {"regular_index", "alias{anything}", true},
+       }) {
+    SCOPED_TRACE(absl::StrCat(c.index, " <- ", c.alias));
+    for (bool update : {false, true}) {
+      auto status =
+          update ? SchemaManager::Instance().UpdateAlias(
+                       kDbNum, absl::StrCat("u_", c.alias), c.index)
+                 : SchemaManager::Instance().AddAlias(kDbNum, c.alias, c.index);
+      if (c.accepted) {
+        VMSDK_EXPECT_OK(status) << "update=" << update;
+      } else {
+        EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument)
+            << "update=" << update;
+        EXPECT_THAT(status.message(),
+                    testing::HasSubstr("hashtag does not match"));
+      }
+    }
+  }
+}
+
+// OnSwapDB swaps the alias maps of the two databases.
+class SwapDBAliasAtomicityTest : public AliasPropertyTestBase {
+ public:
+  bool CoordinatorEnabled() const override { return false; }
+  static constexpr int kDbNum0 = 0;
+  static constexpr int kDbNum1 = 1;
+};
+
+TEST_F(SwapDBAliasAtomicityTest, SwapDBSwapsAliasMaps) {
+  using Aliases = std::vector<std::pair<std::string, std::string>>;
+  CreateIndex("idx0", {}, kDbNum0);
+  CreateIndex("idx1", {}, kDbNum1);
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum0, "a0", "idx0"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum0, "b0", "idx0"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum1, "a1", "idx1"));
+
+  ValkeyModuleSwapDbInfo swap_info;
+  swap_info.version = VALKEYMODULE_SWAPDBINFO_VERSION;
+  swap_info.dbnum_first = kDbNum0;
+  swap_info.dbnum_second = kDbNum1;
+  SchemaManager::Instance().OnSwapDB(&swap_info);
+
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum0),
+            (Aliases{{"a1", "idx1"}}));
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum1),
+            (Aliases{{"a0", "idx0"}, {"b0", "idx0"}}));
+}
+
+// Aliases of several indexes in one database, as vs_alias metadata entries.
+class CrossIndexAliasConflictTest : public AliasPropertyTestBase {
+ public:
+  void SimulateAliasCallback(const std::string &index_name,
+                             const std::vector<std::string> &aliases) {
+    for (const auto &alias : aliases) {
+      VMSDK_EXPECT_OK(
+          SchemaManager::Instance().AddAlias(kDbNum, alias, index_name));
+    }
   }
 };
 
-TEST_F(CrossIndexAliasConflictTest, HigherEpochWins) {
-  // idx_z would win the name tie-break, but idx_a holds the higher epoch.
-  CreateIndex("idx_a");
-  CreateIndex("idx_z");
-
-  SimulateAliasCallback("idx_z", {"shared_alias"}, /*epoch=*/1);
-  SimulateAliasCallback("idx_a", {"shared_alias"}, /*epoch=*/2);
-
-  auto aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-  ASSERT_EQ(aliases.size(), 1);
-  EXPECT_EQ(aliases[0].first, "shared_alias");
-  EXPECT_EQ(aliases[0].second, "idx_a");
-  EXPECT_TRUE(
-      SchemaManager::Instance().GetAliasesForIndex(kDbNum, "idx_z").empty());
-}
-
-TEST_F(CrossIndexAliasConflictTest, EqualVersionLexicographicTieBreak) {
-  CreateIndex("idx_a");
-  CreateIndex("idx_z");
-
-  SimulateAliasCallback("idx_a", {"shared_alias"});
-  SimulateAliasCallback("idx_z", {"shared_alias"});
-
-  auto aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-  ASSERT_EQ(aliases.size(), 1);
-  EXPECT_EQ(aliases[0].first, "shared_alias");
-  EXPECT_EQ(aliases[0].second, "idx_z");
-}
-
-TEST_F(CrossIndexAliasConflictTest, CallbackOrderDoesNotAffectWinner) {
-  CreateIndex("idx_a");
-  CreateIndex("idx_z");
-
-  SimulateAliasCallback("idx_z", {"shared_alias"});
-  SimulateAliasCallback("idx_a", {"shared_alias"});
-
-  auto aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-  ASSERT_EQ(aliases.size(), 1);
-  EXPECT_EQ(aliases[0].first, "shared_alias");
-  EXPECT_EQ(aliases[0].second, "idx_z");
-}
-
-TEST_F(CrossIndexAliasConflictTest, LoserAliasVectorCleaned) {
-  CreateIndex("idx_a");
-  CreateIndex("idx_z");
-
-  SimulateAliasCallback("idx_a", {"shared_alias", "only_a"});
-  SimulateAliasCallback("idx_z", {"shared_alias"});
-
-  auto aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-  std::sort(aliases.begin(), aliases.end());
-  ASSERT_EQ(aliases.size(), 2);
-  EXPECT_EQ(aliases[0].first, "only_a");
-  EXPECT_EQ(aliases[0].second, "idx_a");
-  EXPECT_EQ(aliases[1].first, "shared_alias");
-  EXPECT_EQ(aliases[1].second, "idx_z");
-
-  auto schema_a = SchemaManager::Instance().GetIndexSchema(kDbNum, "idx_a");
-  ASSERT_TRUE(schema_a.ok());
-  auto a_aliases =
-      SchemaManager::Instance().GetAliasesForIndex(kDbNum, "idx_a");
-  EXPECT_EQ(a_aliases.size(), 1);
-  EXPECT_EQ(a_aliases[0], "only_a");
-}
-
-TEST_F(CrossIndexAliasConflictTest, EpochTakesPrecedenceOverVersion) {
-  CreateIndex("idx_z");
-  CreateIndex("idx_a");
-
-  SimulateAliasCallback("idx_z", {"shared_alias"}, /*epoch=*/2);
-
-  // Raise idx_a's metadata version well above idx_z's before it claims the
-  // alias with a lower epoch. The version must not matter.
-  SimulateAliasCallback("idx_a", {"other_alias"});
-  SimulateAliasCallback("idx_a", {"other_alias2"});
-  SimulateAliasCallback("idx_a", {"shared_alias"}, /*epoch=*/1);
-
-  auto aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-  ASSERT_EQ(aliases.size(), 1);
-  EXPECT_EQ(aliases[0].first, "shared_alias");
-  EXPECT_EQ(aliases[0].second, "idx_z");
-}
-
-TEST_F(CrossIndexAliasConflictTest, LosingClaimTakesOverWhenOwnerReleases) {
-  CreateIndex("idx_a");
-  CreateIndex("idx_b");
-
-  SimulateAliasCallback("idx_b", {"shared_alias"}, /*epoch=*/2);
-  SimulateAliasCallback("idx_a", {"shared_alias"}, /*epoch=*/1);
-  SimulateAliasCallback("idx_b", {});
-
-  auto aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-  ASSERT_EQ(aliases.size(), 1);
-  EXPECT_EQ(aliases[0].first, "shared_alias");
-  EXPECT_EQ(aliases[0].second, "idx_a");
-}
-
-// UpdateAlias to the owner drops the losing claim, so it can't take over later.
-TEST_F(CrossIndexAliasConflictTest, UpdateToOwnerDropsLosingClaim) {
-  CreateIndex("idx_a");
-  CreateIndex("idx_z");
-  SimulateAliasCallback("idx_a", {"shared_alias"});
-  SimulateAliasCallback("idx_z", {"shared_alias"});
-
-  VMSDK_EXPECT_OK(
-      SchemaManager::Instance().UpdateAlias(kDbNum, "shared_alias", "idx_z"));
-  SimulateAliasCallback("idx_z", {});
-
-  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
-}
-
-TEST_F(CrossIndexAliasConflictTest, NoConflictDifferentAliasesCoexist) {
-  CreateIndex("idx_a");
-  CreateIndex("idx_b");
-
-  SimulateAliasCallback("idx_a", {"alias_a"});
-  SimulateAliasCallback("idx_b", {"alias_b"});
-
-  auto aliases = SchemaManager::Instance().GetAllAliases(kDbNum);
-  std::sort(aliases.begin(), aliases.end());
-  ASSERT_EQ(aliases.size(), 2);
-  EXPECT_EQ(aliases[0].first, "alias_a");
-  EXPECT_EQ(aliases[0].second, "idx_a");
-  EXPECT_EQ(aliases[1].first, "alias_b");
-  EXPECT_EQ(aliases[1].second, "idx_b");
-}
-
-// FT.CREATE with a name that collides with an existing alias must succeed:
-// GetIndexSchema resolves real indexes before aliases, so the new index
-// shadows the alias rather than being blocked by it. The alias itself is
-// left registered (unreachable until dropped or reassigned) instead of
-// being torn down, mirroring how AddAlias allows an alias to shadow a real
-// index in the opposite ordering.
-TEST_F(CrossIndexAliasConflictTest, CreateIndexShadowsExistingAliasName) {
+// FT.CREATE over an existing alias name succeeds: the index shadows the alias,
+// which stays registered and resolves again once this index is dropped.
+TEST_F(CrossIndexAliasConflictTest, CreateIndexShadowsAliasUntilDropped) {
   CreateIndex("idx_a");
   SimulateAliasCallback("idx_a", {"shared_name"});
+  CreateIndex("shared_name");
 
-  data_model::IndexSchema proto;
-  proto.set_name("shared_name");
-  proto.set_db_num(kDbNum);
-  proto.add_subscribed_key_prefixes("prefix_shared_name:");
-  proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
-  auto *attr = proto.add_attributes();
-  attr->set_alias("attr_shared_name");
-  attr->set_identifier("field_shared_name");
-  auto *vec = attr->mutable_index()->mutable_vector_index();
-  vec->set_dimension_count(4);
-  vec->set_normalize(false);
-  vec->set_distance_metric(data_model::DISTANCE_METRIC_COSINE);
-  vec->set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT32);
-  vec->set_initial_cap(10);
-  auto *hnsw = vec->mutable_hnsw_algorithm();
-  hnsw->set_m(16);
-  hnsw->set_ef_construction(200);
-  hnsw->set_ef_runtime(10);
-
-  auto result = SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, proto);
-  EXPECT_TRUE(result.ok()) << result.status();
-
-  // The new index must be reachable by its own name, and distinct from the
-  // index the alias still (invisibly) points to.
-  auto new_schema =
+  auto shadowing =
       SchemaManager::Instance().GetIndexSchema(kDbNum, "shared_name");
-  ASSERT_TRUE(new_schema.ok());
-  auto old_schema = SchemaManager::Instance().GetIndexSchema(kDbNum, "idx_a");
-  ASSERT_TRUE(old_schema.ok());
-  EXPECT_NE(new_schema.value(), old_schema.value());
+  ASSERT_TRUE(shadowing.ok());
+  EXPECT_EQ(shadowing.value()->GetName(), "shared_name");
+  EXPECT_TRUE(
+      SchemaManager::Instance().GetAliasesForIndex(kDbNum, "idx_a").empty());
 
-  // The alias is still registered against idx_a, just shadowed.
-  auto idx_a_aliases =
-      SchemaManager::Instance().GetAliasesForIndex(kDbNum, "idx_a");
-  ASSERT_EQ(idx_a_aliases.size(), 1);
-  EXPECT_EQ(idx_a_aliases[0], "shared_name");
+  VMSDK_EXPECT_OK(
+      SchemaManager::Instance().RemoveIndexSchema(kDbNum, "shared_name"));
+  auto resolved =
+      SchemaManager::Instance().GetIndexSchema(kDbNum, "shared_name");
+  ASSERT_TRUE(resolved.ok()) << resolved.status();
+  EXPECT_EQ(resolved.value()->GetName(), "idx_a");
+  EXPECT_EQ(SchemaManager::Instance().GetAliasesForIndex(kDbNum, "idx_a"),
+            std::vector<std::string>{"shared_name"});
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"shared_name", "idx_a"}}));
 }
 
 // A real index that shadows an alias is a valid ALIASADD/ALIASUPDATE target.
@@ -1916,225 +297,24 @@ TEST_F(CrossIndexAliasConflictTest, ShadowingIndexIsValidAliasTarget) {
   }
 }
 
-// Dropping an index that shadows an alias of the same name uncovers the alias.
-TEST_F(CrossIndexAliasConflictTest, DropShadowingIndexUncoversAlias) {
-  CreateIndex("idx_a");
-  VMSDK_EXPECT_OK(
-      SchemaManager::Instance().AddAlias(kDbNum, "shared_name", "idx_a"));
-  CreateIndex("shared_name");
-  auto shadowing =
-      SchemaManager::Instance().GetIndexSchema(kDbNum, "shared_name");
-  ASSERT_TRUE(shadowing.ok());
-  EXPECT_EQ(shadowing.value()->GetName(), "shared_name");
-
-  VMSDK_EXPECT_OK(
-      SchemaManager::Instance().RemoveIndexSchema(kDbNum, "shared_name"));
-
-  auto resolved =
-      SchemaManager::Instance().GetIndexSchema(kDbNum, "shared_name");
-  ASSERT_TRUE(resolved.ok()) << resolved.status();
-  EXPECT_EQ(resolved.value()->GetName(), "idx_a");
-  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum),
-            (std::vector<std::pair<std::string, std::string>>{
-                {"shared_name", "idx_a"}}));
-}
-
-// The alias commands write through MutateIndexProtoInMetadata. If its
-// normalization missed a field, OnMetadataCallback would see a structural
-// change and rebuild the index. Schemas come from the FT.CREATE parser so the
-// stored proto matches what production stores.
-TEST_F(CrossIndexAliasConflictTest, AliasCommandsDoNotRebuildIndexes) {
-  for (const char *schema : {
-           "VECTOR HNSW 6 TYPE FLOAT32 DIM 4 DISTANCE_METRIC COSINE",
-           "VECTOR FLAT 6 TYPE FLOAT32 DIM 4 DISTANCE_METRIC L2",
-           "VECTOR HNSW 6 TYPE FLOAT32 DIM 4 DISTANCE_METRIC IP",
-           "TAG SEPARATOR | CASESENSITIVE",
-           "NUMERIC",
-           "TEXT NOSTEM",
-       }) {
-    SCOPED_TRACE(schema);
-    InitManagers(/*coordinator_enabled=*/true);
-    for (const char *name : {"idx_a", "idx_b"}) {
-      auto args = vmsdk::ToValkeyStringVector(
-          absl::StrCat("FT.CREATE ", name, " ON HASH PREFIX 1 ", name,
-                       ": SCHEMA field ", schema));
-      auto proto = ParseFTCreateArgs(nullptr, args.data() + 1, args.size() - 1);
-      for (auto *arg : args) {
-        TestValkeyModule_FreeString(nullptr, arg);
-      }
-      ASSERT_TRUE(proto.ok()) << proto.status();
-      // FT.CREATE stamps the selected db before storing the proto.
-      proto->set_db_num(kDbNum);
-      VMSDK_EXPECT_OK(
-          SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, *proto));
-    }
-    auto *idx_a =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, "idx_a")->get();
-    auto *idx_b =
-        SchemaManager::Instance().GetIndexSchema(kDbNum, "idx_b")->get();
-    auto expect_same_indexes = [&](absl::string_view step) {
-      EXPECT_EQ(
-          SchemaManager::Instance().GetIndexSchema(kDbNum, "idx_a")->get(),
-          idx_a)
-          << step;
-      EXPECT_EQ(
-          SchemaManager::Instance().GetIndexSchema(kDbNum, "idx_b")->get(),
-          idx_b)
-          << step;
-    };
-
-    VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_a"));
-    expect_same_indexes("add");
-    VMSDK_EXPECT_OK(
-        SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx_b"));
-    expect_same_indexes("update");
-    VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveAlias(kDbNum, "p1"));
-    expect_same_indexes("remove");
-  }
-}
-
-// An index loaded from an older RDB file has its grown capacity as
-// initial_cap, while the stored metadata keeps the configured one. That alone
-// must not make an alias edit look structural.
-TEST_F(CrossIndexAliasConflictTest,
-       AliasEditWithDifferentInitialCapKeepsIndex) {
-  CreateIndex("idx_a");
-  auto schema = SchemaManager::Instance().GetIndexSchema(kDbNum, "idx_a");
-  ASSERT_TRUE(schema.ok()) << schema.status();
-  auto proto = (*schema)->ToProto();
-  proto->mutable_attributes(0)
-      ->mutable_index()
-      ->mutable_vector_index()
-      ->set_initial_cap(2058);
-  auto *alias = proto->add_aliases();
-  alias->set_name("p1");
-  alias->set_epoch(1);
-  auto packed = std::make_unique<google::protobuf::Any>();
-  packed->PackFrom(*proto);
-
-  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().CreateEntry(
-      kSchemaManagerMetadataTypeName, coordinator::ObjName(kDbNum, "idx_a"),
-      std::move(packed)));
-
-  EXPECT_EQ(SchemaManager::Instance().GetIndexSchema(kDbNum, "idx_a")->get(),
-            schema->get());
-}
-
-// `PREFIX 2 doc: doc:child:` collapses to a single live prefix, because
-// `doc:child:` starts with the already-kept `doc:`. The stored metadata kept
-// both, so a later alias edit must not treat that gap as structural.
-TEST_F(CrossIndexAliasConflictTest, AliasEditWithRedundantPrefixKeepsIndex) {
-  CreateIndex("idx_a", {"doc:", "doc:child:"});
-  auto schema = SchemaManager::Instance().GetIndexSchema(kDbNum, "idx_a");
-  ASSERT_TRUE(schema.ok()) << schema.status();
-
-  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_a"));
-
-  EXPECT_EQ(SchemaManager::Instance().GetIndexSchema(kDbNum, "idx_a")->get(),
-            schema->get());
-}
-
-TEST_F(CrossIndexAliasConflictTest, UpdateToCurrentTargetWritesNothing) {
-  CreateIndex("idx_a");
-  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_a"));
-  auto version = SchemaManager::Instance()
-                     .GetIndexSchema(kDbNum, "idx_a")
-                     .value()
-                     ->GetVersion();
-
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx_a"));
-
-  EXPECT_EQ(SchemaManager::Instance()
-                .GetIndexSchema(kDbNum, "idx_a")
-                .value()
-                ->GetVersion(),
-            version);
-  EXPECT_EQ(
-      SchemaManager::Instance().GetAllAliases(kDbNum),
-      (std::vector<std::pair<std::string, std::string>>{{"p1", "idx_a"}}));
-}
-
-TEST_F(CrossIndexAliasConflictTest, AddAndUpdateToMissingIndexReturnNotFound) {
-  EXPECT_EQ(SchemaManager::Instance().AddAlias(kDbNum, "p1", "missing").code(),
-            absl::StatusCode::kNotFound);
-  EXPECT_EQ(
-      SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "missing").code(),
-      absl::StatusCode::kNotFound);
-  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
-}
-
 // Fails index metadata writes: lets `skip` through, then fails `fail`.
 class AliasWriteFailureTest : public CrossIndexAliasConflictTest {
  protected:
   void TearDown() override {
     VMSDK_EXPECT_OK(
-        vmsdk::debug::ControlledSet("ForceIndexMetadataWriteSkip", "0"));
+        vmsdk::debug::ControlledSet("ForceAliasMetadataWriteSkip", "0"));
     VMSDK_EXPECT_OK(
-        vmsdk::debug::ControlledSet("ForceIndexMetadataWriteFailCount", "0"));
+        vmsdk::debug::ControlledSet("ForceAliasMetadataWriteFailCount", "0"));
     CrossIndexAliasConflictTest::TearDown();
   }
 
   static void FailWrites(int skip, int fail) {
-    VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("ForceIndexMetadataWriteSkip",
+    VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("ForceAliasMetadataWriteSkip",
                                                 std::to_string(skip)));
     VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet(
-        "ForceIndexMetadataWriteFailCount", std::to_string(fail)));
+        "ForceAliasMetadataWriteFailCount", std::to_string(fail)));
   }
 };
-
-// UpdateAlias writes the target, then the old owner. When the old owner write
-// fails, the target write is rolled back and the alias stays put.
-TEST_F(AliasWriteFailureTest, UpdateRollsBackWhenOldOwnerWriteFails) {
-  CreateIndex("idx_a");
-  CreateIndex("idx_b");
-  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_a"));
-
-  FailWrites(/*skip=*/1, /*fail=*/1);
-  auto status = SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx_b");
-
-  EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
-  EXPECT_EQ(status.message(),
-            "Failed to remove alias from old index; update rolled back");
-  EXPECT_EQ(
-      SchemaManager::Instance().GetAllAliases(kDbNum),
-      (std::vector<std::pair<std::string, std::string>>{{"p1", "idx_a"}}));
-  EXPECT_TRUE(
-      SchemaManager::Instance().GetAliasesForIndex(kDbNum, "idx_b").empty());
-}
-
-// When the rollback fails too, the target keeps the higher-epoch claim and
-// owns the alias; the error must say so.
-TEST_F(AliasWriteFailureTest, UpdateReportsMovedAliasWhenRollbackFails) {
-  CreateIndex("idx_a");
-  CreateIndex("idx_b");
-  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_a"));
-
-  FailWrites(/*skip=*/1, /*fail=*/2);
-  auto status = SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx_b");
-
-  EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
-  EXPECT_THAT(status.message(),
-              testing::HasSubstr("alias may now point to the new index"));
-  EXPECT_EQ(
-      SchemaManager::Instance().GetAllAliases(kDbNum),
-      (std::vector<std::pair<std::string, std::string>>{{"p1", "idx_b"}}));
-}
-
-// The owner's claim is only refreshed, so a failed loser removal must not roll
-// it back and hand the alias to the loser.
-TEST_F(AliasWriteFailureTest, UpdateToOwnerKeepsOwnerWhenLoserWriteFails) {
-  CreateIndex("idx_a");
-  CreateIndex("idx_z");
-  SimulateAliasCallback("idx_a", {"p1"});
-  SimulateAliasCallback("idx_z", {"p1"});
-
-  FailWrites(/*skip=*/1, /*fail=*/1);
-  EXPECT_FALSE(
-      SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx_z").ok());
-  EXPECT_EQ(
-      SchemaManager::Instance().GetAllAliases(kDbNum),
-      (std::vector<std::pair<std::string, std::string>>{{"p1", "idx_z"}}));
-}
 
 TEST_F(AliasWriteFailureTest, AddAndRemoveSurfaceWriteFailure) {
   CreateIndex("idx_a");
@@ -2161,10 +341,10 @@ TEST_F(AliasWriteFailureTest, AddAndRemoveSurfaceWriteFailure) {
 // until the callbacks are done. Every peer must end with the same alias map.
 class AliasConvergenceTest : public CrossIndexAliasConflictTest {
  public:
-  using AliasMap = std::vector<std::pair<std::string, std::string>>;
-  // Encoded ObjName -> committed entries, in version order.
-  using History =
-      std::map<std::string, std::vector<coordinator::GlobalMetadataEntry>>;
+  using LiveAliases = std::vector<std::pair<std::string, std::string>>;
+  // (type, encoded ObjName) -> committed entries, in version order.
+  using History = std::map<std::pair<std::string, std::string>,
+                           std::vector<coordinator::GlobalMetadataEntry>>;
 
   void SetUp() override {
     CrossIndexAliasConflictTest::SetUp();
@@ -2189,28 +369,11 @@ class AliasConvergenceTest : public CrossIndexAliasConflictTest {
   void Record(History &history) {
     auto metadata =
         coordinator::MetadataManager::Instance().GetGlobalMetadata();
-    auto type_it =
-        metadata->type_namespace_map().find(kSchemaManagerMetadataTypeName);
-    if (type_it == metadata->type_namespace_map().end()) {
-      return;
-    }
-    for (const auto &[id, entry] : type_it->second.entries()) {
-      auto &entries = history[id];
-      if (entries.empty() || entries.back().version() < entry.version()) {
-        entries.push_back(entry);
-      }
-    }
-  }
-
-  static void Merge(History &into, const History &from) {
-    for (const auto &[id, entries] : from) {
-      auto &merged = into[id];
-      for (const auto &entry : entries) {
-        auto pos = std::find_if(
-            merged.begin(), merged.end(),
-            [&](const auto &e) { return e.version() >= entry.version(); });
-        if (pos == merged.end() || pos->version() != entry.version()) {
-          merged.insert(pos, entry);
+    for (const auto &[type, inner] : metadata->type_namespace_map()) {
+      for (const auto &[id, entry] : inner.entries()) {
+        auto &entries = history[{type, id}];
+        if (entries.empty() || entries.back().version() < entry.version()) {
+          entries.push_back(entry);
         }
       }
     }
@@ -2221,7 +384,7 @@ class AliasConvergenceTest : public CrossIndexAliasConflictTest {
   // are interleaved at random; without it, everything is delivered in order.
   void Deliver(const History &history, std::mt19937 *rng = nullptr) {
     std::vector<std::vector<const coordinator::GlobalMetadataEntry *>> streams;
-    std::vector<std::string> ids;
+    std::vector<std::pair<std::string, std::string>> ids;
     for (const auto &[id, entries] : history) {
       std::vector<const coordinator::GlobalMetadataEntry *> stream;
       for (size_t i = 0; i < entries.size(); ++i) {
@@ -2244,8 +407,7 @@ class AliasConvergenceTest : public CrossIndexAliasConflictTest {
         pick = (pick + 1) % streams.size();
       }
       auto status = coordinator::MetadataManager::Instance().TriggerCallbacks(
-          kSchemaManagerMetadataTypeName,
-          coordinator::ObjName::Decode(ids[pick]),
+          ids[pick].first, coordinator::ObjName::Decode(ids[pick].second),
           *streams[pick][cursor[pick]++]);
       ASSERT_TRUE(status.ok()) << status;
       --remaining;
@@ -2256,11 +418,9 @@ class AliasConvergenceTest : public CrossIndexAliasConflictTest {
   // full sync or a healed partition does.
   void ReconcileLatest(const History &history) {
     coordinator::GlobalMetadata proposed;
-    auto *entries = (*proposed.mutable_type_namespace_map())
-                        [std::string(kSchemaManagerMetadataTypeName)]
-                            .mutable_entries();
-    for (const auto &[id, versions] : history) {
-      (*entries)[id] = versions.back();
+    for (const auto &[key, versions] : history) {
+      (*(*proposed.mutable_type_namespace_map())[key.first]
+            .mutable_entries())[key.second] = versions.back();
     }
     proposed.mutable_version_header()->set_top_level_version(1);
     VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().ReconcileMetadata(
@@ -2269,7 +429,8 @@ class AliasConvergenceTest : public CrossIndexAliasConflictTest {
 
   // Replays `history` onto many fresh peers and checks each one ends with
   // `expected`.
-  void ExpectPeersConverge(const History &history, const AliasMap &expected) {
+  void ExpectPeersConverge(const History &history,
+                           const LiveAliases &expected) {
     ResetNode();
     Deliver(history);
     EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum), expected)
@@ -2290,231 +451,1574 @@ class AliasConvergenceTest : public CrossIndexAliasConflictTest {
   }
 };
 
-// Moving an alias to an index whose metadata version is lower than the old
-// owner's must not lose the alias, on the origin or on any peer.
-TEST_F(AliasConvergenceTest, UpdateToLowerVersionIndexKeepsAlias) {
-  History history;
-  CreateIndex("idx");
-  CreateIndex("idx2");
-  for (const auto *alias : {"p1", "p2", "p3"}) {
-    VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, alias, "idx"));
-  }
-  Record(history);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx2"));
-  Record(history);
+// ---------------------------------------------------------------------------
+// Liveness: an alias is a vs_alias entry that is live only while the index it
+// was made against exists at the same metadata version.
+// ---------------------------------------------------------------------------
 
-  AliasMap expected = {{"p1", "idx2"}, {"p2", "idx"}, {"p3", "idx"}};
+class AliasLivenessTest : public AliasConvergenceTest {
+ public:
+  coordinator::IndexFingerprintVersion IndexEntry(const std::string &name) {
+    auto ifv =
+        coordinator::MetadataManager::Instance().GetEntryFingerprintVersion(
+            kSchemaManagerMetadataTypeName, coordinator::ObjName(kDbNum, name));
+    EXPECT_TRUE(ifv.ok()) << ifv.status();
+    return ifv.ok() ? *ifv : coordinator::IndexFingerprintVersion();
+  }
+
+  data_model::AliasEntry AliasEntryOf(const std::string &alias) {
+    auto content = coordinator::MetadataManager::Instance().GetEntryContent(
+        kAliasMetadataTypeName, coordinator::ObjName(kDbNum, alias));
+    data_model::AliasEntry entry;
+    EXPECT_TRUE(content.ok()) << content.status();
+    if (content.ok()) {
+      EXPECT_TRUE(content->UnpackTo(&entry));
+    }
+    return entry;
+  }
+
+  uint32_t TopLevelVersion() {
+    return coordinator::MetadataManager::Instance()
+        .GetGlobalMetadata()
+        ->version_header()
+        .top_level_version();
+  }
+
+  uint32_t TopLevelMinVersion() {
+    return coordinator::MetadataManager::Instance()
+        .GetGlobalMetadata()
+        ->version_header()
+        .top_level_min_version();
+  }
+
+  std::shared_ptr<IndexSchema> Schema(const std::string &name) {
+    return SchemaManager::Instance().GetIndexSchema(kDbNum, name).value();
+  }
+};
+
+// A dropped owner's alias does not come back when the name is recreated, on
+// the origin or on any peer, and an alias edit elsewhere does not revive it.
+TEST_F(AliasLivenessTest, DroppedOwnersAliasStaysDeadWhenNameIsRecreated) {
+  History history;
+  CreateIndex("idx1");
+  CreateIndex("idx2");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx1"));
+  const uint32_t alias_index_version = AliasEntryOf("p1").index_version();
+
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(kDbNum, "idx1"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p2", "idx2"));
+  Record(history);
+  const LiveAliases expected = {{"p2", "idx2"}};
   EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum), expected);
   ExpectPeersConverge(history, expected);
+
+  // The recreated index must be strictly newer than the alias's target.
+  ResetNode();
+  History full_history;
+  CreateIndex("idx1");
+  CreateIndex("idx2");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx1"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(kDbNum, "idx1"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p2", "idx2"));
+  CreateIndex("idx1");
+  Record(full_history);
+  EXPECT_GT(IndexEntry("idx1").version(), alias_index_version);
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum), expected);
+  EXPECT_FALSE(SchemaManager::Instance().GetIndexSchema(kDbNum, "p1").ok());
+  ExpectPeersConverge(full_history, expected);
 }
 
-// Moving an alias back and forth leaves it on the last target everywhere,
-// whatever the indexes' metadata versions are.
-TEST_F(AliasConvergenceTest, RepeatedUpdatesFollowLastTarget) {
+// Alias commands never write the index's entry or rebuild its schema.
+TEST_F(AliasLivenessTest, AliasCommandsLeaveTheIndexEntryAlone) {
+  CreateIndex("idx_a");
+  CreateIndex("idx_b");
+  const auto before_a = IndexEntry("idx_a");
+  const auto before_b = IndexEntry("idx_b");
+  auto *ptr_a = Schema("idx_a").get();
+  auto *ptr_b = Schema("idx_b").get();
+  auto expect_untouched = [&](absl::string_view step) {
+    SCOPED_TRACE(step);
+    for (const auto &[name, before, ptr] :
+         {std::tuple{"idx_a", before_a, ptr_a},
+          std::tuple{"idx_b", before_b, ptr_b}}) {
+      auto now = IndexEntry(name);
+      EXPECT_EQ(now.version(), before.version()) << name;
+      EXPECT_EQ(now.fingerprint(), before.fingerprint()) << name;
+      EXPECT_EQ(Schema(name)->GetVersion(), before.version()) << name;
+      EXPECT_EQ(Schema(name).get(), ptr) << name;
+    }
+  };
+
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_a"));
+  expect_untouched("add");
+  // The alias is its own entry; the index's entry lists no aliases.
+  EXPECT_EQ(AliasEntryOf("p1").index_name(), "idx_a");
+  auto index_entry = coordinator::MetadataManager::Instance().GetEntryContent(
+      kSchemaManagerMetadataTypeName, coordinator::ObjName(kDbNum, "idx_a"));
+  ASSERT_TRUE(index_entry.ok()) << index_entry.status();
+  data_model::IndexSchema stored_proto;
+  ASSERT_TRUE(index_entry->UnpackTo(&stored_proto));
+  EXPECT_EQ(stored_proto.aliases_size(), 0);
+  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx_b"));
+  expect_untouched("update");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveAlias(kDbNum, "p1"));
+  expect_untouched("remove");
+}
+
+// FLUSHDB recreates every schema; the recreated one has to carry its entry's
+// fingerprint and version, or every alias made against it would die.
+TEST_F(AliasLivenessTest, FlushDbKeepsAliasesLive) {
+  CreateIndex("idx");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(kDbNum, "idx"));
+  CreateIndex("idx");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
+  const auto entry = IndexEntry("idx");
+  ASSERT_GT(entry.version(), 0u);
+  auto *before = Schema("idx").get();
+
+  SchemaManager::Instance().OnFlushDBEnded(&fake_ctx_, kDbNum);
+  kMockValkeyModule->RunPendingOneShots();
+
+  auto after = Schema("idx");
+  EXPECT_NE(after.get(), before);
+  EXPECT_TRUE(after->IsVersionStamped());
+  EXPECT_EQ(after->GetVersion(), entry.version());
+  EXPECT_EQ(after->GetFingerprint(), entry.fingerprint());
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum),
+            (LiveAliases{{"p1", "idx"}}));
+
+  // Delivered through the callbacks only, the schema has no stored entry, so
+  // FLUSHDB recreates it from the old schema; that keeps the old stamp.
+  History history;
+  Record(history);
+  ResetNode();
+  Deliver(history);
+  ASSERT_FALSE(coordinator::MetadataManager::Instance()
+                   .GetEntryContent(kSchemaManagerMetadataTypeName,
+                                    coordinator::ObjName(kDbNum, "idx"))
+                   .ok());
+  SchemaManager::Instance().OnFlushDBEnded(&fake_ctx_, kDbNum);
+  kMockValkeyModule->RunPendingOneShots();
+  EXPECT_TRUE(Schema("idx")->IsVersionStamped());
+  EXPECT_EQ(Schema("idx")->GetVersion(), entry.version());
+  EXPECT_EQ(Schema("idx")->GetFingerprint(), entry.fingerprint());
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum),
+            (LiveAliases{{"p1", "idx"}}));
+}
+
+// ALIASUPDATE onto the current target writes nothing; a move is one write.
+TEST_F(AliasLivenessTest, UpdateWritesOnlyWhenTheTargetChanges) {
+  CreateIndex("idx_a");
+  CreateIndex("idx_b");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_a"));
+  const uint32_t top = TopLevelVersion();
+  const uint32_t alias_version =
+      coordinator::MetadataManager::Instance()
+          .GetEntryFingerprintVersion(kAliasMetadataTypeName,
+                                      coordinator::ObjName(kDbNum, "p1"))
+          ->version();
+
+  EXPECT_EQ(
+      SchemaManager::Instance().CheckUpdateAlias(kDbNum, "p1", "idx_a").value(),
+      AliasWrite::kNoop);
+  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx_a"));
+  EXPECT_EQ(TopLevelVersion(), top);
+
+  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx_b"));
+  EXPECT_EQ(TopLevelVersion(), top + 1);
+  EXPECT_GT(coordinator::MetadataManager::Instance()
+                .GetEntryFingerprintVersion(kAliasMetadataTypeName,
+                                            coordinator::ObjName(kDbNum, "p1"))
+                ->version(),
+            alias_version);
+}
+
+// A dead alias is hidden from every reader and can be reused or deleted.
+TEST_F(AliasLivenessTest, DeadAliasIsHiddenAndReusable) {
+  CreateIndex("idx_a");
+  CreateIndex("idx_b");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_a"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p2", "idx_b"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(kDbNum, "idx_a"));
+
+  EXPECT_FALSE(SchemaManager::Instance().GetIndexSchema(kDbNum, "p1").ok());
+  EXPECT_FALSE(SchemaManager::Instance().GetAliasOwner(kDbNum, "p1"));
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum),
+            (LiveAliases{{"p2", "idx_b"}}));
+  EXPECT_TRUE(
+      SchemaManager::Instance().GetAliasesForIndex(kDbNum, "idx_a").empty());
+  // Recreated under the same name: still dead.
+  CreateIndex("idx_a");
+  EXPECT_TRUE(
+      SchemaManager::Instance().GetAliasesForIndex(kDbNum, "idx_a").empty());
+  EXPECT_FALSE(SchemaManager::Instance().GetAliasOwner(kDbNum, "p1"));
+
+  // ADD and UPDATE treat the dead name as free.
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_b"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx_a"));
+  EXPECT_EQ(SchemaManager::Instance().GetAliasOwner(kDbNum, "p1"), "idx_a");
+}
+
+// ALIASDEL on a dead alias deletes the entry; on an absent one it reports it.
+TEST_F(AliasLivenessTest, DeletingADeadAliasSucceedsAndLowersTheFloor) {
+  CreateIndex("idx");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
+  EXPECT_EQ(TopLevelMinVersion(), kRelease14.ToInt());
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(kDbNum, "idx"));
+  EXPECT_EQ(TopLevelMinVersion(), kRelease14.ToInt());  // dead entries count
+
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveAlias(kDbNum, "p1"));
+  EXPECT_FALSE(coordinator::MetadataManager::Instance()
+                   .GetEntryContent(kAliasMetadataTypeName,
+                                    coordinator::ObjName(kDbNum, "p1"))
+                   .ok());
+  EXPECT_LT(TopLevelMinVersion(), kRelease14.ToInt());
+  auto computed = coordinator::MetadataManager::Instance().ComputeMinVersion();
+  VMSDK_EXPECT_OK(computed);
+  EXPECT_LT(computed->ToInt(), kRelease14.ToInt());
+
+  for (const char *alias : {"p1", "never_existed"}) {
+    auto status = SchemaManager::Instance().RemoveAlias(kDbNum, alias);
+    EXPECT_EQ(status.code(), absl::StatusCode::kNotFound) << alias;
+    EXPECT_EQ(status.message(), "Alias does not exist") << alias;
+  }
+}
+
+// A dead alias still raises the floor, so a peer below it is still warned
+// about; a tombstone does not.
+TEST_F(AliasLivenessTest, DeadAliasKeepsOldPeersInView) {
+  ON_CALL(*kMockValkeyModule,
+          GetClusterNodeInfo(testing::_, testing::_, testing::_, testing::_,
+                             testing::_, testing::_))
+      .WillByDefault(testing::Return(VALKEYMODULE_ERR));
+  auto deliver_old_header = [this](char peer) {
+    auto header = std::make_unique<coordinator::GlobalMetadataVersionHeader>();
+    header->set_top_level_version(0);
+    header->set_module_version(0);
+    coordinator::MetadataManager::Instance().HandleBroadcastedMetadata(
+        &fake_ctx_, std::string(VALKEYMODULE_NODE_ID_LEN, peer).c_str(),
+        std::move(header));
+  };
+  auto &warnings = Metrics::GetStats().metadata_old_peer_warnings_cnt;
+  CreateIndex("idx");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(kDbNum, "idx"));
+  ASSERT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
+
+  const uint64_t before = warnings;
+  deliver_old_header('x');
+  EXPECT_EQ(warnings, before + 1);
+
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveAlias(kDbNum, "p1"));
+  deliver_old_header('y');
+  EXPECT_EQ(warnings, before + 1);
+}
+
+// An alias entry raises the floor to 1.4.0 and deleting the last one lowers
+// it. Reconciling an entry with a higher floor leaves the node's floor alone.
+TEST_F(AliasLivenessTest, MinVersionFollowsLiveAliasEntries) {
+  CreateIndex("idx");
+  const uint32_t index_only_floor = TopLevelMinVersion();
+  EXPECT_LT(index_only_floor, kRelease14.ToInt());
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p2", "idx"));
+  EXPECT_EQ(TopLevelMinVersion(), kRelease14.ToInt());
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveAlias(kDbNum, "p1"));
+  EXPECT_EQ(TopLevelMinVersion(), kRelease14.ToInt());
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveAlias(kDbNum, "p2"));
+  EXPECT_EQ(TopLevelMinVersion(), index_only_floor);
+
+  // Reconcile does not recompute the floor.
+  History history;
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p3", "idx"));
+  Record(history);
+  ResetNode();
+  CreateIndex("idx");
+  const uint32_t floor_before = TopLevelMinVersion();
+  ReconcileLatest(history);
+  EXPECT_EQ(TopLevelMinVersion(), floor_before);
+}
+
+// An alias named like its own index dies with it rather than being uncovered
+// by the drop.
+TEST_F(AliasLivenessTest, SelfNamedAliasDiesWithItsIndex) {
+  CreateIndex("p");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p", "p"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(kDbNum, "p"));
+  EXPECT_FALSE(SchemaManager::Instance().GetIndexSchema(kDbNum, "p").ok());
+  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
+}
+
+// A structural rebuild of an index (same entry delivered again) keeps the
+// aliases made against it.
+TEST_F(AliasLivenessTest, IndexRebuildKeepsItsAliases) {
+  CreateIndex("idx");
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
+  auto *before = Schema("idx").get();
+  auto content = coordinator::MetadataManager::Instance().GetEntryContent(
+      kSchemaManagerMetadataTypeName, coordinator::ObjName(kDbNum, "idx"));
+  VMSDK_EXPECT_OK(content);
+  coordinator::GlobalMetadataEntry entry;
+  entry.set_version(IndexEntry("idx").version());
+  entry.set_fingerprint(IndexEntry("idx").fingerprint());
+  *entry.mutable_content() = *content;
+
+  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().TriggerCallbacks(
+      kSchemaManagerMetadataTypeName, coordinator::ObjName(kDbNum, "idx"),
+      entry));
+
+  EXPECT_NE(Schema("idx").get(), before);
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum),
+            (LiveAliases{{"p1", "idx"}}));
+}
+
+// The same entries delivered in any form give the same live set, with each
+// schema carrying its entry's version.
+TEST_F(AliasLivenessTest, DeliveryOrderDoesNotChangeTheLiveSet) {
   History history;
   CreateIndex("idx_a");
   CreateIndex("idx_b");
-  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "pad", "idx_b"));
-  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "pad2", "idx_b"));
-  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p", "idx_a"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_a"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p2", "idx_b"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p2", "idx_a"));
   Record(history);
-  for (const auto *target : {"idx_b", "idx_a", "idx_b"}) {
-    VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p", target));
-    Record(history);
+  const LiveAliases expected = {{"p1", "idx_a"}, {"p2", "idx_a"}};
+  const auto versions = std::make_pair(IndexEntry("idx_a").version(),
+                                       IndexEntry("idx_b").version());
+  auto expect_state = [&](absl::string_view how) {
+    SCOPED_TRACE(how);
+    EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum), expected);
+    EXPECT_EQ(Schema("idx_a")->GetVersion(), versions.first);
+    EXPECT_EQ(Schema("idx_b")->GetVersion(), versions.second);
+  };
+  auto deliver = [&](bool aliases_first) {
+    ResetNode();
+    for (bool alias_pass : {aliases_first, !aliases_first}) {
+      History part;
+      for (const auto &[key, entries] : history) {
+        if ((key.first == kAliasMetadataTypeName) == alias_pass) {
+          part[key] = entries;
+        }
+      }
+      Deliver(part);
+    }
+  };
+
+  deliver(/*aliases_first=*/true);
+  expect_state("alias entries first");
+  deliver(/*aliases_first=*/false);
+  expect_state("index entries first");
+  ResetNode();
+  ReconcileLatest(history);
+  expect_state("one reconcile");
+
+  // A full sync applies the metadata without callbacks and then fills the
+  // alias map from it at the end of loading.
+  ResetNode();
+  coordinator::GlobalMetadata proposed;
+  for (const auto &[key, versions_of] : history) {
+    (*(*proposed.mutable_type_namespace_map())[key.first]
+          .mutable_entries())[key.second] = versions_of.back();
+  }
+  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().ReconcileMetadata(
+      proposed, "test", /*trigger_callbacks=*/false));
+  Deliver([&] {
+    History indexes_only;
+    for (const auto &[key, entries] : history) {
+      if (key.first == kSchemaManagerMetadataTypeName) {
+        indexes_only[key] = entries;
+      }
+    }
+    return indexes_only;
+  }());
+  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
+  coordinator::MetadataManager::Instance().OnLoadingEnded(&fake_ctx_);
+  expect_state("full sync then loading ended");
+}
+
+// An index schema nobody stamped has no version; an alias against version 0
+// must not read as live, and a new alias against it is refused.
+TEST_F(AliasLivenessTest, UnstampedSchemaIsNeverTheTargetOfALiveAlias) {
+  auto unstamped = CreateIndexSchema("idx_u", &fake_ctx_, nullptr, {}, kDbNum);
+  ASSERT_TRUE(unstamped.ok()) << unstamped.status();
+  ASSERT_FALSE((*unstamped)->IsVersionStamped());
+
+  auto refused = SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx_u");
+  EXPECT_EQ(refused.code(), absl::StatusCode::kInternal);
+  EXPECT_EQ(refused.message(), "Index version not yet known");
+
+  data_model::AliasEntry entry;
+  entry.set_index_name("idx_u");
+  entry.set_index_version(0);
+  entry.set_index_fingerprint(1);
+  auto any = std::make_unique<google::protobuf::Any>();
+  any->PackFrom(entry);
+  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().CreateEntry(
+      kAliasMetadataTypeName, coordinator::ObjName(kDbNum, "p1"),
+      std::move(any)));
+  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
+
+  SchemaManager::Instance().PopulateFingerprintVersionFromMetadata(
+      kDbNum, "idx_u", 1, 0);
+  EXPECT_TRUE((*unstamped)->IsVersionStamped());
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum),
+            (LiveAliases{{"p1", "idx_u"}}));
+}
+
+// An index replaced by different content at the same version (two nodes
+// created it at once and reconcile picked the other one) kills its aliases.
+TEST_F(AliasLivenessTest, SameVersionReplacementKillsTheAlias) {
+  CreateIndex("idx", {"a:"});
+  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
+  const auto obj_name = coordinator::ObjName(kDbNum, "idx");
+  auto replacement = coordinator::MetadataManager::Instance()
+                         .GetGlobalMetadata()
+                         ->type_namespace_map()
+                         .at(kSchemaManagerMetadataTypeName)
+                         .entries()
+                         .at(obj_name.Encode());
+  data_model::IndexSchema proto;
+  ASSERT_TRUE(replacement.content().UnpackTo(&proto));
+  proto.clear_subscribed_key_prefixes();
+  proto.add_subscribed_key_prefixes("b:");
+  replacement.mutable_content()->PackFrom(proto);
+  replacement.set_fingerprint(replacement.fingerprint() + 1);
+
+  VMSDK_EXPECT_OK(coordinator::MetadataManager::Instance().TriggerCallbacks(
+      kSchemaManagerMetadataTypeName, obj_name, replacement));
+  ASSERT_EQ(Schema("idx")->GetVersion(), replacement.version());
+  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
+  EXPECT_FALSE(SchemaManager::Instance().GetIndexSchema(kDbNum, "p1").ok());
+}
+
+// ---------------------------------------------------------------------------
+// Without the coordinator the aliases live in the index's own section.
+// ---------------------------------------------------------------------------
+
+class StandaloneAliasPersistenceTest : public AliasPropertyTestBase {
+ public:
+  bool CoordinatorEnabled() const override { return false; }
+
+  std::unique_ptr<data_model::RDBSection> SectionFor(
+      const std::string &name, std::vector<std::string> aliases) {
+    auto proto = VectorIndex(name, {name + ":"});
+    for (const auto &alias : aliases) {
+      proto.add_aliases(alias);
+    }
+    auto section = std::make_unique<data_model::RDBSection>();
+    section->set_type(data_model::RDB_SECTION_INDEX_SCHEMA);
+    *section->mutable_index_schema_contents() = proto;
+    section->set_supplemental_count(0);
+    return section;
+  }
+};
+
+TEST_F(StandaloneAliasPersistenceTest, LoadedAliasesAreRestoredAndSaved) {
+  FakeSafeRDB fake_rdb;
+  VMSDK_EXPECT_OK(SchemaManager::Instance().LoadIndex(
+      &fake_ctx_, SectionFor("idx", {"b_alias", "a_alias"}),
+      SupplementalContentIter(&fake_rdb, 0)));
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"a_alias", "idx"}, {"b_alias", "idx"}}));
+
+  // Dropping the index takes its aliases with it, so a recreated index does
+  // not get them back.
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(kDbNum, "idx"));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().LoadIndex(
+      &fake_ctx_, SectionFor("idx", {}),
+      SupplementalContentIter(&fake_rdb, 0)));
+  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
+}
+
+TEST_F(StandaloneAliasPersistenceTest, StagedAliasesSwapInOnLoadingEnded) {
+  ON_CALL(*kMockValkeyModule, GetContextFromIO(testing::_))
+      .WillByDefault(testing::Return(&fake_ctx_));
+  FakeSafeRDB fake_rdb;
+  VMSDK_EXPECT_OK(SchemaManager::Instance().LoadIndex(
+      &fake_ctx_, SectionFor("old_idx", {"old_alias"}),
+      SupplementalContentIter(&fake_rdb, 0)));
+  // A failed load must not leave its staged aliases for the next one.
+  SchemaManager::Instance().OnReplicationLoadStart(&fake_ctx_);
+  VMSDK_EXPECT_OK(SchemaManager::Instance().LoadIndex(
+      &fake_ctx_, SectionFor("new_idx", {"lost_alias"}),
+      SupplementalContentIter(&fake_rdb, 0)));
+  SchemaManager::Instance().OnLoadingFailed(&fake_ctx_);
+  SchemaManager::Instance().OnReplicationLoadStart(&fake_ctx_);
+  VMSDK_EXPECT_OK(SchemaManager::Instance().LoadIndex(
+      &fake_ctx_, SectionFor("new_idx", {"new_alias"}),
+      SupplementalContentIter(&fake_rdb, 0)));
+  // Still serving the old state.
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"old_alias", "old_idx"}}));
+
+  SchemaManager::Instance().OnLoadingEnded(&fake_ctx_);
+  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"new_alias", "new_idx"}}));
+}
+
+class CoordinatorLoadsStandaloneRdbTest
+    : public StandaloneAliasPersistenceTest {
+ public:
+  bool CoordinatorEnabled() const override { return true; }
+};
+
+// A standalone RDB has no entries to move aliases into: the index loads and
+// its aliases are ignored.
+TEST_F(CoordinatorLoadsStandaloneRdbTest, AliasesInTheIndexSectionAreIgnored) {
+  FakeSafeRDB fake_rdb;
+  VMSDK_EXPECT_OK(SchemaManager::Instance().LoadIndex(
+      &fake_ctx_, SectionFor("idx", {"a_alias"}),
+      SupplementalContentIter(&fake_rdb, 0)));
+  VMSDK_EXPECT_OK(SchemaManager::Instance().GetIndexSchema(kDbNum, "idx"));
+  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
+}
+
+// ---------------------------------------------------------------------------
+// In-process nodes with lossy, shuffled, duplicated metadata pulls,
+// restarts and full syncs, checked against an oracle computed from the op log
+// alone.
+//
+// The managers are process singletons, so a node is its event log: switching
+// to a node rebuilds its managers by replaying that log from empty. Every
+// event is deterministic, which the replay checks by comparing each result
+// with the one first observed.
+//
+// Commands call SchemaManager (AddAlias, UpdateAlias, RemoveAlias) directly,
+// so the version gate and the command-layer ACL checks are outside the model.
+// ---------------------------------------------------------------------------
+
+class AliasPropertyTest : public AliasConvergenceTest {
+ public:
+  static constexpr int kNodes = 3;
+  static constexpr const char *kNone = "<none>";
+
+  struct Cmd {
+    enum Kind { kCreate, kDrop, kAdd, kUpdate, kDel } kind;
+    std::string name;
+    std::string target;
+    int definition = 0;
+  };
+  struct Rdb {
+    std::vector<data_model::IndexSchema> indexes;
+    std::optional<coordinator::GlobalMetadata> metadata;
+  };
+  struct Event {
+    enum Kind { kCmd, kPull, kPartialPull, kFullSync, kRestart } kind;
+    Cmd cmd;
+    // kPull: the pulled metadata. kPartialPull: the entries whose callbacks
+    // ran before the failing one.
+    coordinator::GlobalMetadata metadata;
+    Rdb rdb;
+    absl::StatusCode code = absl::StatusCode::kOk;
+  };
+  struct Saved {
+    Rdb rdb;
+    std::set<int> knows;
+    bool unsynced;
+    uint32_t top_level_version;
+  };
+  struct Node {
+    std::vector<Event> log;
+    std::set<int> knows;    // ids of the ops this node's state reflects
+    bool unsynced = false;  // restarted empty, has not pulled since
+    std::optional<Saved> saved;
+  };
+  // One applied write. `key` is "i/<index>" or "a/<alias>".
+  struct Op {
+    int id;
+    int node;
+    char kind;  // C create, D drop, A alias add or update, X alias delete
+    std::string key;
+    std::string val;  // definition (C) or target index (A)
+    std::set<int> past;
+    bool unsynced;
+  };
+  struct Message {
+    int to;
+    int from;
+    coordinator::GlobalMetadata metadata;
+    std::set<int> knows;
+    bool unsynced;
+  };
+  struct View {
+    std::map<std::string, std::string> indexes;   // name -> definition
+    std::map<std::string, std::string> aliases;   // live alias -> index
+    std::map<std::string, std::string> versions;  // index -> schema version
+    bool operator==(const View &) const = default;
+  };
+
+  static data_model::IndexSchema Definition(const std::string &name,
+                                            int definition) {
+    data_model::IndexSchema proto;
+    proto.set_name(name);
+    proto.set_db_num(kDbNum);
+    proto.add_subscribed_key_prefixes(absl::StrCat(name, ":", definition, ":"));
+    proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
+    auto *attr = proto.add_attributes();
+    attr->set_alias("n");
+    attr->set_identifier("n");
+    attr->mutable_index()->mutable_numeric_index();
+    return proto;
   }
 
-  AliasMap expected = {{"p", "idx_b"}, {"pad", "idx_b"}, {"pad2", "idx_b"}};
-  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum), expected);
-  ExpectPeersConverge(history, expected);
-}
+  static const coordinator::GlobalMetadataEntry *FindEntry(
+      const coordinator::GlobalMetadata &metadata, absl::string_view type,
+      const std::string &id) {
+    auto type_it = metadata.type_namespace_map().find(std::string(type));
+    if (type_it == metadata.type_namespace_map().end()) {
+      return nullptr;
+    }
+    auto it = type_it->second.entries().find(id);
+    return it == type_it->second.entries().end() ? nullptr : &it->second;
+  }
 
-// Two nodes run FT.ALIASUPDATE on the same alias to different targets at the
-// same time. Every peer must pick the same single owner.
-TEST_F(AliasConvergenceTest, ConcurrentUpdatesConverge) {
-  auto start = [&](History &history) {
-    CreateIndex("idx");
-    CreateIndex("idx2");
-    CreateIndex("idx3");
-    VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
-    Record(history);
-  };
-  History node_a;
-  start(node_a);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx2"));
-  Record(node_a);
+  static std::map<std::string, std::string> Entries(
+      const coordinator::GlobalMetadata &metadata) {
+    std::map<std::string, std::string> entries;
+    for (const auto &[type, inner] : metadata.type_namespace_map()) {
+      for (const auto &[id, entry] : inner.entries()) {
+        // Nothing reads an entry's min_version, and for an index it is the
+        // writer's whole-schema floor, so byte-identical concurrent creates
+        // can differ in it alone.
+        auto compared = entry;
+        compared.clear_min_version();
+        entries[absl::StrCat(type, "/", id)] = compared.SerializeAsString();
+      }
+    }
+    return entries;
+  }
 
-  ResetNode();
-  History node_b;
-  start(node_b);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx3"));
-  Record(node_b);
+  static coordinator::MetadataManager &MM() {
+    return coordinator::MetadataManager::Instance();
+  }
+  static SchemaManager &SM() { return SchemaManager::Instance(); }
 
-  History merged = node_a;
-  Merge(merged, node_b);
-  ResetNode();
-  Deliver(merged);
-  auto reference = SchemaManager::Instance().GetAllAliases(kDbNum);
-  ASSERT_EQ(reference.size(), 1);
-  EXPECT_EQ(reference[0].first, "p1");
-  // Both updates claim epoch 2; the greater index name wins the tie.
-  EXPECT_EQ(reference[0].second, "idx3");
-  ExpectPeersConverge(merged, reference);
-}
+  // ---- node state ---------------------------------------------------------
 
-// Two nodes add different aliases to the same index at the same time, so both
-// entries share a version. Reconciling with each other must converge.
-TEST_F(AliasConvergenceTest, ConcurrentAddsToSameIndexConverge) {
-  auto add = [&](const char *alias, History &history) {
+  void Fresh() {
     ResetNode();
-    CreateIndex("idx");
-    VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, alias, "idx"));
-    Record(history);
-  };
-  History node_a;
-  History node_b;
-  add("p1", node_a);
-  add("p2", node_b);
+    active_ = -1;
+  }
 
-  add("p1", node_a);
-  ReconcileLatest(node_b);
-  auto aliases_a = SchemaManager::Instance().GetAllAliases(kDbNum);
-  add("p2", node_b);
-  ReconcileLatest(node_a);
-  auto aliases_b = SchemaManager::Instance().GetAllAliases(kDbNum);
+  void Activate(int n) {
+    if (active_ == n) {
+      return;
+    }
+    Fresh();
+    for (const auto &event : nodes_[n].log) {
+      ASSERT_EQ(Run(event), event.code)
+          << "replay of node " << n << " diverged";
+    }
+    active_ = n;
+  }
 
-  EXPECT_EQ(aliases_a, aliases_b);
+  // Appends `event` to node n's log after running it on the active node n.
+  absl::StatusCode Append(int n, Event event) {
+    event.code = Run(event);
+    nodes_[n].log.push_back(std::move(event));
+    return nodes_[n].log.back().code;
+  }
+
+  absl::Status RunCmd(const Cmd &cmd) {
+    switch (cmd.kind) {
+      case Cmd::kCreate:
+        return SM()
+            .CreateIndexSchema(&fake_ctx_, Definition(cmd.name, cmd.definition))
+            .status();
+      case Cmd::kDrop:
+        return SM().RemoveIndexSchema(kDbNum, cmd.name);
+      case Cmd::kAdd:
+        return SM().AddAlias(kDbNum, cmd.name, cmd.target);
+      case Cmd::kUpdate:
+        return SM().UpdateAlias(kDbNum, cmd.name, cmd.target);
+      case Cmd::kDel:
+        return SM().RemoveAlias(kDbNum, cmd.name);
+    }
+    return absl::InternalError("unreachable");
+  }
+
+  // An entry of `type` whose callback fails: its content is the other type's.
+  static coordinator::GlobalMetadata Poison(
+      absl::string_view type = kSchemaManagerMetadataTypeName,
+      absl::string_view name = "poison") {
+    coordinator::GlobalMetadata poison;
+    coordinator::GlobalMetadataEntry entry;
+    entry.set_version(1);
+    entry.set_fingerprint(1);
+    entry.set_encoding_version(kModuleVersion.ToInt());
+    if (type == kAliasMetadataTypeName) {
+      entry.mutable_content()->PackFrom(Definition("poison", 0));
+    } else {
+      entry.mutable_content()->PackFrom(data_model::AliasEntry());
+    }
+    (*(*poison.mutable_type_namespace_map())[std::string(type)]
+          .mutable_entries())[coordinator::ObjName(kDbNum, name).Encode()] =
+        entry;
+    return poison;
+  }
+
+  absl::Status Load(const Rdb &rdb) {
+    FakeSafeRDB fake_rdb;
+    for (const auto &index : rdb.indexes) {
+      auto section = std::make_unique<data_model::RDBSection>();
+      section->set_type(data_model::RDB_SECTION_INDEX_SCHEMA);
+      *section->mutable_index_schema_contents() = index;
+      section->set_supplemental_count(0);
+      VMSDK_RETURN_IF_ERROR(
+          SM().LoadIndex(&fake_ctx_, std::move(section),
+                         SupplementalContentIter(&fake_rdb, 0)));
+    }
+    if (rdb.metadata.has_value()) {
+      auto section = std::make_unique<data_model::RDBSection>();
+      section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
+      *section->mutable_global_metadata_contents() = *rdb.metadata;
+      VMSDK_RETURN_IF_ERROR(
+          MM().LoadMetadata(&fake_ctx_, std::move(section),
+                            SupplementalContentIter(&fake_rdb, 0)));
+    }
+    return absl::OkStatus();
+  }
+
+  Rdb Save() {
+    Rdb rdb;
+    auto names = SM().GetIndexSchemasInDB(kDbNum);
+    std::vector<std::string> sorted(names.begin(), names.end());
+    std::sort(sorted.begin(), sorted.end());
+    for (const auto &name : sorted) {
+      auto proto = SM().GetIndexSchema(kDbNum, name).value()->ToProto();
+      // Load passes no supplemental sections, so a loaded index has no
+      // attributes. Restore them so the next load passes schema validation.
+      *proto->mutable_attributes() = Definition(name, 0).attributes();
+      rdb.indexes.push_back(std::move(*proto));
+    }
+    FakeSafeRDB fake_rdb;
+    VMSDK_EXPECT_OK(
+        MM().SaveMetadata(&fake_ctx_, &fake_rdb, VALKEYMODULE_AUX_AFTER_RDB));
+    if (fake_rdb.buffer_.str().empty()) {
+      return rdb;  // all tombstones: the section is not written
+    }
+    auto saved = fake_rdb.LoadString();
+    data_model::RDBSection section;
+    EXPECT_TRUE(section.ParseFromString(
+        std::string(vmsdk::ToStringView(saved.value().get()))));
+    rdb.metadata = section.global_metadata_contents();
+    return rdb;
+  }
+
+  absl::StatusCode Run(const Event &event) {
+    switch (event.kind) {
+      case Event::kCmd:
+        return RunCmd(event.cmd).code();
+      case Event::kPull:
+        return MM().ReconcileMetadata(event.metadata, "peer").code();
+      case Event::kPartialPull:
+        // What ReconcileMetadata does for each accepted entry before a later
+        // callback fails. Its own iteration order is random, so the harness
+        // picks which entries ran.
+        for (const auto &[type, inner] : event.metadata.type_namespace_map()) {
+          for (const auto &[id, entry] : inner.entries()) {
+            VMSDK_EXPECT_OK(MM().TriggerCallbacks(
+                type, coordinator::ObjName::Decode(id), entry));
+          }
+        }
+        return MM().ReconcileMetadata(Poison(), "peer").code();
+      case Event::kFullSync:
+        SM().OnReplicationLoadStart(&fake_ctx_);
+        MM().OnReplicationLoadStart(&fake_ctx_);
+        MM().OnLoadingStarted(&fake_ctx_);
+        [[fallthrough]];
+      case Event::kRestart: {
+        if (event.kind == Event::kRestart) {
+          MM().OnLoadingStarted(&fake_ctx_);
+        }
+        auto status = Load(event.rdb);
+        SM().OnLoadingEnded(&fake_ctx_);
+        MM().OnLoadingEnded(&fake_ctx_);
+        return status.code();
+      }
+    }
+    return absl::StatusCode::kInternal;
+  }
+
+  View CurrentView() {
+    View view;
+    for (const auto &name : SM().GetIndexSchemasInDB(kDbNum)) {
+      auto schema = SM().GetIndexSchema(kDbNum, name).value();
+      // The definition is the digit in the "<name>:<definition>:" prefix.
+      view.indexes[name] =
+          schema->GetKeyPrefixes()[0].substr(name.size() + 1, 1);
+      view.versions[name] = schema->IsVersionStamped()
+                                ? absl::StrCat(schema->GetVersion())
+                                : "unstamped";
+    }
+    for (const auto &[alias, index] : SM().GetAllAliases(kDbNum)) {
+      view.aliases[alias] = index;
+    }
+    return view;
+  }
+
+  // ---- actions --------------------------------------------------------------
+
+  void Violation(absl::string_view property, absl::string_view detail) {
+    ++violations_;
+    ADD_FAILURE() << property << ": " << detail;
+  }
+
+  void Broadcast(int n) {
+    auto snapshot = MM().GetGlobalMetadata();
+    for (int to = 0; to < kNodes; ++to) {
+      if (to == n) {
+        continue;
+      }
+      int roll = rng_() % 10;
+      if (roll == 0) {
+        continue;  // lost
+      }
+      for (int copies = roll == 1 ? 2 : 1; copies > 0; --copies) {
+        queue_.push_back(
+            {to, n, *snapshot, nodes_[n].knows, nodes_[n].unsynced});
+      }
+    }
+  }
+
+  void Command(int n, const Cmd &cmd) {
+    Activate(n);
+    auto before = MM().GetGlobalMetadata();
+    const auto code = Append(n, {.kind = Event::kCmd, .cmd = cmd});
+    trace_.push_back(absl::StrCat("n", n, " cmd ", cmd.kind, " ", cmd.name, " ",
+                                  cmd.target, cmd.definition, " -> ", code));
+    const uint32_t top = before->version_header().top_level_version();
+    if (MM().GetGlobalMetadata()->version_header().top_level_version() == top) {
+      return;  // refused, or an update onto the current target
+    }
+    Op op{static_cast<int>(ops_.size()),
+          n,
+          'C',
+          "",
+          "",
+          nodes_[n].knows,
+          nodes_[n].unsynced};
+    switch (cmd.kind) {
+      case Cmd::kCreate: {
+        op.key = "i/" + cmd.name;
+        op.val = absl::StrCat(cmd.definition);
+        auto *old = FindEntry(*before, kSchemaManagerMetadataTypeName,
+                              coordinator::ObjName(kDbNum, cmd.name).Encode());
+        if (old != nullptr && !old->has_content()) {
+          ++counters_["same-name recreate"];
+        }
+        auto type_it =
+            before->type_namespace_map().find(kAliasMetadataTypeName);
+        if (type_it != before->type_namespace_map().end()) {
+          for (const auto &[id, entry] : type_it->second.entries()) {
+            data_model::AliasEntry alias;
+            if (entry.has_content() && entry.content().UnpackTo(&alias) &&
+                alias.index_name() == cmd.name) {
+              ++counters_["dead alias resurrection attempt"];
+              break;
+            }
+          }
+        }
+        break;
+      }
+      case Cmd::kDrop:
+        op.kind = 'D';
+        op.key = "i/" + cmd.name;
+        break;
+      case Cmd::kAdd:
+      case Cmd::kUpdate: {
+        op.kind = 'A';
+        op.key = "a/" + cmd.name;
+        op.val = cmd.target;
+        auto written = MM().GetEntryFingerprintVersion(
+            kAliasMetadataTypeName, coordinator::ObjName(kDbNum, cmd.name));
+        if (!written.ok() || written->version() <= top) {
+          Violation("P16", absl::StrCat("alias ", cmd.name, " written at ",
+                                        written.ok() ? written->version() : 0,
+                                        " with top-level version ", top));
+        }
+        break;
+      }
+      case Cmd::kDel:
+        op.kind = 'X';
+        op.key = "a/" + cmd.name;
+        break;
+    }
+    const auto *written =
+        FindEntry(*MM().GetGlobalMetadata(),
+                  op.key[0] == 'i' ? kSchemaManagerMetadataTypeName
+                                   : kAliasMetadataTypeName,
+                  coordinator::ObjName(kDbNum, op.key.substr(2)).Encode());
+    absl::StrAppend(&trace_.back(), " op", op.id, " v",
+                    written ? written->version() : 0);
+    nodes_[n].knows.insert(op.id);
+    ops_.push_back(std::move(op));
+    Broadcast(n);
+  }
+
+  void Pull(int n, const Message &message) {
+    Activate(n);
+    auto before = MM().GetGlobalMetadata();
+    const auto live_before = SM().GetAllAliases(kDbNum);
+    const auto code =
+        Append(n, {.kind = Event::kPull, .metadata = message.metadata});
+    trace_.push_back(
+        absl::StrCat("n", n, " pull from n", message.from, " -> ", code));
+    ASSERT_EQ(code, absl::StatusCode::kOk);
+    auto after = MM().GetGlobalMetadata();
+    if (after->version_header().top_level_min_version() !=
+        before->version_header().top_level_min_version()) {
+      Violation(
+          "floor",
+          absl::StrCat("reconcile moved top_level_min_version from ",
+                       before->version_header().top_level_min_version(), " to ",
+                       after->version_header().top_level_min_version()));
+    }
+    for (const auto &[alias, index] : live_before) {
+      auto *entry = FindEntry(*after, kAliasMetadataTypeName,
+                              coordinator::ObjName(kDbNum, alias).Encode());
+      if (entry != nullptr && !entry->has_content()) {
+        ++counters_["tombstone beats stale live"];
+      }
+    }
+    auto type_it =
+        message.metadata.type_namespace_map().find(kAliasMetadataTypeName);
+    if (type_it != message.metadata.type_namespace_map().end()) {
+      for (const auto &[id, proposed] : type_it->second.entries()) {
+        auto *existing = FindEntry(*before, kAliasMetadataTypeName, id);
+        if (existing == nullptr || existing->version() != proposed.version()) {
+          continue;
+        }
+        if (existing->has_content() != proposed.has_content()) {
+          ++counters_["delete vs update tie"];
+        } else if (existing->fingerprint() != proposed.fingerprint()) {
+          ++counters_["concurrent update tie"];
+        }
+      }
+    }
+    for (const auto &[type, inner] : message.metadata.type_namespace_map()) {
+      for (const auto &[id, entry] : inner.entries()) {
+        seen_[absl::StrCat(type, "/", id, "/", entry.SerializeAsString())] = {
+            type, id, entry};
+      }
+    }
+    nodes_[n].knows.insert(message.knows.begin(), message.knows.end());
+    nodes_[n].unsynced = nodes_[n].unsynced && message.unsynced;
+    if (after->version_header().top_level_fingerprint() !=
+        before->version_header().top_level_fingerprint()) {
+      Broadcast(n);
+    }
+  }
+
+  // A pull whose reconcile fails part-way: some of the alias entries it would
+  // accept have reached the alias map, the metadata has none of them.
+  void PartialPull(int n, const Message &message) {
+    Activate(n);
+    auto before = MM().GetGlobalMetadata();
+    coordinator::GlobalMetadata ran;
+    auto type_it =
+        message.metadata.type_namespace_map().find(kAliasMetadataTypeName);
+    if (type_it != message.metadata.type_namespace_map().end()) {
+      for (const auto &[id, proposed] : type_it->second.entries()) {
+        auto *existing = FindEntry(*before, kAliasMetadataTypeName, id);
+        bool accepted = existing == nullptr ||
+                        proposed.version() > existing->version() ||
+                        (proposed.version() == existing->version() &&
+                         proposed.fingerprint() > existing->fingerprint());
+        if (accepted && rng_() % 2 == 0) {
+          (*(*ran.mutable_type_namespace_map())[kAliasMetadataTypeName]
+                .mutable_entries())[id] = proposed;
+        }
+      }
+    }
+    if (ran.type_namespace_map().empty()) {
+      return;
+    }
+    const auto code = Append(n, {.kind = Event::kPartialPull, .metadata = ran});
+    trace_.push_back(absl::StrCat("n", n, " partial pull from n", message.from,
+                                  " -> ", code));
+    EXPECT_NE(code, absl::StatusCode::kOk);
+    if (Entries(*MM().GetGlobalMetadata()) != Entries(*before)) {
+      Violation("T29", "a failed reconcile changed the metadata");
+    }
+    ++counters_["failed remote callback"];
+  }
+
+  void FullSync(int n, int from) {
+    Activate(from);
+    auto rdb = Save();
+    auto knows = nodes_[from].knows;
+    bool unsynced = nodes_[from].unsynced;
+    Activate(n);
+    const auto code = Append(n, {.kind = Event::kFullSync, .rdb = rdb});
+    trace_.push_back(
+        absl::StrCat("n", n, " full sync from n", from, " -> ", code));
+    ASSERT_EQ(code, absl::StatusCode::kOk);
+    nodes_[n].knows = std::move(knows);
+    nodes_[n].unsynced = unsynced;
+    if (!rdb.metadata.has_value()) {
+      ForgetAll(n);
+    }
+    ++counters_["full sync"];
+    Broadcast(n);
+  }
+
+  // Metadata holding only tombstones is not saved, so a
+  // node loaded from such an RDB has forgotten every drop: it is empty.
+  void ForgetAll(int n) {
+    nodes_[n].knows.clear();
+    nodes_[n].unsynced = true;
+    ++counters_["excused: all-tombstone RDB (known)"];
+  }
+
+  void SaveRdb(int n) {
+    Activate(n);
+    nodes_[n].saved =
+        Saved{Save(), nodes_[n].knows, nodes_[n].unsynced,
+              MM().GetGlobalMetadata()->version_header().top_level_version()};
+    trace_.push_back(absl::StrCat("n", n, " save"));
+  }
+
+  // Restarts node n from its saved RDB, or empty when `from_rdb` is false.
+  void Restart(int n, bool from_rdb) {
+    std::optional<Saved> saved;
+    if (from_rdb) {
+      if (!nodes_[n].saved.has_value()) {
+        return;
+      }
+      saved = nodes_[n].saved;
+      Activate(n);
+      if (MM().GetGlobalMetadata()->version_header().top_level_version() !=
+          saved->top_level_version) {
+        ++counters_["stale-RDB restart"];
+      }
+    }
+    nodes_[n].log.clear();
+    Fresh();
+    active_ = n;
+    if (saved.has_value()) {
+      const auto code = Append(n, {.kind = Event::kRestart, .rdb = saved->rdb});
+      ASSERT_EQ(code, absl::StatusCode::kOk);
+      nodes_[n].knows = saved->knows;
+      nodes_[n].unsynced = saved->unsynced;
+    }
+    if (!saved.has_value()) {
+      nodes_[n].knows.clear();
+      nodes_[n].unsynced = true;
+      ++counters_["restart-empty"];
+    } else if (!saved->rdb.metadata.has_value()) {
+      ForgetAll(n);
+    }
+    trace_.push_back(
+        absl::StrCat("n", n, " restart ", from_rdb ? "from rdb" : "empty"));
+  }
+
+  Cmd RandomCmd() {
+    static constexpr const char *kIndexes[] = {"i0", "i1"};
+    static constexpr const char *kAliases[] = {"a0", "a1", "a2"};
+    Cmd cmd{.kind = Cmd::kCreate};
+    int roll = rng_() % 100;
+    cmd.kind = roll < 22   ? Cmd::kCreate
+               : roll < 38 ? Cmd::kDrop
+               : roll < 64 ? Cmd::kAdd
+               : roll < 86 ? Cmd::kUpdate
+                           : Cmd::kDel;
+    if (cmd.kind == Cmd::kCreate || cmd.kind == Cmd::kDrop) {
+      cmd.name = kIndexes[rng_() % 2];
+      cmd.definition = rng_() % 2;
+    } else {
+      cmd.name = kAliases[rng_() % 3];
+      cmd.target = kIndexes[rng_() % 2];
+    }
+    return cmd;
+  }
+
+  Message TakeMessage() {
+    size_t pick = rng_() % queue_.size();
+    Message message = std::move(queue_[pick]);
+    queue_.erase(queue_.begin() + pick);
+    return message;
+  }
+
+  // Drops what is still in flight, then pulls every node's state into every
+  // other node until nothing changes.
+  void Quiesce() {
+    queue_.clear();
+    for (int round = 0; round < 10; ++round) {
+      std::vector<Message> snapshots;
+      std::vector<std::map<std::string, std::string>> before;
+      for (int n = 0; n < kNodes; ++n) {
+        Activate(n);
+        auto metadata = MM().GetGlobalMetadata();
+        before.push_back(Entries(*metadata));
+        snapshots.push_back(
+            {n, n, *metadata, nodes_[n].knows, nodes_[n].unsynced});
+      }
+      bool changed = false;
+      for (int n = 0; n < kNodes; ++n) {
+        for (int from = 0; from < kNodes; ++from) {
+          if (from != n) {
+            Pull(n, snapshots[from]);
+          }
+        }
+        changed |= Entries(*MM().GetGlobalMetadata()) != before[n];
+      }
+      if (!changed) {
+        return;
+      }
+    }
+    Violation("P1", "no quiescence after 10 full-sync rounds");
+  }
+
+  // ---- properties -----------------------------------------------------------
+
+  // P3-P6 against `view`, from the op log only.
+  void CheckOracle(const View &view) {
+    std::set<int> known;
+    for (const auto &node : nodes_) {
+      known.insert(node.knows.begin(), node.knows.end());
+    }
+    std::map<std::string, std::vector<const Op *>> by_key;
+    for (const auto &op : ops_) {
+      if (known.contains(op.id)) {  // applied writes no node holds are lost
+        by_key[op.key].push_back(&op);
+      }
+    }
+    auto before = [](const Op *a, const Op *b) {
+      return b->past.contains(a->id);
+    };
+    auto concurrent = [&](const Op *a, const Op *b) {
+      return a != b && !before(a, b) && !before(b, a);
+    };
+    auto maximal = [&](const std::vector<const Op *> &ops) {
+      std::vector<const Op *> result;
+      for (const auto *e : ops) {
+        if (absl::c_none_of(ops, [&](const Op *f) { return before(e, f); })) {
+          result.push_back(e);
+        }
+      }
+      return result;
+    };
+
+    // A create is killed by a drop after it. Byte-identical concurrent
+    // creates against the same history are one entry, so they die together.
+    std::map<int, int> group;
+    std::map<int, bool> killed;
+    for (const auto &key_ops : by_key) {
+      const std::string &key = key_ops.first;
+      const std::vector<const Op *> &ops = key_ops.second;
+      if (key[0] != 'i') {
+        continue;
+      }
+      std::map<int, int> depth;
+      std::function<int(const Op *)> dep = [&](const Op *e) {
+        if (!depth.contains(e->id)) {
+          int d = 0;
+          for (const auto *x : ops) {
+            if (before(x, e)) {
+              d = std::max(d, dep(x) + 1);
+            }
+          }
+          depth[e->id] = d;
+        }
+        return depth[e->id];
+      };
+      std::function<int(int)> find = [&](int x) {
+        return group[x] == x ? x : find(group[x]);
+      };
+      for (const auto *c : ops) {
+        if (c->kind == 'C') {
+          group[c->id] = c->id;
+        }
+      }
+      for (const auto *c1 : ops) {
+        for (const auto *c2 : ops) {
+          if (c1->kind == 'C' && c2->kind == 'C' && concurrent(c1, c2) &&
+              c1->val == c2->val && dep(c1) == dep(c2)) {
+            group[find(c1->id)] = find(c2->id);
+          }
+        }
+      }
+      std::set<int> dead;
+      for (const auto *c : ops) {
+        if (c->kind == 'C' && absl::c_any_of(ops, [&](const Op *d) {
+              return d->kind == 'D' && before(c, d);
+            })) {
+          dead.insert(find(c->id));
+        }
+      }
+      for (const auto *c : ops) {
+        if (c->kind == 'C') {
+          killed[c->id] = dead.contains(find(c->id));
+        }
+      }
+    }
+
+    for (const auto &key_ops : by_key) {
+      const std::string &key = key_ops.first;
+      const std::vector<const Op *> &ops = key_ops.second;
+      const std::string name = key.substr(2);
+      const auto top = maximal(ops);
+      std::set<std::string> allowed;
+      std::string current;
+      bool excusable_none = false;
+      if (key[0] == 'i') {
+        for (const auto *e : top) {
+          if (e->kind == 'C') {
+            allowed.insert(e->val);
+          }
+        }
+        if (allowed.empty() ||
+            absl::c_any_of(top, [](const Op *e) { return e->kind == 'D'; })) {
+          allowed.insert(kNone);
+        }
+        auto it = view.indexes.find(name);
+        current = it == view.indexes.end() ? kNone : it->second;
+      } else {
+        bool dead_writer = false;
+        bool deleted = false;
+        for (const auto *e : top) {
+          if (e->kind == 'X') {
+            deleted = true;
+            continue;
+          }
+          const auto &index_ops = by_key["i/" + e->val];
+          std::vector<const Op *> creates;
+          for (const auto *c : index_ops) {
+            if (c->kind == 'C' && before(c, e)) {
+              creates.push_back(c);
+            }
+          }
+          const auto incarnations = maximal(creates);
+          if (!incarnations.empty() &&
+              absl::c_all_of(incarnations,
+                             [&](const Op *c) { return killed[c->id]; })) {
+            dead_writer = true;
+            continue;
+          }
+          allowed.insert(e->val);
+          // Excusals for a None result:
+          if (!view.indexes.contains(e->val)) {
+            excusable_none = true;  // the target is gone in the end state
+          } else if (e->unsynced) {
+            ++counters_["excused: restart-empty writer (H1)"];
+            excusable_none = true;
+          } else if (absl::c_any_of(incarnations, [&](const Op *c) {
+                       return absl::c_any_of(index_ops, [&](const Op *x) {
+                         return concurrent(c, x) &&
+                                !(x->kind == 'C' &&
+                                  group[x->id] == group[c->id]);
+                       });
+                     })) {
+            // Made against an incarnation a concurrent write of the same
+            // index name may have replaced.
+            ++counters_["excused: concurrent incarnation"];
+            excusable_none = true;
+          }
+        }
+        if (allowed.empty() || deleted || dead_writer) {
+          allowed.insert(kNone);
+        }
+        auto it = view.aliases.find(name);
+        current = it == view.aliases.end() ? kNone : it->second;
+        if (current == kNone && excusable_none) {
+          allowed.insert(kNone);
+        }
+      }
+      if (allowed.contains(current)) {
+        continue;
+      }
+      std::set<char> kinds;
+      for (const auto *e : top) {
+        kinds.insert(e->kind);
+      }
+      std::string property = "P3";
+      if (current != kNone && kinds == std::set<char>{'X'}) {
+        property = "P4";
+      } else if (current != kNone && kinds == std::set<char>{'D'}) {
+        property = "P5";
+      } else {
+        for (const auto *o : ops) {
+          if (o->val == current && !absl::c_linear_search(top, o) &&
+              absl::c_any_of(top, [&](const Op *x) { return before(o, x); })) {
+            property = "P6";
+          }
+        }
+      }
+      std::string maximal_ops;
+      for (const auto *e : top) {
+        absl::StrAppend(&maximal_ops, " op", e->id, "(",
+                        std::string(1, e->kind), " ", e->val, " on n", e->node,
+                        ")");
+      }
+      Violation(property,
+                absl::StrCat(key, ": converged to ", current, ", allowed ",
+                             absl::StrJoin(allowed, ","), ", maximal writes",
+                             maximal_ops));
+    }
+  }
+
+  // P7: every entry the run produced, one reconcile each, in several orders.
+  void CheckOrderIndependence() {
+    std::vector<
+        std::tuple<std::string, std::string, coordinator::GlobalMetadataEntry>>
+        entries;
+    entries.reserve(seen_.size());
+    for (const auto &[key, entry] : seen_) {
+      entries.push_back(entry);
+    }
+    auto by_version = [](bool ascending) {
+      return [ascending](const auto &a, const auto &b) {
+        auto va = std::get<2>(a).version();
+        auto vb = std::get<2>(b).version();
+        return ascending ? va < vb : va > vb;
+      };
+    };
+    std::vector<decltype(entries)> orders(3, entries);
+    std::stable_sort(orders[0].begin(), orders[0].end(), by_version(true));
+    std::stable_sort(orders[1].begin(), orders[1].end(), by_version(false));
+    std::shuffle(orders[2].begin(), orders[2].end(), rng_);
+    std::optional<std::pair<View, std::map<std::string, std::string>>> first;
+    for (const auto &order : orders) {
+      Fresh();
+      for (const auto &[type, id, entry] : order) {
+        coordinator::GlobalMetadata proposed;
+        (*(*proposed.mutable_type_namespace_map())[type]
+              .mutable_entries())[id] = entry;
+        VMSDK_EXPECT_OK(MM().ReconcileMetadata(proposed, "p7"));
+      }
+      auto result =
+          std::make_pair(CurrentView(), Entries(*MM().GetGlobalMetadata()));
+      if (!first.has_value()) {
+        first = std::move(result);
+      } else if (result != *first) {
+        Violation(
+            "P7",
+            absl::StrCat("the end state depends on the delivery order: ",
+                         Describe(result.first), " vs ", Describe(first->first),
+                         DescribeDiff(first->second, result.second)));
+      }
+    }
+    Fresh();
+  }
+
+  void RunSeed(uint32_t seed, int steps) {
+    SCOPED_TRACE(absl::StrCat("seed ", seed));
+    rng_.seed(seed);
+    nodes_.assign(kNodes, Node{});
+    ops_.clear();
+    queue_.clear();
+    seen_.clear();
+    trace_.clear();
+    violations_ = 0;
+    Fresh();
+    for (int step = 0; step < steps && !HasFatalFailure(); ++step) {
+      int n = rng_() % kNodes;
+      int roll = rng_() % 100;
+      if (roll < 50) {
+        Command(n, RandomCmd());
+      } else if (roll < 80) {
+        if (!queue_.empty()) {
+          auto message = TakeMessage();
+          Pull(message.to, message);
+        }
+      } else if (roll < 84) {
+        if (!queue_.empty()) {
+          auto message = TakeMessage();
+          PartialPull(message.to, message);
+        }
+      } else if (roll < 87) {
+        SaveRdb(n);
+      } else if (roll < 90) {
+        Restart(n, /*from_rdb=*/true);
+      } else if (roll < 92) {
+        Restart(n, /*from_rdb=*/false);
+      } else {
+        FullSync(n, (n + 1 + rng_() % (kNodes - 1)) % kNodes);
+      }
+    }
+    Quiesce();
+
+    std::vector<View> views;
+    std::vector<std::map<std::string, std::string>> entries;
+    for (int n = 0; n < kNodes; ++n) {
+      Activate(n);
+      views.push_back(CurrentView());
+      auto metadata = MM().GetGlobalMetadata();
+      entries.push_back(Entries(*metadata));
+      for (const auto &[type, inner] : metadata->type_namespace_map()) {
+        for (const auto &[id, entry] : inner.entries()) {
+          seen_[absl::StrCat(type, "/", id, "/", entry.SerializeAsString())] = {
+              type, id, entry};
+        }
+      }
+      if (n > 0 && (views[n] != views[0] || entries[n] != entries[0])) {
+        Violation("P1",
+                  absl::StrCat("node ", n, " ", Describe(views[n]),
+                               " differs from node 0 ", Describe(views[0]),
+                               DescribeDiff(entries[0], entries[n])));
+      }
+    }
+    CheckOracle(views[0]);
+    CheckOrderIndependence();
+    if (violations_ > 0) {
+      std::cout << "seed " << seed << " trace:\n  "
+                << absl::StrJoin(trace_, "\n  ") << "\n";
+    }
+  }
+
+  static std::string Describe(const View &view) {
+    return absl::StrCat(
+        "{indexes ", absl::StrJoin(view.indexes, ",", absl::PairFormatter("=")),
+        " aliases ", absl::StrJoin(view.aliases, ",", absl::PairFormatter("=")),
+        " versions ",
+        absl::StrJoin(view.versions, ",", absl::PairFormatter("=")), "}");
+  }
+
+  static std::string DescribeDiff(const std::map<std::string, std::string> &a,
+                                  const std::map<std::string, std::string> &b) {
+    std::string diff;
+    auto describe = [](const std::map<std::string, std::string> &m,
+                       const std::string &key) -> std::string {
+      auto it = m.find(key);
+      if (it == m.end()) {
+        return "absent";
+      }
+      coordinator::GlobalMetadataEntry entry;
+      entry.ParseFromString(it->second);
+      return absl::StrCat("v", entry.version(), " fp", entry.fingerprint(),
+                          " enc", entry.encoding_version(), " min",
+                          entry.min_version(), " content",
+                          entry.content().value().size());
+    };
+    std::set<std::string> keys;
+    for (const auto *m : {&a, &b}) {
+      for (const auto &[key, value] : *m) {
+        keys.insert(key);
+      }
+    }
+    for (const auto &key : keys) {
+      if (describe(a, key) != describe(b, key) ||
+          (a.contains(key) && b.contains(key) && a.at(key) != b.at(key))) {
+        absl::StrAppend(&diff, "; ", key, ": ", describe(a, key), " vs ",
+                        describe(b, key));
+      }
+    }
+    return diff;
+  }
+
+  static uint32_t EnvOr(const char *name, uint32_t fallback) {
+    const char *value = std::getenv(name);
+    return value == nullptr ? fallback : std::strtoul(value, nullptr, 10);
+  }
+
+  std::mt19937 rng_;
+  std::vector<Node> nodes_;
+  int active_ = -1;
+  std::vector<Op> ops_;
+  std::vector<Message> queue_;
+  std::map<std::string, std::tuple<std::string, std::string,
+                                   coordinator::GlobalMetadataEntry>>
+      seen_;
+  std::vector<std::string> trace_;
+  std::map<std::string, int> counters_;
+  int violations_ = 0;
+};
+
+// Seeds: ALIAS_PROPERTY_SEED (first), ALIAS_PROPERTY_SEEDS (count) and
+// ALIAS_PROPERTY_STEPS override the defaults.
+TEST_F(AliasPropertyTest, ConvergesToTheOracle) {
+  const uint32_t first = EnvOr("ALIAS_PROPERTY_SEED", 20261218);
+  const uint32_t count = EnvOr("ALIAS_PROPERTY_SEEDS", 40);
+  const int steps = EnvOr("ALIAS_PROPERTY_STEPS", 120);
+  const bool verbose = std::getenv("TEST_VERBOSE") != nullptr;
+  if (verbose) {
+    std::cout << "alias property test: seeds " << first << ".."
+              << first + count - 1 << ", " << steps << " steps\n";
+  }
+  for (uint32_t seed = first; seed < first + count && !HasFatalFailure();
+       ++seed) {
+    RunSeed(seed, steps);
+  }
+  for (const char *conflict :
+       {"tombstone beats stale live", "concurrent update tie",
+        "delete vs update tie", "same-name recreate", "stale-RDB restart",
+        "dead alias resurrection attempt", "restart-empty",
+        "failed remote callback", "full sync"}) {
+    EXPECT_GT(counters_[conflict], 0) << "never exercised: " << conflict;
+  }
+  for (const auto &[name, value] : counters_) {
+    if (verbose) {
+      std::cout << "  " << name << ": " << value << "\n";
+    }
+  }
 }
 
-// After concurrent updates, FT.ALIASDEL removes the alias for good: dropping
-// the index it resolved to must not bring it back through a stale claim.
-TEST_F(AliasConvergenceTest, DeleteAfterConcurrentUpdatesLeavesNoClaim) {
-  auto start = [&](History &history) {
-    CreateIndex("idx");
-    CreateIndex("idx2");
-    CreateIndex("idx3");
-    VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
-    Record(history);
-  };
-  History node_a;
-  start(node_a);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx2"));
-  Record(node_a);
-  ResetNode();
-  History node_b;
-  start(node_b);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx3"));
-  Record(node_b);
-  History merged = node_a;
-  Merge(merged, node_b);
+// A reconcile whose callback fails after other alias callbacks ran leaves
+// the alias map equal to the unchanged metadata, with no alias the metadata
+// does not hold; the next pull applies it.
+TEST_F(AliasPropertyTest, PartialReconcileIsRepairedByTheNextPull) {
+  VMSDK_EXPECT_OK(SM().CreateIndexSchema(&fake_ctx_, Definition("idx", 0)));
+  VMSDK_EXPECT_OK(SM().CreateIndexSchema(&fake_ctx_, Definition("idx2", 0)));
+  for (const char *alias : {"p0", "p1", "p2"}) {
+    VMSDK_EXPECT_OK(SM().AddAlias(kDbNum, alias, "idx"));
+  }
+  const auto before_writes = *MM().GetGlobalMetadata();
+  VMSDK_EXPECT_OK(SM().RemoveAlias(kDbNum, "p0"));
+  VMSDK_EXPECT_OK(SM().UpdateAlias(kDbNum, "p1", "idx2"));
+  VMSDK_EXPECT_OK(SM().AddAlias(kDbNum, "p3", "idx"));
+  const auto after_writes = *MM().GetGlobalMetadata();
+  const std::set<std::string> written = {
+      coordinator::ObjName(kDbNum, "p0").Encode(),
+      coordinator::ObjName(kDbNum, "p1").Encode(),
+      coordinator::ObjName(kDbNum, "p3").Encode()};
+
+  // A poison id the reconcile visits after the delete, the move and the new
+  // alias, so their callbacks run before the failing one.
+  coordinator::GlobalMetadata poisoned;
+  bool writes_run_first = false;
+  for (int attempt = 0; attempt < 256 && !writes_run_first; ++attempt) {
+    poisoned = after_writes;
+    const auto poison =
+        Poison(kAliasMetadataTypeName, absl::StrCat("x", attempt));
+    const auto &[poison_id, poison_entry] = *poison.type_namespace_map()
+                                                 .at(kAliasMetadataTypeName)
+                                                 .entries()
+                                                 .begin();
+    auto &entries =
+        *(*poisoned.mutable_type_namespace_map())[kAliasMetadataTypeName]
+             .mutable_entries();
+    entries[poison_id] = poison_entry;
+    int written_before_poison = 0;
+    for (const auto &[id, entry] : entries) {
+      if (id == poison_id) {
+        break;
+      }
+      written_before_poison += written.contains(id);
+    }
+    writes_run_first = written_before_poison == 3;
+  }
+  ASSERT_TRUE(writes_run_first);
 
   ResetNode();
-  ReconcileLatest(merged);
-  History after;
-  Record(after);
-  auto owner = SchemaManager::Instance().GetAllAliases(kDbNum);
-  ASSERT_EQ(owner.size(), 1);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveAlias(kDbNum, "p1"));
-  VMSDK_EXPECT_OK(
-      SchemaManager::Instance().RemoveIndexSchema(kDbNum, owner[0].second));
-  Record(after);
+  VMSDK_EXPECT_OK(MM().ReconcileMetadata(before_writes, "peer"));
+  const LiveAliases unchanged = {{"p0", "idx"}, {"p1", "idx"}, {"p2", "idx"}};
+  ASSERT_EQ(SM().GetAllAliases(kDbNum), unchanged);
+  const auto entries_before = Entries(*MM().GetGlobalMetadata());
 
-  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
-  ExpectPeersConverge(after, {});
-}
+  EXPECT_FALSE(MM().ReconcileMetadata(poisoned, "peer").ok());
+  EXPECT_EQ(Entries(*MM().GetGlobalMetadata()), entries_before);
+  EXPECT_EQ(SM().GetAllAliases(kDbNum), unchanged);
+  // No ghost of p3, whose callback ran before the failure.
+  EXPECT_EQ(SM().RemoveAlias(kDbNum, "p3").code(), absl::StatusCode::kNotFound);
 
-// After concurrent updates, dropping the index the alias resolved to deletes
-// the alias everywhere instead of handing it to the losing claim.
-TEST_F(AliasConvergenceTest, DropWinnerAfterConcurrentUpdatesDeletesAlias) {
-  auto start = [&](History &history) {
-    CreateIndex("idx");
-    CreateIndex("idx2");
-    CreateIndex("idx3");
-    VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
-    Record(history);
-  };
-  History node_a;
-  start(node_a);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx2"));
-  Record(node_a);
-
-  ResetNode();
-  History node_b;
-  start(node_b);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx3"));
-  Record(node_b);
-  History merged = node_a;
-  Merge(merged, node_b);
-
-  ResetNode();
-  ReconcileLatest(merged);
-  History after;
-  Record(after);
-  auto owner = SchemaManager::Instance().GetAllAliases(kDbNum);
-  ASSERT_EQ(owner.size(), 1);
-  VMSDK_EXPECT_OK(
-      SchemaManager::Instance().RemoveIndexSchema(kDbNum, owner[0].second));
-  Record(after);
-
-  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
-  ExpectPeersConverge(after, {});
-}
-
-// The winner is dropped from a node that never saw the losing claim. A peer
-// that holds both deletes the alias and strips the losing claim, so every
-// peer ends without the alias.
-TEST_F(AliasConvergenceTest, DropWinnerFromNodeMissingLoserDeletesAlias) {
-  auto start = [&](History &history) {
-    CreateIndex("idx");
-    CreateIndex("idx2");
-    CreateIndex("idx3");
-    VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
-    Record(history);
-  };
-  History node_a;
-  start(node_a);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx2"));
-  Record(node_a);
-
-  ResetNode();
-  History node_b;
-  start(node_b);
-  // Equal epochs: idx3 wins on name.
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx3"));
-  Record(node_b);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(kDbNum, "idx3"));
-  Record(node_b);
-  History merged = node_a;
-  Merge(merged, node_b);
-
-  // A peer that saw both claims before the tombstone.
-  History before_drop = merged;
-  before_drop[coordinator::ObjName(kDbNum, "idx3").Encode()].pop_back();
-  ResetNode();
-  ReconcileLatest(before_drop);
-  ReconcileLatest(merged);
-  EXPECT_TRUE(SchemaManager::Instance().GetAllAliases(kDbNum).empty());
-  kMockValkeyModule->RunPendingOneShots();
-  Record(merged);
-  ExpectPeersConverge(merged, {});
-}
-
-// Dropping the index an alias was moved to removes the alias on every peer;
-// the old owner's earlier claim must not resurface.
-TEST_F(AliasConvergenceTest, DropIndexAfterUpdateConverges) {
-  History history;
-  CreateIndex("idx");
-  CreateIndex("idx2");
-  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "pad", "idx"));
-  VMSDK_EXPECT_OK(SchemaManager::Instance().AddAlias(kDbNum, "p1", "idx"));
-  Record(history);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().UpdateAlias(kDbNum, "p1", "idx2"));
-  Record(history);
-  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(kDbNum, "idx2"));
-  Record(history);
-
-  AliasMap expected = {{"pad", "idx"}};
-  EXPECT_EQ(SchemaManager::Instance().GetAllAliases(kDbNum), expected);
-  ExpectPeersConverge(history, expected);
+  VMSDK_EXPECT_OK(MM().ReconcileMetadata(after_writes, "peer"));
+  EXPECT_EQ(SM().GetAllAliases(kDbNum),
+            (LiveAliases{{"p1", "idx2"}, {"p2", "idx"}, {"p3", "idx"}}));
+  EXPECT_EQ(Entries(*MM().GetGlobalMetadata()), Entries(after_writes));
 }
 
 }  // namespace

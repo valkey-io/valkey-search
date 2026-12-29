@@ -587,6 +587,32 @@ TEST_F(SchemaManagerTest, Db0NameWithDbTagRaisesHeaderMinVersion) {
             kRelease11.ToInt());
 }
 
+// FT.DROPINDEX recomputes the header floor like any delete: dropping the
+// only index that raised it lowers it again.
+TEST_F(SchemaManagerTest, DropIndexLowersHeaderMinVersion) {
+  coordinator::MetadataManager::InitInstance(std::move(test_metadata_manager_));
+  SchemaManager::InitInstance(std::make_unique<TestableSchemaManager>(
+      &fake_ctx_, []() {}, nullptr, /*coordinator_enabled=*/true));
+  auto header_floor = [] {
+    return coordinator::MetadataManager::Instance()
+        .GetGlobalMetadata()
+        ->version_header()
+        .top_level_min_version();
+  };
+
+  auto tagged = test_index_schema_proto_;
+  tagged.set_name("{1}idx");
+  VMSDK_EXPECT_OK(
+      SchemaManager::Instance().CreateIndexSchema(&fake_ctx_, tagged).status());
+  VMSDK_EXPECT_OK(SchemaManager::Instance()
+                      .CreateIndexSchema(&fake_ctx_, test_index_schema_proto_)
+                      .status());
+  EXPECT_EQ(header_floor(), kRelease11.ToInt());
+
+  VMSDK_EXPECT_OK(SchemaManager::Instance().RemoveIndexSchema(0, "{1}idx"));
+  EXPECT_EQ(header_floor(), kRelease10.ToInt());
+}
+
 TEST_F(SchemaManagerTest,
        TestOnLoadingEndedRestoresFingerprintVersionForNonZeroDb) {
   constexpr uint32_t kDbNum = 5;
@@ -821,13 +847,13 @@ TEST_F(SchemaManagerTest, GetMinVersionReflectsAliases) {
                       .status());
   auto min_version_before = SchemaManager::Instance().GetMinVersion();
   VMSDK_EXPECT_OK(min_version_before);
-  EXPECT_NE(*min_version_before, kRelease13);
+  EXPECT_NE(*min_version_before, kRelease14);
 
   VMSDK_EXPECT_OK(
       SchemaManager::Instance().AddAlias(db_num_, "idx_alias", index_name_));
   auto min_version_after = SchemaManager::Instance().GetMinVersion();
   VMSDK_EXPECT_OK(min_version_after);
-  EXPECT_EQ(*min_version_after, kRelease13);
+  EXPECT_EQ(*min_version_after, kRelease14);
 }
 
 TEST_F(SchemaManagerTest, ReplicaRejectsEntryWhoseIdDoesNotMatchItsSchema) {
@@ -1009,6 +1035,10 @@ TEST_F(SchemaManagerTest, ValidateMetadataAcceptsValidSchemas) {
   hash_tagged.set_subscribed_key_prefixes(0, "{tag}a:");
   hash_tagged.set_subscribed_key_prefixes(1, "b:{tag}");
   VMSDK_EXPECT_OK(Validate(hash_tagged));
+  // Its aliases carry its hashtag, as FT.ALIASADD requires.
+  hash_tagged.add_aliases("{tag}a1");
+  hash_tagged.add_aliases("a2{tag}");
+  VMSDK_EXPECT_OK(Validate(hash_tagged));
 
   // Empty means every key.
   auto no_prefixes = ValidSchema();
@@ -1122,6 +1152,20 @@ INSTANTIATE_TEST_SUITE_P(
          [](auto &s) { s.clear_min_stem_size(); }},
         {"query_timeout_out_of_range", "IndexSchema.query_timeout_ms",
          [](auto &s) { s.set_query_timeout_ms(0); }},
+        {"saved_alias_empty", "IndexSchema.aliases",
+         [](auto &s) { s.add_aliases(""); }},
+        {"saved_alias_duplicate", "IndexSchema.aliases",
+         [](auto &s) {
+           s.add_aliases("secret");
+           s.add_aliases("secret");
+         }},
+        {"saved_alias_without_index_hash_tag", "IndexSchema.aliases",
+         [](auto &s) {
+           s.set_name("{tag}secret");
+           s.clear_subscribed_key_prefixes();
+           s.add_aliases("{tag}secret1");
+           s.add_aliases("secret2");
+         }},
         {"index_type_not_set", "Index.index_type",
          [](auto &s) { s.mutable_attributes(0)->clear_index(); }},
         {"index_name_too_long", "IndexSchema.name",
@@ -1236,6 +1280,46 @@ TEST_F(SchemaManagerTest, ValidateMetadataChecksIdAgainstContents) {
   EXPECT_EQ(code("{3}idx", not_a_schema), absl::StatusCode::kInvalidArgument);
 }
 
+TEST_F(SchemaManagerTest, ValidateAliasMetadataChecksEntry) {
+  ScopedMaxNameLength limit;
+  auto pack = [](absl::string_view index_name) {
+    data_model::AliasEntry entry;
+    entry.set_index_name(std::string(index_name));
+    google::protobuf::Any any;
+    any.PackFrom(entry);
+    return any;
+  };
+  auto validate = [](absl::string_view alias,
+                     const google::protobuf::Any &any) {
+    return SchemaManager::ValidateAliasMetadata(
+        coordinator::ObjName(3, alias).Encode(), any);
+  };
+  auto expect_invalid = [](const absl::Status &status,
+                           absl::string_view field) {
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), testing::HasSubstr(field));
+    EXPECT_THAT(status.message(), testing::Not(testing::HasSubstr("secret")));
+  };
+
+  VMSDK_EXPECT_OK(validate("secret", pack("idx")));
+  VMSDK_EXPECT_OK(validate("{tag}secret", pack("{tag}idx")));
+  VMSDK_EXPECT_OK(
+      validate("secret", pack(std::string(kTestMaxNameLength, 'n'))));
+
+  google::protobuf::Any not_an_alias;
+  not_an_alias.PackFrom(coordinator::GlobalMetadataVersionHeader());
+  expect_invalid(validate("secret", not_an_alias), "Invalid AliasEntry: ");
+  expect_invalid(validate("secret", pack("")), "AliasEntry.index_name");
+  expect_invalid(
+      validate("secret", pack(std::string(kTestMaxNameLength + 1, 's'))),
+      "AliasEntry.index_name");
+  // The alias, named by the entry id, lacks the index's hashtag.
+  expect_invalid(validate("secret", pack("{tag}secret")),
+                 "AliasEntry.index_name");
+  expect_invalid(validate("{other}secret", pack("{tag}secret")),
+                 "AliasEntry.index_name");
+}
+
 // A fixture, so that setting the config has a module to talk to.
 TEST_F(SchemaManagerTest, SkipConfigBypassesValidation) {
   SetDebugMode(true);  // To set a dev config.
@@ -1245,17 +1329,36 @@ TEST_F(SchemaManagerTest, SkipConfigBypassesValidation) {
   google::protobuf::Any not_a_schema;
   not_a_schema.PackFrom(coordinator::GlobalMetadataVersionHeader());
 
+  auto pack_alias = [](absl::string_view index_name) {
+    data_model::AliasEntry entry;
+    entry.set_index_name(std::string(index_name));
+    google::protobuf::Any any;
+    any.PackFrom(entry);
+    return any;
+  };
+  // The alias lacks the index's hashtag.
+  const auto invalid_alias = pack_alias("{tag}idx");
+
   VMSDK_EXPECT_OK(skip.SetValue(true));
   VMSDK_EXPECT_OK(Validate(invalid));
   VMSDK_EXPECT_OK(SchemaManager::ValidateIndexSchema(invalid));
+  VMSDK_EXPECT_OK(SchemaManager::ValidateAliasMetadata("alias", invalid_alias));
   // The bypass covers the contents, not the unpacking or the entry id.
   EXPECT_EQ(SchemaManager::ValidateMetadata("other", not_a_schema).code(),
             absl::StatusCode::kInvalidArgument);
   EXPECT_EQ(SchemaManager::ValidateMetadata("other", Pack(invalid)).code(),
             absl::StatusCode::kInvalidArgument);
+  // Nor an alias entry's unpacking or missing index name.
+  EXPECT_EQ(SchemaManager::ValidateAliasMetadata("alias", not_a_schema).code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      SchemaManager::ValidateAliasMetadata("alias", pack_alias("")).code(),
+      absl::StatusCode::kInvalidArgument);
   VMSDK_EXPECT_OK(skip.SetValue(false));
   SetDebugMode(false);
   EXPECT_EQ(Validate(invalid).code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(SchemaManager::ValidateAliasMetadata("alias", invalid_alias).code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 TEST_F(SchemaManagerTest,

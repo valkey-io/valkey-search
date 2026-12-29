@@ -22,6 +22,10 @@ FT.SEARCH
 FT.AGGREGATE
 FT.HYBRID
 FT.CURSOR
+FT.ALIASADD
+FT.ALIASDEL
+FT.ALIASUPDATE
+FT.ALIASLIST
 ```
 
 For a detailed description of the supported commands and configuration options, see the [Command Reference](https://valkey.io/commands/#search).

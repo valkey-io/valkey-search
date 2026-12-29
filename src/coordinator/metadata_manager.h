@@ -10,10 +10,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -59,6 +63,8 @@ using ValidateCallback = absl::AnyInvocable<absl::Status(
     absl::string_view encoded_id, const google::protobuf::Any &metadata)>;
 using MinVersionCallback = std::function<absl::StatusOr<vmsdk::ValkeyVersion>(
     const google::protobuf::Any &metadata)>;
+using RebuildCallback =
+    absl::AnyInvocable<void(const GlobalMetadataEntryMap &entries)>;
 using AuxSaveCallback = void (*)(ValkeyModuleIO *rdb, int when);
 using AuxLoadCallback = int (*)(ValkeyModuleIO *rdb, int encver, int when);
 static constexpr int kEncodingVersion = 0;
@@ -77,7 +83,19 @@ class MetadataManager {
       const google::protobuf::Map<std::string, GlobalMetadataEntryMap>
           &type_namespace_map);
 
-  absl::StatusOr<vmsdk::ValkeyVersion> ComputeMinVersion() const;
+  // The floor of the stored metadata or, with `replacement`, of the metadata
+  // once entry `id` of `type_name` is replaced by it.
+  absl::StatusOr<vmsdk::ValkeyVersion> ComputeMinVersion(
+      absl::string_view type_name = {}, absl::string_view id = {},
+      const GlobalMetadataEntry *replacement = nullptr) const;
+
+  // ComputeMinVersion for a write whose update callbacks have run. On failure
+  // the write stores nothing, and the rebuild callbacks put each type's state
+  // back to the stored entries; a type without one (the index type) keeps
+  // what its update callback did.
+  absl::StatusOr<vmsdk::ValkeyVersion> FloorAfterCallbacks(
+      absl::string_view type_name, absl::string_view id,
+      const GlobalMetadataEntry &new_entry);
 
   absl::Status TriggerCallbacks(absl::string_view type_name,
                                 const ObjName &obj_name,
@@ -86,6 +104,12 @@ class MetadataManager {
   absl::StatusOr<google::protobuf::Any> GetEntryContent(
       absl::string_view type_name, const ObjName &obj_name);
 
+  absl::StatusOr<IndexFingerprintVersion> GetEntryFingerprintVersion(
+      absl::string_view type_name, const ObjName &obj_name) const;
+
+  // CreateEntry and DeleteEntry run the type's update callback before the
+  // metadata floor is computed. If that fails, CreateEntry fails (see
+  // FloorAfterCallbacks) and DeleteEntry keeps the current floor.
   absl::StatusOr<IndexFingerprintVersion> CreateEntry(
       absl::string_view type_name, const ObjName &obj_name,
       std::unique_ptr<google::protobuf::Any> contents);
@@ -118,12 +142,28 @@ class MetadataManager {
   // is called on metadata received from outside the module (FT.INTERNAL_UPDATE,
   // RDB load and metadata fetched from peers) before that metadata is used.
   // * encoding_version should only be set in unit tests.
-  void RegisterType(absl::string_view type_name,
-                    FingerprintCallback fingerprint_callback,
-                    MetadataUpdateCallback callback,
-                    MinVersionCallback min_version_callback,
-                    ValidateCallback validate_callback,
-                    vmsdk::ValkeyVersion encoding_version = kModuleVersion);
+  // * version_above_top_level makes CreateEntry give new entries of this type
+  // max(entry version + 1, top_level_version + 1), so a write on a node whose
+  // top_level_version is ahead wins over a delete made on a lagging node.
+  // * rebuild_callback, if set, rebuilds the type's state from its entries
+  // (empty if it has none). It is called when loading ends, as metadata
+  // loaded without callbacks has not reached that state, and after a
+  // reconcile that failed once callbacks had run.
+  // * floor_raising_entries_present, if set, says whether this node holds
+  // entries of the type that raise the metadata floor. While one does,
+  // HandleBroadcastedMetadata keeps hearing from peers below the floor (see
+  // there).
+  // * min_version_ignores_content says that min_version_callback returns the
+  // same for every entry of the type, so ComputeMinVersion calls it once.
+  void RegisterType(
+      absl::string_view type_name, FingerprintCallback fingerprint_callback,
+      MetadataUpdateCallback callback, MinVersionCallback min_version_callback,
+      ValidateCallback validate_callback,
+      vmsdk::ValkeyVersion encoding_version = kModuleVersion,
+      bool version_above_top_level = false,
+      RebuildCallback rebuild_callback = nullptr,
+      std::function<bool()> floor_raising_entries_present = nullptr,
+      bool min_version_ignores_content = false);
 
   void BroadcastMetadata(ValkeyModuleCtx *ctx);
 
@@ -179,7 +219,18 @@ class MetadataManager {
     MetadataUpdateCallback update_callback;
     MinVersionCallback min_version_callback;
     ValidateCallback validate_callback;
+    bool version_above_top_level;
+    RebuildCallback rebuild_callback;
+    std::function<bool()> floor_raising_entries_present;
+    bool min_version_ignores_content;
   };
+  void RunRebuildCallbacks();
+  // The floor of the entries of the types reporting floor-raising entries,
+  // or nullopt if none does. It is the metadata floor as long as no type
+  // needs more than a floor-raising one; it skips the other types, whose
+  // floor can be costly to compute (the index type's spans all schemas).
+  absl::StatusOr<std::optional<vmsdk::ValkeyVersion>> FloorOfFloorRaisingTypes()
+      const;
   absl::StatusOr<uint64_t> ComputeFingerprint(
       absl::string_view type_name, const google::protobuf::Any &contents,
       absl::flat_hash_map<std::string, RegisteredType> &registered_types);
@@ -198,6 +249,14 @@ class MetadataManager {
   vmsdk::MainThreadAccessGuard<GlobalMetadata> staged_metadata_;
   vmsdk::MainThreadAccessGuard<bool> staging_metadata_due_to_repl_load_ = false;
   vmsdk::MainThreadAccessGuard<bool> is_loading_ = false;
+  // Peers below this node's floor already warned about, and for each the
+  // (top_level_version, top_level_fingerprint) last pulled from it. A peer
+  // is dropped from both once it reports a version at the floor.
+  vmsdk::MainThreadAccessGuard<absl::flat_hash_set<std::string>>
+      warned_old_peers_;
+  vmsdk::MainThreadAccessGuard<
+      absl::flat_hash_map<std::string, std::pair<uint32_t, uint64_t>>>
+      old_peer_pulled_;
   vmsdk::MainThreadAccessGuard<absl::flat_hash_map<std::string, RegisteredType>>
       registered_types_;
   coordinator::ClientPool &client_pool_;

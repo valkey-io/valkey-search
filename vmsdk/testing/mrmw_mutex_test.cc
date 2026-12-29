@@ -11,8 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <thread>
-#include <vector>
 
 #include "absl/random/random.h"
 #include "absl/synchronization/blocking_counter.h"
@@ -277,38 +277,47 @@ TEST_F(MRMWMutexTest, VerifyMayProlong) {
   thread_pool.JoinWorkers();
 }
 
-// Overlapping readers that each call SetMayProlong() after admission must not
-// keep a waiting writer out once the read quota is spent.
-TEST_F(MRMWMutexTest, OverlappingMayProlongReadersReleaseWriter) {
+// A reader that calls SetMayProlong() after the quota is spent, with a writer
+// waiting, must not let later readers in ahead of that writer.
+TEST_F(MRMWMutexTest, LateMayProlongDoesNotStarveWriter) {
   MRMWMutexOptions options;
   options.read_quota_duration = absl::Milliseconds(10);
   options.read_switch_grace_period = absl::Milliseconds(1);
   options.write_quota_duration = absl::Milliseconds(1);
   options.write_switch_grace_period = absl::Microseconds(200);
   TimeSlicedMRMWMutex mrmw_mutex(options);
-  std::atomic<bool> stop{false};
-  std::vector<std::thread> readers;
-  for (int i = 0; i < 8; ++i) {
-    readers.emplace_back([&] {
-      while (!stop) {
-        ReaderMutexLock lock(&mrmw_mutex);
-        lock.SetMayProlong();
-        absl::SleepFor(absl::Milliseconds(2));
-      }
-    });
-  }
-  absl::Notification write_granted;
+
+  auto first_reader = std::make_unique<ReaderMutexLock>(&mrmw_mutex);
+  first_reader->SetMayProlong();
+  std::atomic<bool> writer_ran{false};
   std::thread writer([&] {
-    absl::SleepFor(absl::Milliseconds(50));
     WriterMutexLock lock(&mrmw_mutex);
-    write_granted.Notify();
+    writer_ran = true;
   });
-  EXPECT_TRUE(write_granted.WaitForNotificationWithTimeout(absl::Seconds(5)));
-  stop = true;
-  for (auto& reader : readers) {
-    reader.join();
+  while (!mrmw_mutex.InWritePhase()) {
+    absl::SleepFor(absl::Milliseconds(1));
   }
+  absl::SleepFor(2 * options.read_quota_duration);
+
+  // Admitted past the quota because the first reader still holds the lock.
+  auto second_reader = std::make_unique<ReaderMutexLock>(&mrmw_mutex);
+  second_reader->SetMayProlong();
+  first_reader.reset();
+
+  std::atomic<bool> writer_ran_first{false};
+  absl::Notification third_reader_admitted;
+  std::thread third_reader([&] {
+    ReaderMutexLock lock(&mrmw_mutex);
+    writer_ran_first = writer_ran.load();
+    third_reader_admitted.Notify();
+  });
+  // The third reader must stay parked, so this wait is expected to time out.
+  EXPECT_FALSE(third_reader_admitted.WaitForNotificationWithTimeout(
+      absl::Milliseconds(500)));
+  second_reader.reset();
   writer.join();
+  third_reader.join();
+  EXPECT_TRUE(writer_ran_first);
 }
 
 TEST_F(MRMWMutexTest, InWritePhase) {

@@ -281,7 +281,7 @@ static auto scoring_disabled = config::BooleanBuilder(kScoringDisabled, false)
 
 /// Number the text fields of an index built from its definition (FT.CREATE,
 /// the cluster, AOF) in alias order, the order RDB load uses. Read when the
-/// index is built. Off keeps the written order.
+/// index is built. When the setting is off, the written order is kept.
 constexpr absl::string_view kTextFieldsInAliasOrder{
     "text-fields-in-alias-order"};
 static auto text_fields_in_alias_order =

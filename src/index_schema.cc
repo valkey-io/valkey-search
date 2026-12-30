@@ -319,7 +319,9 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
       vmsdk::DestructByMainThread<IndexSchema>{});
   VMSDK_RETURN_IF_ERROR(res->Init(ctx));
   if (!skip_attributes) {
-    // Off: the loop below builds text indexes in the written order.
+    // With search.text-fields-in-alias-order off (the default), text_indexes
+    // stays empty and the loop below builds each text index in the written
+    // order.
     absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>>
         text_indexes;
     if (options::GetTextFieldsInAliasOrder().GetValue()) {

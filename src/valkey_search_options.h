@@ -68,6 +68,9 @@ const config::Boolean& GetHNSWValidationEnable();
 /// Return a mutable reference for testing
 config::Boolean& GetHNSWValidationEnableMutable();
 
+/// Return the configuration entry for numbering text fields in alias order
+const config::Boolean& GetTextFieldsInAliasOrder();
+
 /// Reset the state of the options (mainly needed for testing)
 absl::Status Reset();
 

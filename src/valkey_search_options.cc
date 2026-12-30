@@ -162,6 +162,16 @@ static auto hnsw_validation_enable =
         .Dev()
         .Build();
 
+/// Number the text fields of an index built from its definition (FT.CREATE,
+/// the cluster, AOF) in alias order, the order RDB load uses. Read when the
+/// index is built. Off keeps the written order.
+constexpr absl::string_view kTextFieldsInAliasOrder{
+    "text-fields-in-alias-order"};
+static auto text_fields_in_alias_order =
+    config::BooleanBuilder(kTextFieldsInAliasOrder, false)
+        .Dev()  // can only be set in debug mode
+        .Build();
+
 // Register an enumerator for the log level
 static const std::vector<std::string_view> kLogLevelNames = {
     VALKEYMODULE_LOGLEVEL_WARNING,
@@ -607,6 +617,10 @@ const config::Boolean& GetHNSWValidationEnable() {
 
 config::Boolean& GetHNSWValidationEnableMutable() {
   return dynamic_cast<config::Boolean&>(*hnsw_validation_enable);
+}
+
+const config::Boolean& GetTextFieldsInAliasOrder() {
+  return dynamic_cast<const config::Boolean&>(*text_fields_in_alias_order);
 }
 
 absl::Status Reset() {

@@ -25,6 +25,9 @@
 namespace valkey_search {
 
 static constexpr uint32_t kDefaultMinStemSize = 4;
+constexpr int kMinTimeoutMs{1};
+constexpr int kMaxTimeoutMs{60000};
+constexpr size_t kMaxTextFieldsCount{64};
 
 struct FTCreateTagParameters {
   absl::string_view separator{","};
@@ -76,15 +79,16 @@ namespace options {
 /// Return the maximum number of prefixes allowed per index.
 vmsdk::config::Number& GetMaxPrefixes();
 
-/// Return the maximum length of a tag field.
-vmsdk::config::Number& GetMaxTagFieldLen();
-
-/// Return the maximum length of a numeric field.
-vmsdk::config::Number& GetMaxNumericFieldLen();
+/// Return the maximum length of an index name, an attribute identifier or an
+/// attribute alias.
+vmsdk::config::Number& GetMaxNameLength();
 
 /// Return the maximum number of attributes allowed per index.
 vmsdk::config::Number& GetMaxAttributes();
 vmsdk::config::Number& GetMaxVectorAttributes();
+/// Return the attribute limit in force: max-vector-attributes if it was set,
+/// else max-attributes.
+int64_t GetEffectiveMaxAttributes();
 
 /// Return the maximum number of dimensions allowed for vector indices.
 vmsdk::config::Number& GetMaxDimensions();
@@ -121,6 +125,18 @@ struct FlatParameters : public FTCreateVectorParameters {
   absl::Status Verify() const;
   std::unique_ptr<data_model::VectorIndex> ToProto() const;
 };
+
+// Checks shared by FT.CREATE and the validation of index schemas received from
+// outside the module. Their messages never include the value checked.
+//
+// A PREFIX carries the hash tag of a hash-tagged index name, and no hash tag
+// otherwise.
+absl::Status VerifyPrefixHashTag(
+    absl::string_view prefix, std::optional<absl::string_view> index_hash_tag);
+absl::Status VerifyPunctuation(absl::string_view punctuation);
+// Checks name against max-name-length. kind names what it is, e.g. "An index
+// name"; the error does not include the name itself.
+absl::Status VerifyNameLength(absl::string_view name, absl::string_view kind);
 
 absl::StatusOr<data_model::IndexSchema> ParseFTCreateArgs(
     ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);

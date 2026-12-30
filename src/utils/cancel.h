@@ -9,7 +9,9 @@
 #define VALKEYSEARCH_SRC_UTILS_CANCEL_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <stop_token>
 
 #include "absl/base/attributes.h"
@@ -51,6 +53,18 @@ class Token {
   }
 
   void Cancel() { stop_.request_stop(); }
+
+  // Like IsCancelled(), but checks the deadline and the other sources on this
+  // call. For checkpoints reached once, such as a fan-out round completing,
+  // where polling would not reach the check.
+  bool IsCancelledNow() {
+    polls_ = 0;
+    return CheckSources();
+  }
+
+  // Milliseconds left before the deadline, 0 once it has passed; nullopt for a
+  // token without one.
+  std::optional<uint64_t> RemainingMs() const;
 
  private:
   friend Token Make(long long timeout_ms, grpc::CallbackServerContext *context);

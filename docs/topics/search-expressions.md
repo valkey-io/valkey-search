@@ -58,7 +58,7 @@ The syntax of expressions generally follows the "C" language syntax and operator
 
 ```
 
-This grammar applies with `search.emulate-release` 1.3.0 or later. Below 1.3.0 (the default for `FT.AGGREGATE`), `^` has the same precedence as `*` and `/` and is left-associative, and `&&` has the same precedence as `||`, so `@a || @b && @c` is `(@a || @b) && @c`. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+This grammar applies with `search.emulate-release` 1.3.0 or later. Below 1.3.0 (the default for `FT.AGGREGATE`), `^` has the same precedence as `*` and `/` and is left-associative, and `&&` has the same precedence as `||`, so `@a || @b && @c` is `(@a || @b) && @c`. See [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md).
 
 # Primary Values
 

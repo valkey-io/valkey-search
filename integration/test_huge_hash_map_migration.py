@@ -44,7 +44,7 @@ def _advisory_migration(client: Valkey, value: str) -> None:
 
 
 def _create_and_ingest(client: Valkey, algorithm: str,
-                       key_type: KeyDataType) -> Index:
+                       key_type: KeyDataType, num_keys: int = NUM_KEYS) -> Index:
     index = Index(
         "idx",
         [Vector("vec", DIM, type=algorithm, distance="L2")],
@@ -53,7 +53,7 @@ def _create_and_ingest(client: Valkey, algorithm: str,
     )
     index.create(client)
     pipe = client.pipeline(transaction=False)
-    for i in range(NUM_KEYS):
+    for i in range(num_keys):
         vec = [float(i)] * DIM
         if key_type == KeyDataType.HASH:
             pipe.hset(f"doc:{i}", mapping={"vec": float_to_bytes(vec)})
@@ -63,7 +63,7 @@ def _create_and_ingest(client: Valkey, algorithm: str,
         if (i + 1) % PIPELINE == 0:
             pipe.execute()
     pipe.execute()
-    waiters.wait_for_equal(lambda: index.info(client).num_docs, NUM_KEYS)
+    waiters.wait_for_equal(lambda: index.info(client).num_docs, num_keys)
     return index
 
 
@@ -106,6 +106,43 @@ class TestHugeHashMapMigration(ValkeySearchTestCaseDebugMode):
         finally:
             _advisory_migration(client, "yes")
             _config_set(client, "huge-hash-map-migrate-batch", "8")
+
+    @pytest.mark.parametrize("pressure", ["oom_warning", "oom"])
+    def test_server_cron_uses_pressure_batch(self, pressure):
+        client: Valkey = self.server.get_new_client()
+        _advisory_migration(client, "no")
+        _config_set(client, "huge-hash-map-migrate-batch", "1")
+        _config_set(client, "huge-hash-map-cron-migrate-batch", "1")
+        _config_set(client, "huge-hash-map-cron-migrate-batch-on-pressure", "1")
+        _create_and_ingest(client, "FLAT", KeyDataType.HASH, num_keys=10000)
+        assert _maps_migrating(client) > 0
+
+        def counted_memory():
+            memory = client.info("memory")
+            return memory["used_memory"] - memory["mem_not_counted_for_evict"]
+
+        limit = 1
+        if pressure == "oom_warning":
+            # Keep usage above 75% even after the old tables are released.
+            client.setrange("padding", 32 * 1024 * 1024 - 1, b"x")
+            limit = int(counted_memory() / 0.85)
+
+        def maps_remaining():
+            if pressure == "oom_warning":
+                assert 0.75 * limit < counted_memory() < limit
+            return _maps_migrating(client)
+
+        client.config_set("maxmemory", limit)
+        try:
+            _advisory_migration(client, "yes")
+            # One entry per table per tick leaves thousands still to move.
+            time.sleep(1.5)
+            assert maps_remaining() > 0
+            _config_set(client, "huge-hash-map-cron-migrate-batch-on-pressure",
+                        "16384")
+            waiters.wait_for_equal(maps_remaining, 0, timeout=10)
+        finally:
+            client.config_set("maxmemory", 0)
 
     def test_server_cron_drains_maps_after_reload(self):
         """

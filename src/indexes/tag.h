@@ -55,6 +55,9 @@ class Tag : public IndexBase {
 
   explicit Tag(const data_model::TagIndex &tag_index_proto);
   ~Tag() override;
+  // Validates an attribute of this index type received from outside the
+  // module. See src/utils/proto_validation.h.
+  static absl::Status ValidateProto(const data_model::Attribute &attribute);
 
   absl::StatusOr<RecordResult> AddRecord(const InternedStringPtr &key,
                                          AttributeData &&data) override
@@ -130,6 +133,8 @@ class Tag : public IndexBase {
     InternedStringPtr current_;
   };
 
+  // Reads the index in place, so the caller must hold the time-sliced mutex in
+  // read phase for the life of the fetcher and its iterators.
   class EntriesFetcher : public EntriesFetcherBase {
    public:
     EntriesFetcher(std::vector<void *> matched_slots,

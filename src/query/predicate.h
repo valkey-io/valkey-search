@@ -330,6 +330,8 @@ class TextPredicate : public Predicate {
   virtual absl::string_view GetTextString() const = 0;
   // Enclosing OR group weights, folded in here because an OR is a sum: it
   // distributes onto the leaf exactly, unlike an AND with slop.
+  // The returned iterator borrows the index's Postings; use and destroy it
+  // within the time-sliced read phase it was built in.
   virtual std::unique_ptr<indexes::text::TextIterator> BuildTextIterator(
       const std::shared_ptr<indexes::text::TextIndex>& text_index,
       FieldMaskPredicate field_mask, bool require_positions,

@@ -28,6 +28,7 @@
 #include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "gtest/gtest_prod.h"
 #include "src/attribute.h"
 #include "src/attribute_data.h"
@@ -39,6 +40,7 @@
 #include "src/indexes/text/text_index.h"
 #include "src/indexes/vector_base.h"
 #include "src/keyspace_event_manager.h"
+#include "src/query/fanout_shape_stats.h"
 #include "src/rdb_serialization.h"
 #include "src/utils/string_interning.h"
 #include "vmsdk/src/blocked_client.h"
@@ -297,6 +299,13 @@ class IndexSchema : public KeyspaceEventSubscription,
   virtual void OnLoadingEnded(ValkeyModuleCtx *ctx);
 
   inline const Stats &GetStats() const { return stats_; }
+  // What this index's cluster fan-outs have learned about its query shapes,
+  // for bounding per-shard content (query/fanout_content_bounding.h). Shared:
+  // a fan-out in flight records into it, and must not keep the index alive.
+  const std::shared_ptr<query::fanout::ShapeStats> &GetFanoutShapeStats()
+      const {
+    return fanout_shape_stats_;
+  }
   void ProcessSingleMutationAsync(ValkeyModuleCtx *ctx, bool from_backfill,
                                   const Key &key,
                                   vmsdk::StopWatch *delay_capturer);
@@ -331,7 +340,7 @@ class IndexSchema : public KeyspaceEventSubscription,
   // params is moved into the mutation queue and true is returned.
   // Otherwise params is untouched and false is returned.
   bool PerformKeyContentionCheck(
-      const std::vector<indexes::Neighbor> &neighbors,
+      absl::Span<const indexes::Neighbor> neighbors,
       std::unique_ptr<query::SearchParameters> &&params)
       ABSL_LOCKS_EXCLUDED(mutated_records_mutex_);
 
@@ -594,6 +603,8 @@ class IndexSchema : public KeyspaceEventSubscription,
   vmsdk::MainThreadAccessGuard<std::optional<BackfillJob>> backfill_job_;
 
   mutable Stats stats_;
+  const std::shared_ptr<query::fanout::ShapeStats> fanout_shape_stats_ =
+      std::make_shared<query::fanout::ShapeStats>();
 
   void ProcessKeyspaceNotification(ValkeyModuleCtx *ctx,
                                    ValkeyModuleString *key, bool from_backfill);

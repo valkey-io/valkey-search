@@ -450,6 +450,10 @@ struct TrackedKeys {
 
 class VectorBase : public IndexBase {
  public:
+  // Validates the fields of a vector attribute common to every algorithm; the
+  // algorithm's own message is validated by its index type. See
+  // src/utils/proto_validation.h.
+  static absl::Status ValidateProto(const data_model::Attribute &attribute);
   absl::StatusOr<indexes::RecordResult> AddRecord(const InternedStringPtr &key,
                                                   AttributeData &&data) override
       ABSL_LOCKS_EXCLUDED(key_to_metadata_mutex_);

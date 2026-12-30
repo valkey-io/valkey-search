@@ -30,6 +30,9 @@ namespace valkey_search::indexes {
 class Numeric : public IndexBase {
  public:
   explicit Numeric(const data_model::NumericIndex &numeric_index_proto);
+  // Validates an attribute of this index type received from outside the
+  // module. See src/utils/proto_validation.h.
+  static absl::Status ValidateProto(const data_model::Attribute &attribute);
   absl::StatusOr<RecordResult> AddRecord(const InternedStringPtr &key,
                                          AttributeData &&data) override
       ABSL_LOCKS_EXCLUDED(index_mutex_);
@@ -98,6 +101,8 @@ class Numeric : public IndexBase {
     std::optional<KeySet::const_iterator> untracked_keys_iter_;
   };
 
+  // Reads the index in place, so the caller must hold the time-sliced mutex in
+  // read phase for the life of the fetcher and its iterators.
   class EntriesFetcher : public EntriesFetcherBase {
    public:
     EntriesFetcher(

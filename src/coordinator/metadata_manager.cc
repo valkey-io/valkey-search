@@ -840,6 +840,15 @@ void MetadataManager::OnReplicationLoadStart(ValkeyModuleCtx *ctx) {
   staging_metadata_due_to_repl_load_ = true;
 }
 
+void MetadataManager::OnLoadingFailed(ValkeyModuleCtx *ctx) {
+  if (staging_metadata_due_to_repl_load_.Get()) {
+    VMSDK_LOG(WARNING, ctx) << "RDB loading failed, discarding staged metadata";
+    staged_metadata_ = GlobalMetadata();
+    staging_metadata_due_to_repl_load_ = false;
+  }
+  is_loading_ = false;
+}
+
 void MetadataManager::OnLoadingStarted(ValkeyModuleCtx *ctx) {
   VMSDK_LOG(NOTICE, ctx)
       << "Loading started, stopping incoming metadata updates";
@@ -852,6 +861,10 @@ void MetadataManager::OnLoadingCallback(ValkeyModuleCtx *ctx,
                                         [[maybe_unused]] void *data) {
   if (subevent == VALKEYMODULE_SUBEVENT_LOADING_ENDED) {
     MetadataManager::Instance().OnLoadingEnded(ctx);
+    return;
+  }
+  if (subevent == VALKEYMODULE_SUBEVENT_LOADING_FAILED) {
+    MetadataManager::Instance().OnLoadingFailed(ctx);
     return;
   }
   if (subevent == VALKEYMODULE_SUBEVENT_LOADING_REPL_START) {

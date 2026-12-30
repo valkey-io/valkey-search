@@ -20,6 +20,9 @@ class UniversalSetFetcher : public EntriesFetcherBase {
   explicit UniversalSetFetcher(const IndexSchema* index_schema);
 
   size_t Size() const override { return size_; }
+  // The returned iterator reads the schema's key map in place, so the caller
+  // must hold the time-sliced mutex in read phase until the iterator is
+  // destroyed.
   std::unique_ptr<EntriesFetcherIteratorBase> Begin() override;
 
  private:

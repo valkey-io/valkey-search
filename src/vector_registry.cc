@@ -115,6 +115,26 @@ indexes::VectorRecordWithSize VectorRegistry::DedupOrConstruct(
   return result;
 }
 
+indexes::VectorRecord VectorRegistry::DedupTombstoneOnLoad(
+    int db_num, const InternedStringPtr &attribute_identifier,
+    absl::string_view vector, FixedSizeAllocator *allocator) {
+  vmsdk::VerifyMainThread();
+  auto &tombstones = loaded_tombstones_[{db_num, attribute_identifier}];
+  auto it = tombstones.find(vector);
+  if (it != tombstones.end()) {
+    return it->second;
+  }
+  auto record = indexes::VectorRecord::Construct(vector, 1.0f, allocator);
+  tombstones.emplace(absl::string_view(record.GetRawVector(), vector.size()),
+                     record);
+  return record;
+}
+
+void VectorRegistry::OnLoadingEnded() {
+  vmsdk::VerifyMainThread();
+  loaded_tombstones_.clear();
+}
+
 void VectorRegistry::AddToTrackedKeysIndex(int db_num, const RegistryKey &key) {
   tracked_keys_by_db_[db_num][BorrowedInternedStringPtr(key.key)].insert(
       BorrowedInternedStringPtr(key.attribute_identifier));
@@ -733,29 +753,29 @@ size_t VectorRegistry::GetPendingUnsharesCount() const {
   return count;
 }
 
+void VectorRegistry::MigrateSome(size_t n) {
+  vmsdk::VerifyMainThread();
+  for (auto &[_, tracked] : tracked_vectors_) {
+    if (tracked.NeedsMigration()) {
+      tracked.MigrateSome(n);
+    }
+  }
+  for (auto &[_, keys] : tracked_keys_by_db_) {
+    if (keys.NeedsMigration()) {
+      keys.MigrateSome(n);
+    }
+  }
+  for (auto &[_, pending] : pending_unshares_) {
+    if (pending.NeedsMigration()) {
+      pending.MigrateSome(n);
+    }
+  }
+}
+
 void VectorRegistry::OnServerCronCallback(ValkeyModuleCtx *ctx,
                                           ValkeyModuleEvent eid,
                                           uint64_t subevent, void *data) {
   vmsdk::VerifyMainThread();
-  // Drain every db's tables, so they finish even without traffic.
-  if (vmsdk::HugeMapAdvisoryMigrationEnabled()) {
-    size_t n = vmsdk::HugeMapCronMigrateBatch();
-    for (auto &[_, tracked] : tracked_vectors_) {
-      if (tracked.NeedsMigration()) {
-        tracked.MigrateSome(n);
-      }
-    }
-    for (auto &[_, keys] : tracked_keys_by_db_) {
-      if (keys.NeedsMigration()) {
-        keys.MigrateSome(n);
-      }
-    }
-    for (auto &[_, pending] : pending_unshares_) {
-      if (pending.NeedsMigration()) {
-        pending.MigrateSome(n);
-      }
-    }
-  }
   if (pending_unshares_.empty()) {
     return;
   }

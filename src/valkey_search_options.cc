@@ -321,6 +321,12 @@ constexpr absl::string_view kSearchResultBackgroundCleanup{
 static config::Boolean search_result_background_cleanup(
     kSearchResultBackgroundCleanup, false);
 
+/// Enable background shard reply
+/// If set to true, a shard sends its fanout reply from a reader thread once the
+/// main thread has fetched the content, instead of from the main thread.
+constexpr absl::string_view kBackgroundShardReply{"background-shard-reply"};
+static config::Boolean background_shard_reply(kBackgroundShardReply, true);
+
 /// Configure the weight for high priority tasks in thread pools (0-100)
 /// Low priority weight = 100 - high_priority_weight
 constexpr absl::string_view kHighPriorityWeight{"high-priority-weight"};
@@ -577,17 +583,58 @@ static auto fanout_uniformity_min_index_size =
         .Dev()  // can only be set in debug mode
         .Build();
 
+/// Register the "fanout-bounded-content" flag.
+/// Bounded content fan-out (valkey-search#1324): a cluster FT.SEARCH that
+/// returns content asks each shard for K candidates but content for only an
+/// estimated share of them, and restarts the query once with full content when
+/// a winner arrived without it. Applied only to queries whose content is large
+/// enough to pay for that round (fanout-content-min-bytes). See
+/// query/fanout_content_bounding.h.
+constexpr absl::string_view kFanoutBoundedContentConfig{
+    "fanout-bounded-content"};
+static auto fanout_bounded_content =
+    config::BooleanBuilder(kFanoutBoundedContentConfig, true).Build();
+
+/// Register the "fanout-content-refetch-ratio" flag.
+/// Bounded content fan-out: the target fraction of bounded queries that may
+/// restart with full content. 0 never restarts (content for all K, as without
+/// bounding); higher values move less content at the cost of more restarts.
+constexpr absl::string_view kFanoutContentRefetchRatioConfig{
+    "fanout-content-refetch-ratio"};
+constexpr double kDefaultFanoutContentRefetchRatio{0.1};
+constexpr double kMinimumFanoutContentRefetchRatio{0.0};
+constexpr double kMaximumFanoutContentRefetchRatio{1.0};
+static auto fanout_content_refetch_ratio =
+    config::DoubleBuilder(
+        kFanoutContentRefetchRatioConfig, kDefaultFanoutContentRefetchRatio,
+        kMinimumFanoutContentRefetchRatio, kMaximumFanoutContentRefetchRatio)
+        .Build();
+
+/// Register the "fanout-content-min-bytes" flag.
+/// Bounded content fan-out: the least average content per result, in bytes,
+/// at which a query is bounded. Smaller content saves too little to pay for a
+/// possible restart. 0 bounds every eligible query.
+constexpr absl::string_view kFanoutContentMinBytesConfig{
+    "fanout-content-min-bytes"};
+constexpr uint32_t kDefaultFanoutContentMinBytes{1024};
+constexpr uint32_t kMaximumFanoutContentMinBytes{1u << 30};
+static auto fanout_content_min_bytes =
+    config::NumberBuilder(kFanoutContentMinBytesConfig,
+                          kDefaultFanoutContentMinBytes, 0,
+                          kMaximumFanoutContentMinBytes)
+        .Build();
+
 /// Register the "--async-fanout-threshold" flag. Controls the threshold
 /// for async fanout operations (minimum number of targets to use async)
 constexpr absl::string_view kAsyncFanoutThresholdConfig{
     "async-fanout-threshold"};
-constexpr uint32_t kDefaultAsyncFanoutThreshold{30};     // 30 targets
+constexpr uint32_t kDefaultAsyncFanoutThreshold{1};      // 1 target
 constexpr uint32_t kMinimumAsyncFanoutThreshold{1};      // At least 1 target
 constexpr uint32_t kMaximumAsyncFanoutThreshold{10000};  // Max 10k targets
 static auto async_fanout_threshold =
     vmsdk::config::NumberBuilder(
         kAsyncFanoutThresholdConfig,   // name
-        kDefaultAsyncFanoutThreshold,  // default threshold (30)
+        kDefaultAsyncFanoutThreshold,  // default threshold (1)
         kMinimumAsyncFanoutThreshold,  // min threshold (1)
         kMaximumAsyncFanoutThreshold)  // max threshold (10k)
         .Build();
@@ -747,6 +794,10 @@ const vmsdk::config::Boolean &GetSearchResultBackgroundCleanup() {
       search_result_background_cleanup);
 }
 
+const vmsdk::config::Boolean &GetBackgroundShardReply() {
+  return static_cast<vmsdk::config::Boolean &>(background_shard_reply);
+}
+
 vmsdk::config::Number &GetHighPriorityWeight() {
   return dynamic_cast<vmsdk::config::Number &>(*high_priority_weight);
 }
@@ -818,6 +869,18 @@ vmsdk::config::Number &GetFanoutUniformityMinIndexSize() {
 vmsdk::config::Number &GetMaxMutationQueueSizeOnRestore() {
   return dynamic_cast<vmsdk::config::Number &>(
       *max_mutation_queue_size_on_restore);
+}
+
+const vmsdk::config::Boolean &GetFanoutBoundedContent() {
+  return dynamic_cast<const vmsdk::config::Boolean &>(*fanout_bounded_content);
+}
+
+double GetFanoutContentRefetchRatio() {
+  return fanout_content_refetch_ratio->GetValue();
+}
+
+vmsdk::config::Number &GetFanoutContentMinBytes() {
+  return dynamic_cast<vmsdk::config::Number &>(*fanout_content_min_bytes);
 }
 
 vmsdk::config::Number &GetAsyncFanoutThreshold() {

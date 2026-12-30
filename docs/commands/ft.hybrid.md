@@ -8,7 +8,7 @@ The fused list is then fed through the same processing stages as `FT.AGGREGATE`,
 
 Unlike `FT.AGGREGATE`, which returns every record, `FT.HYBRID` returns at most 10 records when the command writes no `LIMIT` clause. An explicit `LIMIT` stays where it is written in the pipeline; only the default is appended, so it runs after every other stage.
 
-`FT.HYBRID` is new in 1.3.0, so it parses the command and runs its processing stages with the 1.3.0 behavior of every fix gated by `search.emulate-release`, whatever that setting is. At the default setting, the same stage can therefore give a different result in `FT.HYBRID` than in `FT.AGGREGATE`: `APPLY 2^3^2` gives 512 in `FT.HYBRID` and 64 in `FT.AGGREGATE`. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+`FT.HYBRID` is new in 1.3.0, so it parses the command and runs its processing stages with the 1.3.0 behavior of every fix gated by `search.emulate-release`, whatever that setting is. At the default setting, the same stage can therefore give a different result in `FT.HYBRID` than in `FT.AGGREGATE`: `APPLY 2^3^2` gives 512 in `FT.HYBRID` and 64 in `FT.AGGREGATE`. See [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md).
 
 ```
 FT.HYBRID <index-name>

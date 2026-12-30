@@ -52,6 +52,8 @@ struct FilterVerification {
   // A missing value means it now matches only through another branch.
   bool vector_range_distance_recomputed{false};
   std::optional<float> recomputed_vector_range_distance;
+  // Replaces the neighbor's EXPLAINSCORE tree alongside recomputed_score.
+  std::unique_ptr<indexes::scoring::ScoreExplanation> recomputed_explanation;
 };
 
 // Re-checks `n` against the predicate in `parameters` using `records`, the

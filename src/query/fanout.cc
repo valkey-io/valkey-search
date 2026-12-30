@@ -230,6 +230,12 @@ struct SearchPartitionResultsTracker {
           std::bit_cast<uint32_t>(neighbor_entry->distance()) !=
           std::bit_cast<uint32_t>(indexes::scoring::PositiveInf());
       neighbor.score = neighbor_entry->score();
+      if (neighbor_entry->has_score_explanation()) {
+        neighbor.score_explanation =
+            std::make_unique<indexes::scoring::ScoreExplanation>(
+                coordinator::ScoreExplanationFromGRPC(
+                    neighbor_entry->score_explanation()));
+      }
       AddResult(neighbor);
     }
   }

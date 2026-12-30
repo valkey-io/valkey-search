@@ -17,7 +17,7 @@ FT.SEARCH <index> <query>
   [TIMEOUT <timeout>]
   [VERBATIM]
   [WITHCURSOR [COUNT <count>] [MAXIDLE <maxidle>]]
-  [WITHSCORES]
+  [WITHSCORES [EXPLAINSCORE]]
   [WITHSORTKEYS]
 ```
 
@@ -44,6 +44,7 @@ FT.SEARCH <index> <query>
 - `SCORER <scorer>` (Optional): Selects the relevance scoring function used to rank results. The only supported scorer now is `BM25STD`. The default is the value of `search.default-scorer` (`BM25STD`). See [Search - Scoring](../topics/search-scoring.md).
 - `WITHCURSOR [COUNT <count>] [MAXIDLE <maxidle>]` (Optional): Returns at most `<count>` of the keys selected by the `LIMIT` clause and saves the remaining keys in a cursor, which is read with [`FT.CURSOR`](ft.cursor.md). `<count>` must be between 1 and `search.cursor-max-count`, the default is 1000. `<maxidle>` is the number of milliseconds the cursor may go unread before it is destroyed; it must be between 1 and `search.cursor-max-idle-ms`, the default is 300000 (or `search.cursor-max-idle-ms` if that is smaller). If `COUNT` or `MAXIDLE` is given more than once, the last value is used. The cursor holds only the keys selected by `LIMIT`, whose default is `LIMIT 0 10`, so give `LIMIT 0 <n>` to page through more than 10 keys. This option is a Valkey extension.
 - `WITHSCORES` (Optional): Augments the output with the relevance score computed for each returned key. For a KNN query without a text or tag filter, the score is 0; use the distance field instead.
+- `EXPLAINSCORE` (Optional): Requires `WITHSCORES`. Replaces the score of each returned key with the score and an explanation of how it was computed. See [EXPLAINSCORE](#explainscore-was-specified) for the format.
 - `WITHSORTKEYS` (Optional): Augments the output with the value of the `SORTBY` field for each returned key. It is ignored with `NOCONTENT`. See [WITHSCORES and WITHSORTKEYS](#withscores-or-withsortkeys-was-specified) for the format.
 
 ## Reply
@@ -93,6 +94,32 @@ For example, the reply to `FT.SEARCH index @color:{blue} WITHSCORES WITHSORTKEYS
 4) "$London"
 5) 1) "city"
    2) "London"
+```
+
+### `EXPLAINSCORE` was specified.
+
+The score element of each key is replaced by a two-element array: the score, then its explanation.
+The explanation is a tree: a node with children is a two-element array of its line and the array of its children, and a node without children is its line alone.
+Each line is a simple string:
+
+- The root: the score of the query tree and the document score, whose product is the score.
+- An AND, OR, stemmed term, multi-word prefix, suffix or fuzzy term, or tag union: its `$weight` and the sum of its children. An OR lists only the children that the key matched.
+- A matched word or tag value: the inputs of its `BM25STD` score: weight, IDF, term frequency `F`, document length and average document length. A stem root's inflections are written `+<root>`. A prefix, suffix or fuzzy term names the word the score used.
+- A numeric, negated or vector clause: `Irrelevant token -> score is 0`.
+
+The values are rounded to two decimals. The explanation is debugging output, not a stable format for clients to parse.
+In cluster mode each shard explains its own keys with its own statistics. See [Search - Scoring](../topics/search-scoring.md).
+
+For example, with the data from [Read and Check Scores](../topics/search-scoring-examples.md#read-and-check-scores), `FT.SEARCH products running WITHSCORES EXPLAINSCORE NOCONTENT LIMIT 0 1` replies:
+
+```
+1) (integer) 2
+2) "product:1"
+3) 1) "1.33658659458"
+   2) 1) Final BM25 : words BM25 1.34 * document score 1.00
+      2) 1) 1) (Weight 1.00 * children BM25 1.34)
+            2) 1) running: (0.67 = Weight 1.00 * IDF 0.69 * (F 1.00 * (k1 1.2 + 1)) / (F 1.00 + k1 1.2 * (1 - b 0.75 + b 0.75 * Doc Len 3 / Average Doc Len 2.75)))
+               2) +run: (0.67 = Weight 1.00 * IDF 0.69 * (F 1.00 * (k1 1.2 + 1)) / (F 1.00 + k1 1.2 * (1 - b 0.75 + b 0.75 * Doc Len 3 / Average Doc Len 2.75)))
 ```
 
 ### `WITHCURSOR` was specified.

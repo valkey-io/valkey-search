@@ -39,6 +39,9 @@ struct TermGroup {
   absl::InlinedVector<WordPostings, indexes::text::kStemVariantsInlineCapacity>
       words;
   float idf = 0.0f;
+  // Which part of the term this is; names it in EXPLAINSCORE.
+  enum class Kind : uint8_t { kWord, kRoot, kInflections };
+  Kind kind = Kind::kWord;
   // ~0 when it covers every text field, so probes skip the per-position scan.
   uint64_t field_mask = ~0ULL;
 };
@@ -58,6 +61,8 @@ struct TermGroup {
 //   (`"running"`) has only the first.
 struct TermLeaf {
   absl::InlinedVector<TermGroup, 3> groups;
+  // The stem root, which names the root and inflection groups in EXPLAINSCORE.
+  std::string root;
 };
 
 // Prefix/suffix/fuzzy leaf: scores ONE matched word per document, never the
@@ -78,6 +83,9 @@ struct ExpansionLeaf {
     float idf = 0.0f;
   };
   std::optional<Term> representative;
+  // Whether the expansion matches more than one indexed word, which decides
+  // whether EXPLAINSCORE reports it as a group. Counted on the first explain.
+  std::optional<bool> several_words;
 };
 
 // Tag leaf: the predicate's values parsed once per query so each candidate

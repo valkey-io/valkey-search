@@ -346,9 +346,18 @@ class TextPredicate : public Predicate {
     scorer_ = scorer;
   }
   const indexes::scoring::Scorer* GetScorer() const { return scorer_; }
+  // Stamped the same way: set for EXPLAINSCORE, null otherwise.
+  void SetExpansionWords(
+      indexes::scoring::ExpansionWordRecorder* expansion_words) const {
+    expansion_words_ = expansion_words;
+  }
+  indexes::scoring::ExpansionWordRecorder* GetExpansionWords() const {
+    return expansion_words_;
+  }
 
  private:
   mutable const indexes::scoring::Scorer* scorer_ = nullptr;
+  mutable indexes::scoring::ExpansionWordRecorder* expansion_words_ = nullptr;
 };
 
 // A text leaf whose matching words are only known per corpus (prefix, suffix,

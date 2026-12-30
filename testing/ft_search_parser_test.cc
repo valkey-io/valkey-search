@@ -94,6 +94,7 @@ struct FTSearchParserTestCase {  // NOLINT
   bool with_sort_keys{false};
   // WITHSCORES and SCORER test fields
   bool with_scores{false};
+  bool explain_score{false};
   indexes::scoring::ScorerType scorer{indexes::scoring::ScorerType::kBm25Std};
   // WITHCURSOR test fields
   std::optional<int64_t> cursor_count;
@@ -295,6 +296,7 @@ void DoVectorSearchParserTest(const FTSearchParserTestCase &test_case,
               test_case.sortby_enabled);
     EXPECT_EQ(search_params.value()->with_sort_keys, test_case.with_sort_keys);
     EXPECT_EQ(search_params.value()->with_scores, test_case.with_scores);
+    EXPECT_EQ(search_params.value()->explain_score, test_case.explain_score);
     ASSERT_EQ(search_params.value()->cursor_options.has_value(),
               test_case.cursor_count.has_value());
     if (test_case.cursor_count.has_value()) {
@@ -1252,6 +1254,36 @@ INSTANTIATE_TEST_SUITE_P(
             .search_parameters_str = "WITHSCORES",
             .vector_query = false,
             .with_scores = true,
+        },
+        // EXPLAINSCORE parameter tests
+        {
+            .test_name = "explainscore_with_withscores",
+            .success = true,
+            .params_str = "",
+            .filter_str = "@attribute_identifier_1:[300 1000]",
+            .attribute_alias = "",
+            .k = 0,
+            .ef = 0,
+            .score_as = "",
+            .search_parameters_str = "EXPLAINSCORE WITHSCORES",
+            .vector_query = false,
+            .with_scores = true,
+            .explain_score = true,
+        },
+        {
+            .test_name = "explainscore_without_withscores",
+            .success = false,
+            .params_str = "",
+            .filter_str = "@attribute_identifier_1:[300 1000]",
+            .attribute_alias = "",
+            .k = 0,
+            .ef = 0,
+            .score_as = "",
+            .expected_error_message =
+                "EXPLAINSCORE must be accompanied with WITHSCORES",
+            .require_exact_error_message = true,
+            .search_parameters_str = "EXPLAINSCORE",
+            .vector_query = false,
         },
         // SCORER parameter tests
         {

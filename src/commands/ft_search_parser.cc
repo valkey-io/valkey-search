@@ -241,6 +241,8 @@ vmsdk::KeyValueParser<SearchCommand> CreateSearchParser() {
                         GENERATE_FLAG_PARSER(SearchCommand, with_sort_keys));
   parser.AddParamParser(query::kWithScoresParam,
                         GENERATE_FLAG_PARSER(SearchCommand, with_scores));
+  parser.AddParamParser(query::kExplainScoreParam,
+                        GENERATE_FLAG_PARSER(SearchCommand, explain_score));
   parser.AddParamParser(query::kReturnParam, ConstructReturnParser());
   parser.AddParamParser(query::kSortByParam, ConstructSortByParser());
   parser.AddParamParser(query::kParamsParam, ConstructParamsParser());
@@ -276,6 +278,11 @@ static vmsdk::KeyValueParser<SearchCommand> SearchParser = CreateSearchParser();
 
 absl::Status SearchCommand::PostParseQueryString() {
   VMSDK_RETURN_IF_ERROR(query::SearchParameters::PostParseQueryString());
+
+  if (explain_score && !with_scores) {
+    return absl::InvalidArgumentError(
+        "EXPLAINSCORE must be accompanied with WITHSCORES");
+  }
 
   // The vector score reply field (KNN `AS`, or the default __<field>_score) is
   // a synthesized field. If it collides with a declared schema attribute,

@@ -234,9 +234,24 @@ FilterVerification VerifyFilter(const query::SearchParameters &parameters,
   if (parameters.ScoreIsRelevance()) {
     // nullopt (empty corpus / non-match) degrades to 0 rather than dropping the
     // already-admitted document.
-    verification.recomputed_score =
-        RecomputeDocumentScore(predicate, n.external_id, *query_ctx, records)
-            .value_or(0.0f);
+    if (n.score_explanation) {
+      // One walk scores and explains, so the explanation adds up to the
+      // score; its recorder carries the rescore's expansion words to it. With
+      // scoring now off, the explanation is dropped with the score.
+      indexes::scoring::ExpansionWordRecorder expansion_words;
+      query_ctx->SetExpansionWords(&expansion_words);
+      auto explanation = std::make_unique<indexes::scoring::ScoreExplanation>();
+      auto score = ExplainDocumentScore(
+          parameters, BorrowedInternedStringPtr(n.external_id), *query_ctx,
+          &records, *explanation);
+      query_ctx->SetExpansionWords(nullptr);
+      verification.recomputed_score = score.value_or(0.0f);
+      if (score) verification.recomputed_explanation = std::move(explanation);
+    } else {
+      verification.recomputed_score =
+          RecomputeDocumentScore(predicate, n.external_id, *query_ctx, records)
+              .value_or(0.0f);
+    }
   }
   return verification;
 }
@@ -556,6 +571,11 @@ void ProcessNeighborsForReply(
     if (verification.recomputed_score.has_value()) {
       neighbor.score = *verification.recomputed_score;
       any_score_recomputed = true;
+    }
+    if (verification.recomputed_score.has_value() &&
+        neighbor.score_explanation) {
+      neighbor.score_explanation =
+          std::move(verification.recomputed_explanation);
     }
     // VECTOR_RANGE is a non-vector query, but its yielded distance becomes
     // stale across the same mutation window as a KNN distance. Revalidation

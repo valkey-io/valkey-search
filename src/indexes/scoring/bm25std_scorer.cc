@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "absl/log/check.h"
+#include "absl/strings/str_format.h"
 #include "src/indexes/scoring/scorer.h"
 
 namespace valkey_search::indexes::scoring {
@@ -54,6 +55,33 @@ float Bm25StdScorer::ComposeDocumentScore(float sum_of_terms,
     return sum_of_terms;
   }
   return sum_of_terms * document_score;
+}
+
+std::string Bm25StdScorer::ExplainLeaf(std::string_view term,
+                                       const LeafScoreInput& input,
+                                       float score) const {
+  const float f = static_cast<float>(input.term_frequency);
+  return absl::StrFormat(
+      "%s: (%.2f = Weight %.2f * IDF %.2f * (F %.2f * (k1 1.2 + 1)) / (F %.2f "
+      "+ k1 1.2 * (1 - b 0.75 + b 0.75 * Doc Len %u / Average Doc Len %.2f)))",
+      term, score, input.leaf_weight, input.idf, f, f, input.doc_len,
+      input.avg_doc_len);
+}
+
+std::string Bm25StdScorer::ExplainGroup(float weight,
+                                        float children_sum) const {
+  return absl::StrFormat("(Weight %.2f * children BM25 %.2f)", weight,
+                         children_sum);
+}
+
+std::string Bm25StdScorer::ExplainNonScoringLeaf() const {
+  return "Irrelevant token -> score is 0";
+}
+
+std::string Bm25StdScorer::ExplainDocument(float sum_of_terms,
+                                           float document_score) const {
+  return absl::StrFormat("Final BM25 : words BM25 %.2f * document score %.2f",
+                         sum_of_terms, document_score);
 }
 
 }  // namespace valkey_search::indexes::scoring

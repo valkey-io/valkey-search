@@ -34,6 +34,7 @@
 #include "src/indexes/bfloat16.h"
 #include "src/indexes/fp16.h"
 #include "src/indexes/index_base.h"
+#include "src/indexes/scoring/scorer.h"
 #include "src/query/predicate.h"
 #include "src/rdb_serialization.h"
 #include "src/utils/allocator.h"
@@ -299,6 +300,8 @@ struct Neighbor {
   // than inspecting the float, which is unreliable under -ffast-math.
   bool has_vr_distance;
   std::optional<RecordsMap> attribute_contents;
+  // Set only for EXPLAINSCORE.
+  std::unique_ptr<scoring::ScoreExplanation> score_explanation;
   Neighbor()
       : distance(0.0f),
         score(kDefaultScore),
@@ -330,7 +333,8 @@ struct Neighbor {
         score(other.score),
         sequence_number(other.sequence_number),
         has_vr_distance(other.has_vr_distance),
-        attribute_contents(std::move(other.attribute_contents)) {}
+        attribute_contents(std::move(other.attribute_contents)),
+        score_explanation(std::move(other.score_explanation)) {}
   Neighbor &operator=(Neighbor &&other) noexcept {
     if (this != &other) {
       external_id = std::move(other.external_id);
@@ -339,6 +343,7 @@ struct Neighbor {
       sequence_number = other.sequence_number;
       has_vr_distance = other.has_vr_distance;
       attribute_contents = std::move(other.attribute_contents);
+      score_explanation = std::move(other.score_explanation);
     }
     return *this;
   }

@@ -109,6 +109,7 @@ constexpr absl::string_view kConsistent{"CONSISTENT"};
 constexpr absl::string_view kInconsistent{"INCONSISTENT"};
 constexpr absl::string_view kWithSortKeysParam{"WITHSORTKEYS"};
 constexpr absl::string_view kWithScoresParam{"WITHSCORES"};
+constexpr absl::string_view kExplainScoreParam{"EXPLAINSCORE"};
 constexpr absl::string_view kVectorFilterDelimiter{"=>"};
 constexpr absl::string_view kSlop{"SLOP"};
 constexpr absl::string_view kScorer{"SCORER"};
@@ -388,6 +389,11 @@ struct SearchParameters {
   // text score is suppressed even when the filter holds a text predicate. See
   // ApplyHybridTextScore.
   bool vector_score_only{false};
+  // EXPLAINSCORE: attach each result's score explanation.
+  bool explain_score{false};
+  // Set by Search() for EXPLAINSCORE: the expansion words the scoring paths
+  // chose, for the explanation to name.
+  std::unique_ptr<indexes::scoring::ExpansionWordRecorder> expansion_words;
   bool IsNonVectorQuery() const { return attribute_alias.empty(); }
   bool IsVectorQuery() const { return !IsNonVectorQuery(); }
   // True when Neighbor.score is a relevance score, false when it is a KNN
@@ -600,6 +606,16 @@ std::optional<float> RecomputeDocumentScore(const Predicate *root_predicate,
                                             const InternedStringPtr &key,
                                             QueryContext &query_ctx,
                                             const RecordsMap &records);
+
+// Scores one admitted document as RecomputeDocumentScore does, through one
+// ScoreNode walk that also fills `explanation` with its EXPLAINSCORE tree. An
+// expansion names the word `query_ctx`'s recorder holds for it, the one the
+// score used. `records` as for RecomputeDocumentScore on the main thread, null
+// in the read phase. nullopt, leaving `explanation` alone, when scoring is off.
+std::optional<float> ExplainDocumentScore(
+    const SearchParameters &parameters, BorrowedInternedStringPtr key,
+    QueryContext &query_ctx, const RecordsMap *records,
+    indexes::scoring::ScoreExplanation &explanation);
 
 }  // namespace valkey_search::query
 #endif  // VALKEYSEARCH_SRC_QUERY_SEARCH_H_

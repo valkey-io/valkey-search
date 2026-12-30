@@ -52,6 +52,12 @@ coordinator::Scorer ScorerToGRPC(indexes::scoring::ScorerType scorer);
 
 indexes::scoring::ScorerType ScorerFromGRPC(coordinator::Scorer scorer);
 
+void ScoreExplanationToGRPC(const indexes::scoring::ScoreExplanation& from,
+                            ScoreExplanation* to);
+
+indexes::scoring::ScoreExplanation ScoreExplanationFromGRPC(
+    const ScoreExplanation& from);
+
 }  // namespace valkey_search::coordinator
 
 #endif  // VALKEYSEARCH_SRC_COORDINATOR_SEARCH_CONVERTER_H_

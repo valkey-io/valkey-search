@@ -7,6 +7,8 @@
 
 #include "src/indexes/text.h"
 
+#include <vector>
+
 #include "absl/container/inlined_vector.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -269,12 +271,16 @@ ExpansionPredicate::BuildTextIterator(
   // so the scored TermIterator contributes ONE term's own BM25 (never the sum).
   absl::InlinedVector<uint32_t, indexes::text::kWordExpansionInlineCapacity>
       per_term_dt;
+  std::vector<const indexes::text::Postings *> per_term_word;
   ForEachMatch(
       *text_index,
       [&](absl::string_view,
           const indexes::text::InvasivePtr<indexes::text::Postings> &postings) {
         per_term_dt.push_back(postings->GetKeyCount());
         key_iterators.emplace_back(postings->GetKeyIterator());
+        if (GetExpansionWords() != nullptr) {
+          per_term_word.push_back(&*postings);
+        }
         return true;
       });
   return std::make_unique<indexes::text::TermIterator>(
@@ -284,7 +290,10 @@ ExpansionPredicate::BuildTextIterator(
           .leaf_weight = GetWeight() * or_weight_multiplier,
           .text_index_schema = GetTextIndexSchema().get(),
           .scorer = GetScorer(),
-          .per_term_dt = std::move(per_term_dt)});
+          .per_term_dt = std::move(per_term_dt),
+          .expansion_words = GetExpansionWords(),
+          .leaf = this,
+          .per_term_word = std::move(per_term_word)});
 }
 
 /*

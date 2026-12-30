@@ -29,7 +29,10 @@ TermIterator::TermIterator(KeyIterators&& key_iterators,
       has_root_(scoring.has_root),
       leaf_weight_(scoring.leaf_weight),
       num_doc_contain_term_(scoring.num_doc_contain_term),
-      text_index_schema_(scoring.text_index_schema) {
+      text_index_schema_(scoring.text_index_schema),
+      expansion_words_(scoring.expansion_words),
+      leaf_(scoring.leaf),
+      per_term_word_(scoring.per_term_word) {
   // Derive the query-invariant corpus stats from the schema and precompute the
   // per-term IDF once, so GetScore() avoids a per-document log call. A null
   // schema/scorer or empty corpus disables scoring (constant-stub fallback).
@@ -87,6 +90,10 @@ float TermIterator::GetScore() const {
   // never the sum. Which term is unspecified, so take the merge's front.
   if (!per_term_idf_.empty()) {
     const size_t chosen = current_key_indices_.front();
+    if (expansion_words_ != nullptr) {
+      expansion_words_->Record(leaf_, (*current_key_)->Str().data(),
+                               per_term_word_[chosen]);
+    }
     const uint32_t term_frequency =
         static_cast<uint32_t>(key_iterators_[chosen].GetTermFrequency());
     return scorer_->ScoreLeaf({per_term_idf_[chosen], term_frequency,

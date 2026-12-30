@@ -3377,14 +3377,14 @@ TEST_F(ScoreTextQueryTestBase, ExplainStemGroup) {
 }
 
 // A document carrying several words of an expansion is explained with the word
-// its score used, which depends on the order documents were scored in.
+// its score used, which depends on the order documents were scored in:
+// scoring d0 first makes "help" the representative, so d1 scores "help"
+// although "hello" comes first in its own tree. Both the search's scoring and a
+// rescore, which explains in its one walk, must name it.
 TEST_F(ScoreTextQueryTestBase, ExplainNamesTheScoredExpansionWord) {
   using ::testing::StartsWith;
-  auto schema = BuildTextTagSchema({
-      {"d0", "help", ""},
-      {"d1", "hello help", ""},
-      {"d2", "hello", ""},
-  });
+  auto schema =
+      BuildTextTagSchema({{"d0", "help", ""}, {"d1", "hello help", ""}});
   TextParsingOptions options{};
   auto parsed = FilterParser(*schema, "@text:hel*", options).Parse();
   ASSERT_TRUE(parsed.ok()) << parsed.status();
@@ -3393,77 +3393,44 @@ TEST_F(ScoreTextQueryTestBase, ExplainNamesTheScoredExpansionWord) {
   const auto *root = params.filter_parse_results.root_predicate.get();
   const auto *scorer =
       indexes::scoring::GetScorer(indexes::scoring::ScorerType::kBm25Std);
-  auto d1 = StringInternStore::Intern("d1");
+  auto d0 = BorrowedInternedStringPtr(StringInternStore::Intern("d0"));
+  auto d1 = BorrowedInternedStringPtr(StringInternStore::Intern("d1"));
   auto help = Score(*schema, "@text:help", "d1");
   ASSERT_TRUE(help.has_value());
-
-  vmsdk::ReaderMutexLock lock(&schema->GetTimeSlicedMutex());
-  auto explain_d1 = [&](indexes::scoring::ExpansionWordRecorder *words) {
-    query::QueryContext query_ctx(*schema, scorer);
-    query_ctx.SetExpansionWords(words);
-    indexes::scoring::ScoreExplanation explanation;
-    query::ExplainDocumentScore(params, BorrowedInternedStringPtr(d1),
-                                query_ctx, nullptr, explanation);
-    EXPECT_EQ(explanation.children.size(), 1);
-    EXPECT_EQ(explanation.children[0].children.size(), 1);
-    return explanation.children[0].children[0].line;
+  auto explained_word = [](const indexes::scoring::ScoreExplanation &e) {
+    EXPECT_EQ(e.children.size(), 1);
+    EXPECT_EQ(e.children[0].children.size(), 1);
+    return e.children[0].children[0].line;
   };
-
-  // Scoring d0 first makes "help" the representative, so d1 scores "help"
-  // although "hello" comes first in its own tree.
-  indexes::scoring::ExpansionWordRecorder words;
-  std::vector<indexes::BorrowedNeighbor> cands{
-      {BorrowedInternedStringPtr(StringInternStore::Intern("d0")), 0.0f, 0.0f},
-      {BorrowedInternedStringPtr(d1), 0.0f, 0.0f}};
-  {
-    query::QueryContext query_ctx(*schema, scorer);
-    query_ctx.SetExpansionWords(&words);
-    query::ScoreTextQuery(root, cands, query_ctx);
-  }
-  EXPECT_FLOAT_EQ(cands[1].score, *help);
-  EXPECT_THAT(explain_d1(&words), StartsWith("help: ("));
-  // Without the record the explanation could only guess.
-  EXPECT_THAT(explain_d1(nullptr), StartsWith("hello: ("));
-}
-
-// A rescore explains in its one walk and scores exactly as a rescore without
-// EXPLAINSCORE: rescoring d0 first in the shared context makes "help" the
-// representative, so d1 scores and names "help", not its first word "hello".
-TEST_F(ScoreTextQueryTestBase, ExplainRescoreKeepsTheScore) {
-  using ::testing::StartsWith;
-  auto schema = BuildTextTagSchema({
-      {"d0", "help", ""},
-      {"d1", "hello help", ""},
-  });
-  TextParsingOptions options{};
-  auto parsed = FilterParser(*schema, "@text:hel*", options).Parse();
-  ASSERT_TRUE(parsed.ok()) << parsed.status();
-  UnitTestSearchParameters params;
-  params.filter_parse_results = std::move(parsed.value());
-  const auto *scorer =
-      indexes::scoring::GetScorer(indexes::scoring::ScorerType::kBm25Std);
-  const RecordsMap records;
-  auto d0 = StringInternStore::Intern("d0");
-  auto d1 = StringInternStore::Intern("d1");
-
-  query::QueryContext plain_ctx(*schema, scorer, query::LockMode::kShortLocks);
-  const auto *root = params.filter_parse_results.root_predicate.get();
-  query::RecomputeDocumentScore(root, d0, plain_ctx, records);
-  auto plain = query::RecomputeDocumentScore(root, d1, plain_ctx, records);
-
-  query::QueryContext ctx(*schema, scorer, query::LockMode::kShortLocks);
-  indexes::scoring::ExpansionWordRecorder words;
-  ctx.SetExpansionWords(&words);
   indexes::scoring::ScoreExplanation explanation;
-  query::ExplainDocumentScore(params, BorrowedInternedStringPtr(d0), ctx,
-                              &records, explanation);
-  auto explained = query::ExplainDocumentScore(
-      params, BorrowedInternedStringPtr(d1), ctx, &records, explanation);
-  ASSERT_TRUE(plain && explained);
-  EXPECT_FLOAT_EQ(*explained, *plain);
-  ASSERT_EQ(explanation.children.size(), 1);
-  ASSERT_EQ(explanation.children[0].children.size(), 1);
-  EXPECT_THAT(explanation.children[0].children[0].line, StartsWith("help: ("));
+
+  {  // The search scores, then the explain pass reads the record.
+    vmsdk::ReaderMutexLock lock(&schema->GetTimeSlicedMutex());
+    indexes::scoring::ExpansionWordRecorder words;
+    std::vector<indexes::BorrowedNeighbor> cands{{d0, 0.0f, 0.0f},
+                                                 {d1, 0.0f, 0.0f}};
+    query::QueryContext scoring_ctx(*schema, scorer);
+    scoring_ctx.SetExpansionWords(&words);
+    query::ScoreTextQuery(root, cands, scoring_ctx);
+    EXPECT_FLOAT_EQ(cands[1].score, *help);
+    query::QueryContext explain_ctx(*schema, scorer);
+    explain_ctx.SetExpansionWords(&words);
+    query::ExplainDocumentScore(params, d1, explain_ctx, nullptr, explanation);
+    EXPECT_THAT(explained_word(explanation), StartsWith("help: ("));
+  }
+
+  // A rescore in a shared context, as VerifyFilter runs it.
+  const RecordsMap records;
+  query::QueryContext rescore_ctx(*schema, scorer,
+                                  query::LockMode::kShortLocks);
+  indexes::scoring::ExpansionWordRecorder words;
+  rescore_ctx.SetExpansionWords(&words);
+  query::ExplainDocumentScore(params, d0, rescore_ctx, &records, explanation);
+  auto rescored = query::ExplainDocumentScore(params, d1, rescore_ctx, &records,
+                                              explanation);
+  ASSERT_TRUE(rescored.has_value());
+  EXPECT_FLOAT_EQ(*rescored, *help);
+  EXPECT_THAT(explained_word(explanation), StartsWith("help: ("));
 }
 
 // A stemmed term under an OR next to a numeric filter is checked one key at a

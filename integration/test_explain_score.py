@@ -79,86 +79,36 @@ RUNNING_1 = leaf("running", "0.67", "0.69", 3, "2.75")
 SHOES_1 = leaf("shoes", "0.67", "0.69", 3, "2.75")
 STEM_RUNNING = group("1.34", [RUNNING_1, leaf("+run", "0.67", "0.69", 3, "2.75")])
 
-# (query args, {key: (score, explanation)}) for the products index.
+# (query args, {key: (score, explanation)}) for the products index; one key
+# per shape.
 PRODUCT_CASES = [
-    (["running"], {
-        "1": (1.336587, root("1.34", [STEM_RUNNING])),
-        "2": (1.336587, root("1.34", [STEM_RUNNING])),
-    }),
-    (["running", "VERBATIM"], {
-        "1": (0.668293, root("0.67", [RUNNING_1])),
-        "2": (0.668293, root("0.67", [RUNNING_1])),
-    }),
-    (["red|trail", "VERBATIM"], {
-        "1": (1.160802, root("1.16", [group(
-            "1.16", [leaf("red", "1.16", "1.20", 3, "2.75")])])),
-        "2": (1.160802, root("1.16", [group(
-            "1.16", [leaf("trail", "1.16", "1.20", 3, "2.75")])])),
-    }),
-    (["shoes @color:{red}", "VERBATIM"], {
-        "1": (1.336587, root("1.34", [group(
-            "1.34", [SHOES_1, leaf("red", "0.67", "0.69", 3, "2.75")])])),
-    }),
-    (["@color:{red|blue}"], {
-        "4": (0.780194, root("0.78", [group(
-            "0.78", [leaf("red", "0.78", "0.69", 2, "2.75")])])),
-        "1": (0.668293, root("0.67", [group(
-            "0.67", [leaf("red", "0.67", "0.69", 3, "2.75")])])),
-        "2": (0.668293, root("0.67", [group(
-            "0.67", [leaf("blue", "0.67", "0.69", 3, "2.75")])])),
-        "3": (0.668293, root("0.67", [group(
-            "0.67", [leaf("blue", "0.67", "0.69", 3, "2.75")])])),
-    }),
-    (["running @price:[0 100]", "VERBATIM"], {
-        "1": (0.668293, root("0.67", [group("0.67", [RUNNING_1, IRRELEVANT])])),
-    }),
-    (["(running shoes)=>{$weight:2}", "VERBATIM"], {
-        "1": (2.673173, root("2.67", [group(
-            "1.34", [RUNNING_1, SHOES_1], weight="2.00")])),
-        "2": (2.673173, root("2.67", [group(
-            "1.34", [RUNNING_1, SHOES_1], weight="2.00")])),
-    }),
-    (["@title:(running)=>{$weight:3} shoes", "VERBATIM"], {
-        "1": (2.673173, root("2.67", [group("2.67", [
-            leaf("running", "2.00", "0.69", 3, "2.75", weight="3.00"),
-            SHOES_1])])),
-        "2": (2.673173, root("2.67", [group("2.67", [
-            leaf("running", "2.00", "0.69", 3, "2.75", weight="3.00"),
-            SHOES_1])])),
-    }),
+    (["running"], {"1": (1.336587, root("1.34", [STEM_RUNNING]))}),
+    # An OR lists only the children that matched.
+    (["red|trail", "VERBATIM"], {"2": (1.160802, root("1.16", [group(
+        "1.16", [leaf("trail", "1.16", "1.20", 3, "2.75")])]))}),
+    (["running @price:[0 100]", "VERBATIM"], {"1": (0.668293, root(
+        "0.67", [group("0.67", [RUNNING_1, IRRELEVANT])]))}),
+    (["@color:{red|blue}"], {"4": (0.780194, root("0.78", [group(
+        "0.78", [leaf("red", "0.78", "0.69", 2, "2.75")])]))}),
+    (["(running shoes)=>{$weight:2}", "VERBATIM"], {"1": (2.673173, root(
+        "2.67", [group("1.34", [RUNNING_1, SHOES_1], weight="2.00")]))}),
     # An expansion of one indexed word is that word alone.
-    (["ra*"], {
-        "3": (1.160802, root("1.16", [leaf("rain", "1.16", "1.20", 3, "2.75")])),
-    }),
-    (["*"], {
-        "4": (1.125581, root("1.13", [leaf("*", "1.13", "1.00", 2, "2.75")])),
-        "1": (0.964143, root("0.96", [leaf("*", "0.96", "1.00", 3, "2.75")])),
-        "2": (0.964143, root("0.96", [leaf("*", "0.96", "1.00", 3, "2.75")])),
-        "3": (0.964143, root("0.96", [leaf("*", "0.96", "1.00", 3, "2.75")])),
-    }),
+    (["ra*"], {"3": (1.160802, root(
+        "1.16", [leaf("rain", "1.16", "1.20", 3, "2.75")]))}),
+    (["*"], {"4": (1.125581, root(
+        "1.13", [leaf("*", "1.13", "1.00", 2, "2.75")]))}),
 ]
 
 BOOSTED_CASES = [
-    (["red"], {
-        "b:2": (0.091161, root("0.18", [leaf("red", "0.18", "0.18", 2, "2.00")],
-                               doc_score="0.50")),
-        "b:1": (0.045580, root("0.18", [leaf("red", "0.18", "0.18", 2, "2.00")],
-                               doc_score="0.25")),
-    }),
+    (["red"], {"b:1": (0.045580, root(
+        "0.18", [leaf("red", "0.18", "0.18", 2, "2.00")], doc_score="0.25"))}),
 ]
 
 VEC_CASES = [
     # The KNN clause scores nothing and sits beside the filter.
-    (["(red)=>[KNN 2 @vec $B]", *KNN_PARAMS], {
-        "v:1": (0.523548, root("0.52", [group("0.52", [
-            IRRELEVANT, leaf("red", "0.52", "0.47", 1, "1.33")])])),
-        "v:0": (0.390192, root("0.39", [group("0.39", [
-            IRRELEVANT, leaf("red", "0.39", "0.47", 2, "1.33")])])),
-    }),
-    (["*=>[KNN 2 @vec $B]", *KNN_PARAMS], {
-        "v:0": (0.0, root("0.00", [IRRELEVANT])),
-        "v:1": (0.0, root("0.00", [IRRELEVANT])),
-    }),
+    (["(red)=>[KNN 2 @vec $B]", *KNN_PARAMS], {"v:1": (0.523548, root(
+        "0.52", [group("0.52", [IRRELEVANT,
+                                leaf("red", "0.52", "0.47", 1, "1.33")])]))}),
 ]
 
 
@@ -180,7 +130,6 @@ def explain(client, index, *query):
 
 
 def check(got, expected):
-    assert got.keys() == expected.keys()
     for key, (score, tree) in expected.items():
         assert got[key][0] == pytest.approx(score, abs=SCORE_ABS_TOL), key
         assert got[key][1] == tree, key

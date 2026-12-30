@@ -73,6 +73,9 @@ config::Enum &GetDefaultScorer();
 /// Return true when the scoring kill switch is engaged
 bool IsScoringDisabled();
 
+/// Return the configuration entry for numbering text fields in alias order
+const config::Boolean &GetTextFieldsInAliasOrder();
+
 /// Return the configuration entry for HNSW allow_replace_deleted flag
 const config::Boolean &GetHNSWAllowReplaceDeleted();
 

@@ -1665,6 +1665,44 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   EXPECT_EQ((*index_schema)->GetAttributePositionByAlias("body").value(), 1);
 }
 
+// Create numbers text fields in the written order unless
+// text-fields-in-alias-order is set.
+TEST_F(IndexSchemaRDBTest, CreateNumbersTextFieldsInAliasOrderOnlyWhenSet)
+ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  data_model::IndexSchema proto;
+  proto.set_name("idx");
+  proto.add_subscribed_key_prefixes("doc:");
+  proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
+  proto.set_language(data_model::LANGUAGE_ENGLISH);
+  for (auto alias : {"title", "body", "summary"}) {
+    auto *attribute = proto.add_attributes();
+    attribute->set_alias(alias);
+    attribute->set_identifier(alias);
+    *attribute->mutable_index()->mutable_text_index() =
+        CreateTextIndexProto(/*with_suffix_trie=*/false, /*no_stem=*/false,
+                             /*weight=*/1.0);
+  }
+  auto &setting = const_cast<vmsdk::config::Boolean &>(
+      options::GetTextFieldsInAliasOrder());
+  absl::Cleanup restore = [&] { VMSDK_EXPECT_OK(setting.SetValue(false)); };
+  auto field_numbers = [&](bool alias_order) {
+    VMSDK_EXPECT_OK(setting.SetValue(alias_order));
+    auto index_schema = IndexSchema::Create(
+        &fake_ctx_, proto, /*mutations_thread_pool=*/nullptr,
+        /*skip_attributes=*/false, /*reload=*/false);
+    VMSDK_EXPECT_OK_STATUSOR(index_schema);
+    std::vector<size_t> numbers;
+    for (auto alias : {"title", "body", "summary"}) {
+      auto index = (*index_schema)->GetIndex(alias).value();
+      numbers.push_back(
+          dynamic_cast<const indexes::Text &>(*index).GetTextFieldNumber());
+    }
+    return numbers;
+  };
+  EXPECT_THAT(field_numbers(false), testing::ElementsAre(0, 1, 2));
+  EXPECT_THAT(field_numbers(true), testing::ElementsAre(2, 0, 1));
+}
+
 TEST_F(IndexSchemaRDBTest, SaveAndLoadTextIndex)
 ABSL_NO_THREAD_SAFETY_ANALYSIS {
   std::vector<absl::string_view> key_prefixes = {"doc:"};

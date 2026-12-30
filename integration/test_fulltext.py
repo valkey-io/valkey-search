@@ -2939,6 +2939,10 @@ class TestFullTextCluster(ValkeySearchClusterTestCaseDebugMode):
         both send a mask that covers some of the text fields."""
         primaries = self.get_all_primary_clients()
         cluster = self.new_cluster_client()
+        # Without it, FT.CREATE numbers the text fields in the written order.
+        for primary in primaries:
+            primary.execute_command(
+                "CONFIG", "SET", "search.text-fields-in-alias-order", "yes")
         primaries[0].execute_command(
             "FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:",
             "SCHEMA", "title", "TEXT", "WITHSUFFIXTRIE", "body", "TEXT")

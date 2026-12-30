@@ -279,6 +279,16 @@ static auto scoring_disabled = config::BooleanBuilder(kScoringDisabled, false)
                                    .Dev()  // can only be set in debug mode
                                    .Build();
 
+/// Number the text fields of an index built from its definition (FT.CREATE,
+/// the cluster, AOF) in alias order, the order RDB load uses. Read when the
+/// index is built. Off keeps the written order.
+constexpr absl::string_view kTextFieldsInAliasOrder{
+    "text-fields-in-alias-order"};
+static auto text_fields_in_alias_order =
+    config::BooleanBuilder(kTextFieldsInAliasOrder, false)
+        .Dev()  // can only be set in debug mode
+        .Build();
+
 /// Prefer partial results by default of not
 /// If set to true, search will use SOMESHARDS if user does not explicitly
 /// provide an option in the command
@@ -718,6 +728,11 @@ config::Enum &GetDefaultScorer() {
 }
 
 bool IsScoringDisabled() { return scoring_disabled->GetValue(); }
+
+const vmsdk::config::Boolean &GetTextFieldsInAliasOrder() {
+  return dynamic_cast<const vmsdk::config::Boolean &>(
+      *text_fields_in_alias_order);
+}
 
 const vmsdk::config::Boolean &GetPreferPartialResults() {
   return static_cast<vmsdk::config::Boolean &>(prefer_partial_results);

@@ -319,9 +319,13 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
       vmsdk::DestructByMainThread<IndexSchema>{});
   VMSDK_RETURN_IF_ERROR(res->Init(ctx));
   if (!skip_attributes) {
-    VMSDK_ASSIGN_OR_RETURN(
-        auto text_indexes,
-        BuildTextIndexes(ctx, res.get(), index_schema_proto));
+    // Off: the loop below builds text indexes in the written order.
+    absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>>
+        text_indexes;
+    if (options::GetTextFieldsInAliasOrder().GetValue()) {
+      VMSDK_ASSIGN_OR_RETURN(
+          text_indexes, BuildTextIndexes(ctx, res.get(), index_schema_proto));
+    }
     for (const auto &attribute : index_schema_proto.attributes()) {
       std::shared_ptr<indexes::IndexBase> index;
       if (auto text = text_indexes.find(attribute.alias());

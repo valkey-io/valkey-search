@@ -1347,8 +1347,9 @@ class AliasPropertyTest : public AliasConvergenceTest {
         op.key = "a/" + cmd.name;
         break;
     }
+    auto after = MM().GetGlobalMetadata();
     const auto *written =
-        FindEntry(*MM().GetGlobalMetadata(),
+        FindEntry(*after,
                   op.key[0] == 'i' ? kSchemaManagerMetadataTypeName
                                    : kAliasMetadataTypeName,
                   coordinator::ObjName(kDbNum, op.key.substr(2)).Encode());

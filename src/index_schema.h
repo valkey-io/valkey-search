@@ -44,7 +44,6 @@
 #include "src/rdb_serialization.h"
 #include "src/utils/string_interning.h"
 #include "vmsdk/src/blocked_client.h"
-#include "vmsdk/src/command_parser.h"
 #include "vmsdk/src/huge/flat_hash_map.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/module_config.h"
@@ -353,8 +352,6 @@ class IndexSchema : public KeyspaceEventSubscription,
                             absl::Time deadline)
       ABSL_LOCKS_EXCLUDED(mutated_records_mutex_, time_sliced_mutex_);
 
-  static absl::Status TextInfoCmd(ValkeyModuleCtx *ctx,
-                                  vmsdk::ArgsIterator &itr);
   struct DbKeyInfo {
     MutationSequenceNumber mutation_sequence_number_{0};
     std::vector<AttributeInfo> attr_info_vec_;

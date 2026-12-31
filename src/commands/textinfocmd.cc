@@ -5,8 +5,10 @@
  *
  */
 
+#include "src/commands/commands.h"
 #include "src/index_schema.h"
 #include "src/schema_manager.h"
+#include "vmsdk/src/command_parser.h"
 
 namespace valkey_search {
 
@@ -78,8 +80,7 @@ FT._DEBUG TEXTINFO <index_name> STEM <word>
 FT._DEBUG TEXTINFO <index_name> LEXER <string>
 
 */
-absl::Status IndexSchema::TextInfoCmd(ValkeyModuleCtx* ctx,
-                                      vmsdk::ArgsIterator& itr) {
+absl::Status TextInfoCmd(ValkeyModuleCtx* ctx, vmsdk::ArgsIterator& itr) {
   std::string index_name;
   VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, index_name));
   VMSDK_ASSIGN_OR_RETURN(auto index_schema,
@@ -87,7 +88,7 @@ absl::Status IndexSchema::TextInfoCmd(ValkeyModuleCtx* ctx,
                              ValkeyModule_GetSelectedDb(ctx), index_name));
   std::string subcommand;
   VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, subcommand));
-  vmsdk::ReaderMutexLock lock(&index_schema->time_sliced_mutex_);
+  vmsdk::ReaderMutexLock lock(&index_schema->GetTimeSlicedMutex());
   if (!index_schema->GetTextIndexSchema()) {
     return absl::InvalidArgumentError("Index has no TEXT fields");
   }

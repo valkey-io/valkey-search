@@ -43,6 +43,7 @@
 #include "src/query/fanout_content_bounding.h"
 #include "src/query/multi_search.h"
 #include "src/query/search.h"
+#include "src/utils/cancel.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search.h"
 #include "valkey_search_options.h"
@@ -744,7 +745,8 @@ void PerformRemoteMultiSearchRequest(
     const std::string &address,
     coordinator::ClientPool *coordinator_client_pool,
     std::vector<std::shared_ptr<SearchPartitionResultsTracker>>
-        per_arm_trackers) {
+        per_arm_trackers,
+    cancel::Token query_token) {
   auto client = coordinator_client_pool->GetClient(address);
   client->MultiSearchIndexPartition(
       std::move(request),
@@ -780,7 +782,8 @@ void PerformRemoteMultiSearchRequest(
                              "Missing sub-response for arm"));
           }
         }
-      });
+      },
+      std::move(query_token));
 }
 
 void PerformRemoteMultiSearchRequestAsync(
@@ -789,13 +792,14 @@ void PerformRemoteMultiSearchRequestAsync(
     coordinator::ClientPool *coordinator_client_pool,
     std::vector<std::shared_ptr<SearchPartitionResultsTracker>>
         per_arm_trackers,
-    vmsdk::ThreadPool *thread_pool) {
+    cancel::Token query_token, vmsdk::ThreadPool *thread_pool) {
   thread_pool->Schedule(
       [coordinator_client_pool, address, request = std::move(request),
-       per_arm_trackers = std::move(per_arm_trackers)]() mutable {
-        PerformRemoteMultiSearchRequest(std::move(request), address,
-                                        coordinator_client_pool,
-                                        std::move(per_arm_trackers));
+       per_arm_trackers = std::move(per_arm_trackers),
+       query_token = std::move(query_token)]() mutable {
+        PerformRemoteMultiSearchRequest(
+            std::move(request), address, coordinator_client_pool,
+            std::move(per_arm_trackers), std::move(query_token));
       },
       vmsdk::ThreadPool::Priority::kHigh);
 }
@@ -937,13 +941,13 @@ absl::Status PerformMultiSearchFanoutAsync(
     if (search_targets.size() >=
             valkey_search::options::GetAsyncFanoutThreshold().GetValue() &&
         thread_pool->Size() > 1) {
-      PerformRemoteMultiSearchRequestAsync(std::move(multi_req), target_address,
-                                           coordinator_client_pool,
-                                           per_arm_trackers, thread_pool);
+      PerformRemoteMultiSearchRequestAsync(
+          std::move(multi_req), target_address, coordinator_client_pool,
+          per_arm_trackers, query_token, thread_pool);
     } else {
       PerformRemoteMultiSearchRequest(std::move(multi_req), target_address,
-                                      coordinator_client_pool,
-                                      per_arm_trackers);
+                                      coordinator_client_pool, per_arm_trackers,
+                                      query_token);
     }
   }
 

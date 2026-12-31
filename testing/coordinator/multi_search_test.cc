@@ -19,6 +19,7 @@
 #include "src/coordinator/coordinator.grpc.pb.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/coordinator/server.h"
+#include "src/utils/cancel.h"
 #include "testing/common.h"
 #include "testing/coordinator/common.h"
 #include "vmsdk/src/managed_pointers.h"
@@ -51,9 +52,10 @@ TEST_F(MultiSearchClientTest, MockInvokesUserCallback) {
   request->mutable_sub_requests(1)->set_attribute_alias("vec");
   request->mutable_sub_requests(1)->set_k(5);
 
-  EXPECT_CALL(*mock_client_, MultiSearchIndexPartition(testing::_, testing::_))
+  EXPECT_CALL(*mock_client_,
+              MultiSearchIndexPartition(testing::_, testing::_, testing::_))
       .WillOnce([](std::unique_ptr<MultiSearchIndexPartitionRequest> req,
-                   MultiSearchIndexPartitionCallback done) {
+                   MultiSearchIndexPartitionCallback done, cancel::Token) {
         ASSERT_EQ(req->sub_requests_size(), 2);
         EXPECT_EQ(req->sub_requests(0).index_schema_name(), "idx");
         EXPECT_EQ(req->sub_requests(1).attribute_alias(), "vec");
@@ -91,7 +93,8 @@ TEST_F(MultiSearchClientTest, MockInvokesUserCallback) {
         EXPECT_EQ(resp.sub_responses(0).response().neighbors_size(), 1);
         EXPECT_EQ(resp.sub_responses(1).response().neighbors_size(), 2);
         callback_called = true;
-      });
+      },
+      cancel::Token{});
   EXPECT_TRUE(callback_called);
 }
 
@@ -110,9 +113,10 @@ TEST_F(MultiSearchClientTest, PerArmErrorEncodedInline) {
   request->add_sub_requests();
   request->add_sub_requests();
 
-  EXPECT_CALL(*mock_client_, MultiSearchIndexPartition(testing::_, testing::_))
+  EXPECT_CALL(*mock_client_,
+              MultiSearchIndexPartition(testing::_, testing::_, testing::_))
       .WillOnce([](std::unique_ptr<MultiSearchIndexPartitionRequest> req,
-                   MultiSearchIndexPartitionCallback done) {
+                   MultiSearchIndexPartitionCallback done, cancel::Token) {
         MultiSearchIndexPartitionResponse response;
         // arm[0]: success.
         response.add_sub_responses()->set_grpc_code(0);
@@ -133,7 +137,8 @@ TEST_F(MultiSearchClientTest, PerArmErrorEncodedInline) {
         EXPECT_EQ(resp.sub_responses(1).grpc_code(),
                   static_cast<uint32_t>(grpc::StatusCode::DEADLINE_EXCEEDED));
         EXPECT_EQ(resp.sub_responses(1).error_message(), "arm 1 cancelled");
-      });
+      },
+      cancel::Token{});
 }
 
 // Round-trip the MultiSearch request/response through SerializeAsString /

@@ -7,9 +7,11 @@
 
 #include "src/coordinator/client.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -190,10 +192,40 @@ void ClientImpl::SearchIndexPartition(
       });
 }
 
-void ClientImpl::MultiSearchIndexPartition(
-    std::unique_ptr<MultiSearchIndexPartitionRequest> request,
-    MultiSearchIndexPartitionCallback done) {
+namespace {
+
+// SearchOneArm uses FAILED_PRECONDITION for index and slot mismatches.
+// Preserve both the command's remaining time and the first RPC's deadline.
+struct ConsistencyRetry {
+  uint64_t timeout_ms;
+  absl::Time deadline;
+};
+
+std::optional<ConsistencyRetry> GetConsistencyRetry(
+    const grpc::Status &status, const grpc::ClientContext &context,
+    std::optional<cancel::Token> &token) {
+  if (status.error_code() != grpc::FAILED_PRECONDITION || !token ||
+      token->IsCancelledNow()) {
+    return std::nullopt;
+  }
+  const auto rpc_deadline = absl::FromChrono(context.deadline());
+  const auto now = absl::Now();
+  const auto remaining = token->RemainingMs();
+  if (!remaining || *remaining == 0 || now >= rpc_deadline) {
+    return std::nullopt;
+  }
+  return ConsistencyRetry{
+      *remaining, std::min(rpc_deadline, now + absl::Milliseconds(*remaining))};
+}
+
+void SendMultiSearch(std::shared_ptr<Coordinator::StubInterface> stub,
+                     std::unique_ptr<MultiSearchIndexPartitionRequest> request,
+                     MultiSearchIndexPartitionCallback done,
+                     absl::Time deadline,
+                     std::optional<cancel::Token> retry_token) {
   struct MultiSearchIndexPartitionArgs {
+    std::shared_ptr<Coordinator::StubInterface> stub;
+    std::optional<cancel::Token> retry_token;
     ::grpc::ClientContext context;
     std::unique_ptr<MultiSearchIndexPartitionRequest> request;
     MultiSearchIndexPartitionResponse response;
@@ -201,20 +233,20 @@ void ClientImpl::MultiSearchIndexPartition(
     std::unique_ptr<vmsdk::StopWatch> latency_sample;
   };
   auto args = std::make_unique<MultiSearchIndexPartitionArgs>();
-  args->context.set_deadline(absl::ToChronoTime(
-      absl::Now() + absl::Seconds(query_connection_timeout->GetValue())));
+  args->stub = std::move(stub);
+  args->retry_token = std::move(retry_token);
+  args->context.set_deadline(absl::ToChronoTime(deadline));
   args->callback = std::move(done);
   args->request = std::move(request);
   args->latency_sample = SAMPLE_EVERY_N(100);
   auto args_raw = args.release();
   Metrics::GetStats().coordinator_bytes_out.fetch_add(
       args_raw->request->ByteSizeLong(), std::memory_order_relaxed);
-  stub_->async()->MultiSearchIndexPartition(
+  args_raw->stub->async()->MultiSearchIndexPartition(
       &args_raw->context, args_raw->request.get(), &args_raw->response,
-      [args_raw](grpc::Status s) mutable {
+      [args_raw](grpc::Status s) {
         GRPCSuspensionGuard guard(GRPCSuspender::Instance());
         auto args = std::unique_ptr<MultiSearchIndexPartitionArgs>(args_raw);
-        args->callback(s, args->response);
         if (s.ok()) {
           Metrics::GetStats()
               .coordinator_client_search_index_partition_success_cnt++;
@@ -230,7 +262,31 @@ void ClientImpl::MultiSearchIndexPartition(
               .coordinator_client_search_index_partition_failure_latency
               .SubmitSample(std::move(args->latency_sample));
         }
+        // A failed unary RPC delivers no arms. Retry the whole shard once,
+        // before any tracker records an error or cancels the other shards.
+        if (auto retry =
+                GetConsistencyRetry(s, args->context, args->retry_token)) {
+          for (auto &arm : *args->request->mutable_sub_requests()) {
+            arm.set_timeout_ms(retry->timeout_ms);
+          }
+          SendMultiSearch(std::move(args->stub), std::move(args->request),
+                          std::move(args->callback), retry->deadline,
+                          std::nullopt);
+          return;
+        }
+        args->callback(s, args->response);
       });
+}
+
+}  // namespace
+
+void ClientImpl::MultiSearchIndexPartition(
+    std::unique_ptr<MultiSearchIndexPartitionRequest> request,
+    MultiSearchIndexPartitionCallback done, cancel::Token query_token) {
+  auto deadline =
+      absl::Now() + absl::Seconds(query_connection_timeout->GetValue());
+  SendMultiSearch(stub_, std::move(request), std::move(done), deadline,
+                  std::move(query_token));
 }
 
 void ClientImpl::InfoIndexPartition(

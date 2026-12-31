@@ -136,27 +136,31 @@ class TestFtHybridClusterControls(ClusterTestUtils,
             self.config_set("search.enable-partial-results", "yes")
 
     def test_index_fingerprint_mismatch_on_one_shard(self):
-        """The index differing on a single shard, which is what a remote node
-        carrying a different or unknown definition looks like to the
-        coordinator. The other shards are healthy, so with partial results
-        allowed the reply is short rather than absent."""
-        client = self._setup()
-        nominal = self._count(client)
-        assert nominal > 0
+        """One coordinator sends a stale index fingerprint to each remote
+        shard. Partial results may include only its own local matches."""
+        self._setup()
+        nominal = self._hybrid_via(0)
+        assert nominal[0] > 0
 
-        one = self.new_client_for_primary(0)
+        one = self.client_for_primary(0)
         one.execute_command("ft._debug", "CONTROLLED_VARIABLE", "set",
                             "ForceInvalidIndexFingerprint", "yes")
         try:
             self.config_set("search.enable-partial-results", "no")
             with pytest.raises(ResponseError):
-                self._hybrid(client)
+                self._hybrid_via(0)
 
             self.config_set("search.enable-partial-results", "yes")
-            tolerated = self._hybrid(client)
-            assert isinstance(tolerated, list)
-            assert 0 < tolerated[0] < nominal, (
-                "one shard failed, so the reply should be short but not empty")
+            # No early cancellation in this mode. Each remote shard rejects
+            # one two-arm RPC and one retry, independent of the arm count.
+            failures = (
+                "search_coordinator_client_search_index_partition_failure_count")
+            before = one.info("SEARCH")[failures]
+            tolerated = self._hybrid_via(0)
+            attempts = one.info("SEARCH")[failures] - before
+            assert attempts == 2 * (self.CLUSTER_SIZE - 1)
+            assert 0 < tolerated[0] < nominal[0]
+            assert self._keys(tolerated) == set(one.keys("d:*"))
         finally:
             one.execute_command("ft._debug", "CONTROLLED_VARIABLE", "set",
                                 "ForceInvalidIndexFingerprint", "no")

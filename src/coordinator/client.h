@@ -16,6 +16,7 @@
 #include "grpcpp/support/status.h"
 #include "src/coordinator/coordinator.grpc.pb.h"
 #include "src/coordinator/coordinator.pb.h"
+#include "src/utils/cancel.h"
 #include "vmsdk/src/managed_pointers.h"
 
 namespace valkey_search::coordinator {
@@ -38,7 +39,7 @@ class Client {
       SearchIndexPartitionCallback done) = 0;
   virtual void MultiSearchIndexPartition(
       std::unique_ptr<MultiSearchIndexPartitionRequest> request,
-      MultiSearchIndexPartitionCallback done) = 0;
+      MultiSearchIndexPartitionCallback done, cancel::Token query_token) = 0;
   virtual void InfoIndexPartition(
       std::unique_ptr<InfoIndexPartitionRequest> request,
       InfoIndexPartitionCallback done, int timeout_ms = 5000) = 0;
@@ -62,7 +63,8 @@ class ClientImpl : public Client {
       SearchIndexPartitionCallback done) override;
   void MultiSearchIndexPartition(
       std::unique_ptr<MultiSearchIndexPartitionRequest> request,
-      MultiSearchIndexPartitionCallback done) override;
+      MultiSearchIndexPartitionCallback done,
+      cancel::Token query_token) override;
   void InfoIndexPartition(std::unique_ptr<InfoIndexPartitionRequest> request,
                           InfoIndexPartitionCallback done,
                           int timeout_ms = 5000) override;
@@ -70,7 +72,8 @@ class ClientImpl : public Client {
  private:
   vmsdk::UniqueValkeyDetachedThreadSafeContext detached_ctx_;
   std::string address_;
-  std::unique_ptr<Coordinator::StubInterface> stub_;
+  // A checksum retry may outlive the client that started the RPC.
+  std::shared_ptr<Coordinator::StubInterface> stub_;
 };
 
 }  // namespace valkey_search::coordinator

@@ -16,6 +16,7 @@
 #include "src/coordinator/client.h"
 #include "src/coordinator/client_pool.h"
 #include "src/coordinator/server.h"
+#include "src/utils/cancel.h"
 
 namespace valkey_search::coordinator {
 
@@ -36,7 +37,7 @@ class MockClient : public Client {
               (override));
   MOCK_METHOD(void, MultiSearchIndexPartition,
               (std::unique_ptr<MultiSearchIndexPartitionRequest> request,
-               MultiSearchIndexPartitionCallback done),
+               MultiSearchIndexPartitionCallback done, cancel::Token),
               (override));
   MOCK_METHOD(void, InfoIndexPartition,
               (std::unique_ptr<InfoIndexPartitionRequest> request,

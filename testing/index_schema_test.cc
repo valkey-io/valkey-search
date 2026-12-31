@@ -52,6 +52,7 @@
 #include "testing/common.h"
 #include "third_party/hnswlib/hnswlib.h"  // IWYU pragma: keep
 #include "third_party/hnswlib/space_ip.h"
+#include "vmsdk/src/debug.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/testing_infra/module.h"
 #include "vmsdk/src/testing_infra/utils.h"
@@ -1091,6 +1092,101 @@ TEST_P(IndexSchemaBackfillTest, PerformBackfillTest) {
   EXPECT_EQ(index_schema->GetBackfillPercent(),
             test_case.expected_backfill_percent);
   EXPECT_EQ(index_schema->GetStateForInfo(), test_case.expected_state);
+}
+
+TEST_F(IndexSchemaBackfillTest, CountsAllKeysWhenScanExceedsBatchSize) {
+  const std::vector<absl::string_view> prefixes = {"doc:"};
+  EXPECT_CALL(*kMockValkeyModule, DbSize(&fake_ctx_)).WillRepeatedly(Return(2));
+  auto schema =
+      CreateIndexSchema("idx", &fake_ctx_, nullptr, &prefixes).value();
+  EXPECT_CALL(*kMockValkeyModule,
+              Scan(&fake_ctx_, testing::_, testing::_, testing::_))
+      .WillOnce([](ValkeyModuleCtx *ctx, ValkeyModuleScanCursor *,
+                   ValkeyModuleScanCB visit, void *data) {
+        // Both keys in the bucket count, even though neither prefix matches.
+        for (const auto *name : {"other:1", "other:2"}) {
+          auto key = vmsdk::MakeUniqueValkeyString(name);
+          visit(ctx, key.get(), nullptr, data);
+        }
+        return 0;
+      });
+
+  EXPECT_EQ(schema->PerformBackfill(&fake_ctx_, 1), 2);
+  EXPECT_EQ(schema->GetBackfillScannedKeyCount(), 2);
+}
+
+TEST_F(IndexSchemaBackfillTest, ResumesAfterMidBatchOom) {
+  const std::vector<absl::string_view> prefixes = {"doc:"};
+  EXPECT_CALL(*kMockValkeyModule, DbSize(&fake_ctx_)).WillRepeatedly(Return(3));
+  auto schema =
+      CreateIndexSchema("idx", &fake_ctx_, nullptr, &prefixes).value();
+  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(&fake_ctx_))
+      .WillOnce(Return(0))
+      .WillOnce(Return(VALKEYMODULE_CTX_FLAGS_OOM))
+      .WillRepeatedly(Return(0));
+  EXPECT_CALL(*kMockValkeyModule,
+              Scan(&fake_ctx_, testing::_, testing::_, testing::_))
+      .Times(3)
+      .WillRepeatedly([](ValkeyModuleCtx *ctx, ValkeyModuleScanCursor *cursor,
+                         ValkeyModuleScanCB visit, void *data) {
+        // Use non-matching keys to isolate scan progress from writer tasks.
+        auto key =
+            vmsdk::MakeUniqueValkeyString(std::to_string(cursor->cursor));
+        visit(ctx, key.get(), nullptr, data);
+        return ++cursor->cursor < 3;
+      });
+
+  // The interrupted batch reports zero to cron but retains its progress.
+  EXPECT_EQ(schema->PerformBackfill(&fake_ctx_, 3), 0);
+  EXPECT_EQ(schema->GetBackfillScannedKeyCount(), 1);
+  EXPECT_EQ(schema->GetStateForInfo(), "backfill_paused_by_oom");
+
+  EXPECT_EQ(schema->PerformBackfill(&fake_ctx_, 1), 1);
+  EXPECT_EQ(schema->GetBackfillScannedKeyCount(), 2);
+  EXPECT_EQ(schema->GetStateForInfo(), "backfill_in_progress");
+
+  EXPECT_EQ(schema->PerformBackfill(&fake_ctx_, 1), 1);
+  EXPECT_EQ(schema->GetBackfillScannedKeyCount(), 3);
+  EXPECT_EQ(schema->GetStateForInfo(), "ready");
+}
+
+TEST_F(IndexSchemaBackfillTest, StoppedAndZeroSizeBatchesAfterOom) {
+  uint64_t db_size = 2;
+  ON_CALL(*kMockValkeyModule, DbSize(&fake_ctx_))
+      .WillByDefault([&](ValkeyModuleCtx *) { return db_size; });
+  auto schema = CreateIndexSchema("idx", &fake_ctx_).value();
+  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(&fake_ctx_))
+      .WillOnce(Return(VALKEYMODULE_CTX_FLAGS_OOM));
+  EXPECT_CALL(*kMockValkeyModule,
+              Scan(testing::_, testing::_, testing::_, testing::_))
+      .Times(0);
+
+  EXPECT_EQ(schema->PerformBackfill(&fake_ctx_, 1), 0);
+  EXPECT_EQ(schema->GetStateForInfo(), "backfill_paused_by_oom");
+
+  db_size = 5;
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("StopBackfill", "yes"));
+  EXPECT_EQ(schema->PerformBackfill(&fake_ctx_, 1), 0);
+  VMSDK_EXPECT_OK(vmsdk::debug::ControlledSet("StopBackfill", "no"));
+  EXPECT_EQ(schema->GetStateForInfo(), "backfill_paused_by_oom");
+  EXPECT_EQ(schema->GetBackfillDbSize(), 2);
+
+  EXPECT_EQ(schema->PerformBackfill(&fake_ctx_, 0), 0);
+  EXPECT_EQ(schema->GetStateForInfo(), "backfill_in_progress");
+  EXPECT_EQ(schema->GetBackfillDbSize(), 5);
+}
+
+TEST_F(IndexSchemaBackfillTest, DbSizeNeverDecreases) {
+  EXPECT_CALL(*kMockValkeyModule, DbSize(&fake_ctx_))
+      .WillOnce(Return(2))
+      .WillOnce(Return(5))
+      .WillOnce(Return(3));
+  auto schema = CreateIndexSchema("idx", &fake_ctx_).value();
+  EXPECT_EQ(schema->GetBackfillDbSize(), 2);
+  EXPECT_EQ(schema->PerformBackfill(&fake_ctx_, 0), 0);
+  EXPECT_EQ(schema->GetBackfillDbSize(), 5);
+  EXPECT_EQ(schema->PerformBackfill(&fake_ctx_, 0), 0);
+  EXPECT_EQ(schema->GetBackfillDbSize(), 5);
 }
 
 TEST_F(IndexSchemaBackfillTest, PerformBackfill_NoOngoingBackfillTest) {

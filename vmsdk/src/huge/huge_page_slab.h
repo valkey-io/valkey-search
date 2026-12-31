@@ -58,9 +58,15 @@ void ReleaseRegion(char *base, size_t bytes);
 // dev info field).
 int64_t MaterializedBytes();
 
+// The process's transparent-huge-page usage in bytes, read from
+// /proc/self/smaps_rollup. Covers the whole process, not only these regions.
+// The kernel computes it by walking every page table entry of the process while
+// holding the mmap lock, so the cost grows with RSS. It is served only by
+// FT._DEBUG and must not back an info field.
+int64_t ReadAnonHugePages();
+
 // The AnonHugePages value, in bytes, of /proc/<pid>/smaps_rollup text, or 0
-// if absent. Exposed for testing; it backs the "anon_huge_pages_bytes" dev
-// info field.
+// if absent. Exposed for testing.
 int64_t ParseAnonHugePages(absl::string_view smaps_rollup);
 
 // The bracketed (active) word of a sysfs THP setting such as

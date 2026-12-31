@@ -92,6 +92,17 @@ class TestFtDebugCommand(ValkeySearchTestCaseDebugMode):
             14: {'Count': 10, 'Bytes': 140, 'AvgSize': b'14', 'Allocated': 320, 'AvgAllocated': b'32', 'Utilization': 43}
         }
 
+    def test_huge_page_stats(self):
+        client: Valkey = self.server.get_new_client()
+        client.execute_command("CONFIG SET search.info-developer-visible yes")
+        assert "search_anon_huge_pages_bytes" not in client.info("everything")
+        reply = client.execute_command("FT._DEBUG HUGE_PAGE_STATS")
+        stats = {reply[i].decode(): reply[i + 1] for i in range(0, len(reply), 2)}
+        assert set(stats) == {"huge_page_region_bytes", "anon_huge_pages_bytes"}
+        assert all(isinstance(v, int) and v >= 0 for v in stats.values())
+        with pytest.raises(ResponseError):
+            client.execute_command("FT._DEBUG HUGE_PAGE_STATS extra")
+
     def test_ft_debug_denied_without_admin_permissions(self):
         self.client.execute_command(
             "ACL", "SETUSER", "debug_user", "on", ">password",

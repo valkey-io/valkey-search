@@ -22,6 +22,11 @@
             "token": "SHOW_INFO"
           },
           {
+            "name": "HUGE_PAGE_STATS",
+            "type": "pure-token",
+            "token": "HUGE_PAGE_STATS"
+          },
+          {
             "name": "SHOW_CURSORS",
             "type": "pure-token",
             "token": "SHOW_CURSORS"

@@ -39,27 +39,9 @@ constexpr size_t kHugePage = kHugePageBytes;
 
 std::atomic<int64_t> materialized_bytes{0};
 
-// The process's transparent-huge-page usage. The kernel computes it by walking
-// every mapping, holding the mmap lock for reading, so this is a dev field
-// meant for occasional diagnostics. Covers the whole process, not only these
-// regions.
-int64_t ReadAnonHugePages() {
-#ifdef __linux__
-  std::ifstream in("/proc/self/smaps_rollup");
-  std::string text((std::istreambuf_iterator<char>(in)),
-                   std::istreambuf_iterator<char>());
-  return ParseAnonHugePages(text);
-#else
-  return 0;
-#endif
-}
-
 vmsdk::info_field::Integer huge_page_region_bytes(
     "huge", "huge_page_region_bytes",
     vmsdk::info_field::IntegerBuilder().Dev().Computed(MaterializedBytes));
-vmsdk::info_field::Integer anon_huge_pages_bytes(
-    "huge", "anon_huge_pages_bytes",
-    vmsdk::info_field::IntegerBuilder().Dev().Computed(ReadAnonHugePages));
 
 #ifdef __linux__
 // Kernels from 6.18 report this bit when madvised regions are exempt from a
@@ -110,6 +92,17 @@ void ApplyPlacementPolicy(char *base, size_t bytes) {
 
 int64_t MaterializedBytes() {
   return materialized_bytes.load(std::memory_order_relaxed);
+}
+
+int64_t ReadAnonHugePages() {
+#ifdef __linux__
+  std::ifstream in("/proc/self/smaps_rollup");
+  std::string text((std::istreambuf_iterator<char>(in)),
+                   std::istreambuf_iterator<char>());
+  return ParseAnonHugePages(text);
+#else
+  return 0;
+#endif
 }
 
 int64_t ParseAnonHugePages(absl::string_view smaps_rollup) {

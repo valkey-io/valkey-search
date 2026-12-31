@@ -21,6 +21,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
+#include "results_reply.h"
 #include "src/commands/commands.h"
 #include "src/commands/ft_search_parser.h"
 #include "src/indexes/index_base.h"
@@ -56,19 +57,14 @@ void ReplyWithStringView(ValkeyModuleCtx *ctx, absl::string_view str) {
   ValkeyModule_ReplyWithStringBuffer(ctx, str.data(), str.size());
 }
 
-void ReplyAvailNeighbors(ValkeyModuleCtx *ctx,
-                         const query::SearchResult &search_result,
-                         const query::SearchParameters &parameters) {
+// A fanout sums shard counts, so a vector query's total is capped at k.
+size_t TotalResults(const query::SearchResult &search_result,
+                    const query::SearchParameters &parameters) {
   if (parameters.IsNonVectorQuery()) {
-    ValkeyModule_ReplyWithLongLong(ctx, search_result.total_count);
-  } else {
-    ValkeyModule_ReplyWithLongLong(
-        ctx,
-        std::min(search_result.total_count, static_cast<size_t>(parameters.k)));
+    return search_result.total_count;
   }
+  return std::min(search_result.total_count, static_cast<size_t>(parameters.k));
 }
-
-void ReplyScoreTopLevel(ValkeyModuleCtx *ctx, float score);
 
 void ReplyScore(ValkeyModuleCtx *ctx, ValkeyModuleString &score_as,
                 const indexes::Neighbor &neighbor) {
@@ -80,32 +76,11 @@ void ReplyScore(ValkeyModuleCtx *ctx, ValkeyModuleString &score_as,
   ReplyWithStringView(ctx, score_value);
 }
 
-// Reply with just the score value as a top-level element (Redis WITHSCORES
-// format: score appears between document ID and attributes array).
-void ReplyScoreTopLevel(ValkeyModuleCtx *ctx, float score) {
-  auto score_value = expr::FormatDouble(score);
-  ReplyWithStringView(ctx, score_value);
-}
-
-// If the SORTBY field matches the VR distance alias, returns the formatted
-// distance for this neighbor (to be emitted with the numeric '#' prefix for
-// WITHSORTKEYS). Returns std::nullopt when the SORTBY field is not the VR
-// alias or the neighbor has no VR distance (has_vr_distance is false), so
-// callers fall back to GetSortKeyValue(). vr_field is the single VR score
-// field name (empty when the query has no VR predicate).
-std::optional<std::string> GetVrSortKeyValue(const indexes::Neighbor &neighbor,
-                                             const SearchCommand &command,
-                                             const std::string &vr_field) {
-  if (!command.sortby_parameter.has_value()) {
-    return std::nullopt;
-  }
-  if (vr_field.empty() || vr_field != command.sortby_parameter->field) {
-    return std::nullopt;
-  }
-  if (!HasVrDistance(neighbor)) {
-    return std::nullopt;
-  }
-  return expr::FormatDouble(neighbor.distance);
+// Whether the sort key is the neighbor's VR distance (SORTBY on the VR alias).
+bool IsVrSortKey(const indexes::Neighbor &neighbor,
+                 const SearchCommand &command, const std::string &vr_field) {
+  return command.sortby_parameter.has_value() && !vr_field.empty() &&
+         vr_field == command.sortby_parameter->field && HasVrDistance(neighbor);
 }
 
 // WITHSORTKEYS prefixes each sort key by the SORTBY field's declared type:
@@ -134,8 +109,8 @@ bool IsSortByFieldNumeric(const SearchCommand &command,
 
 // Returns std::nullopt when the query has no SORTBY or the document lacks the
 // sort field.
-std::optional<std::string> GetSortKeyValue(const indexes::Neighbor &neighbor,
-                                           const query::SortByKey &sortby_key) {
+std::optional<absl::string_view> GetSortKeyValue(
+    const indexes::Neighbor &neighbor, const query::SortByKey &sortby_key) {
   if (!neighbor.attribute_contents.has_value()) {
     return std::nullopt;
   }
@@ -145,7 +120,7 @@ std::optional<std::string> GetSortKeyValue(const indexes::Neighbor &neighbor,
     return std::nullopt;
   }
 
-  return std::string(vmsdk::ToStringView(it->second.value.get()));
+  return vmsdk::ToStringView(it->second.value.get());
 }
 
 template <typename Comparator>
@@ -326,11 +301,14 @@ class CursorSearchResult : public Cursor {
                  const std::shared_ptr<IndexSchema> &index_schema,
                  size_t count) override {
     size_t n = std::min(count, RemainingRows());
-    ValkeyModule_ReplyWithArray(ctx, n + 1);
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(n));
+    // RESP3 reports total_results 0, like Redis Search.
+    auto reply = ResultsReply::Create(ctx, ResultsReply::Layout::kRows,
+                                      command_->ReplyColumns());
+    reply->Begin(0, n);
     command_->index_schema = index_schema;
-    command_->ReplyRows(ctx, command_->search_result, next_, next_ + n);
+    command_->ReplyRows(ctx, *reply, command_->search_result, next_, next_ + n);
     command_->index_schema = nullptr;
+    reply->End();
     // Hand back what the rows just replied were holding, rather than keeping
     // it until the whole cursor is destroyed.
     ReleaseRows(next_, next_ + n);
@@ -354,25 +332,30 @@ class CursorSearchResult : public Cursor {
 
 }  // namespace
 
-SearchCommand::RowFormat SearchCommand::GetRowFormat() const {
+SearchCommand::RowFormat SearchCommand::GetRowFormat(int resp_version) const {
+  const bool resp3 = resp_version == ResultsReply::kResp3;
   RowFormat format;
   format.has_relevance = ScoreIsRelevance();
   // The vector-distance sort key is numeric ('#').
   format.sort_by_vec_score =
       !IsNonVectorQuery() && sortby_parameter.has_value() && score_as &&
       sortby_parameter->field == vmsdk::ToStringView(score_as.get());
-  if (with_sort_keys && !no_content) {
-    format.sort_key_prefix = VALKEY_SEARCH_COMPATIBILITY_FIX(
-        1, 3, 0, "ft_search_sortkey_type_prefix",
-        [&]() -> std::string {
-          return IsSortByFieldNumeric(*this, format.sort_by_vec_score) ? "#"
-                                                                       : "$";
-        },
-        [&]() -> std::string { return "#"; });
+  // RESP2 omits the sort key under NOCONTENT; skipping keeps compat counters.
+  if (with_sort_keys && (resp3 || !no_content)) {
+    auto type_prefix = [&]() {
+      return IsSortByFieldNumeric(*this, format.sort_by_vec_score) ? '#' : '$';
+    };
+    // RESP3 has no legacy clients, so it always follows Redis Search.
+    format.sort_key_prefix = resp3
+                                 ? type_prefix()
+                                 : VALKEY_SEARCH_COMPATIBILITY_FIX(
+                                       1, 3, 0, "ft_search_sortkey_type_prefix",
+                                       type_prefix, [&]() { return '#'; });
     // Issue #1353 item 5.
-    format.nil_absent_sort_key = VALKEY_SEARCH_COMPATIBILITY_FIX(
-        1, 3, 0, "ft_search_sortkey_nil", [&]() { return true; },
-        [&]() { return false; });
+    format.nil_absent_sort_key =
+        resp3 || VALKEY_SEARCH_COMPATIBILITY_FIX(
+                     1, 3, 0, "ft_search_sortkey_nil", [&]() { return true; },
+                     [&]() { return false; });
   }
   if (sortby_parameter.has_value()) {
     format.sortby_key.emplace(*index_schema, sortby_parameter->field);
@@ -383,121 +366,75 @@ SearchCommand::RowFormat SearchCommand::GetRowFormat() const {
   return format;
 }
 
-size_t SearchCommand::RowElementCount() const {
-  size_t count = 1;  // Document ID
-  if (with_scores) {
-    ++count;
+bool SearchCommand::SortKey(const indexes::Neighbor &neighbor,
+                            const RowFormat &format, std::string &buffer,
+                            char &prefix, absl::string_view &value) const {
+  prefix = format.sort_key_prefix;
+  if (format.sort_by_vec_score ||
+      IsVrSortKey(neighbor, *this, format.vr_field)) {
+    buffer = expr::FormatDouble(neighbor.distance);
+    value = buffer;
+    return true;
   }
-  if (!no_content) {
-    if (with_sort_keys) {
-      ++count;
-    }
-    ++count;  // Fields array
+  std::optional<absl::string_view> field_value;
+  if (format.sortby_key.has_value()) {
+    field_value = GetSortKeyValue(neighbor, *format.sortby_key);
   }
-  return count;
+  value = field_value.value_or("");
+  return field_value.has_value() || !format.nil_absent_sort_key;
 }
 
 SearchCommand::ReturnFields SearchCommand::CollectReturnFields(
-    const indexes::Neighbor &neighbor, const RowFormat &format) const {
+    const indexes::Neighbor &neighbor, const RowFormat &format,
+    bool unique_names) const {
   const bool is_vector = !IsNonVectorQuery();
   const auto &contents = neighbor.attribute_contents.value();
   ReturnFields fields;
-  for (const auto &return_attribute : return_attributes) {
+  for (auto itr = return_attributes.begin(); itr != return_attributes.end();
+       ++itr) {
+    const auto &return_attribute = *itr;
     absl::string_view ret_id =
         vmsdk::ToStringView(return_attribute.identifier.get());
+    absl::string_view name = vmsdk::ToStringView(return_attribute.alias.get());
+    if (unique_names &&
+        std::any_of(return_attributes.begin(), itr, [&](const auto &earlier) {
+          return vmsdk::ToStringView(earlier.alias.get()) == name;
+        })) {
+      continue;
+    }
     if (is_vector && vmsdk::ToStringView(score_as.get()) == ret_id) {
-      fields.push_back(
-          {.name = vmsdk::ToStringView(return_attribute.alias.get()),
-           .is_distance = true});
+      fields.push_back({.name = name, .is_distance = true});
       continue;
     }
     if (!format.vr_field.empty() && ret_id == format.vr_field) {
       if (HasVrDistance(neighbor)) {
-        fields.push_back(
-            {.name = vmsdk::ToStringView(return_attribute.alias.get()),
-             .is_distance = true});
+        fields.push_back({.name = name, .is_distance = true});
       }
       continue;
     }
     auto it = contents.find(ret_id);
     if (it != contents.end()) {
       fields.push_back(
-          {.name = vmsdk::ToStringView(return_attribute.alias.get()),
-           .value = vmsdk::ToStringView(it->second.value.get())});
+          {.name = name, .value = vmsdk::ToStringView(it->second.value.get())});
     }
   }
   return fields;
 }
 
-size_t SearchCommand::ReplyRowElements(ValkeyModuleCtx *ctx,
-                                       const indexes::Neighbor &neighbor,
-                                       const RowFormat &format) const {
-  // Document ID
-  ReplyWithStringView(ctx, *neighbor.external_id);
-  size_t elements = 1;
-
-  // Score as top-level element when WITHSCORES is specified
-  if (with_scores) {
-    ReplyScoreTopLevel(ctx, format.has_relevance ? neighbor.score : 0.0f);
-    ++elements;
-  }
-  if (no_content) {
-    return elements;
-  }
-
-  // Prefix the sort key: '#' for NUMERIC fields, '$' for string fields
-  // (RediSearch-compatible). A SORTBY on the VR distance alias must emit the
-  // formatted distance (Neighbor::distance) with the numeric '#' prefix; it
-  // is not in attribute_contents, so GetSortKeyValue() would return "".
-  if (with_sort_keys) {
-    std::optional<std::string> vr_value =
-        GetVrSortKeyValue(neighbor, *this, format.vr_field);
-    std::optional<std::string> value;
-    std::string prefix = format.sort_key_prefix;
-    if (vr_value.has_value()) {
-      value = std::move(vr_value);
-      prefix = "#";
-    } else if (format.sort_by_vec_score) {
-      value = expr::FormatDouble(neighbor.distance);
-    } else if (format.sortby_key.has_value()) {
-      value = GetSortKeyValue(neighbor, *format.sortby_key);
-    }
-    if (!value.has_value() && format.nil_absent_sort_key) {
-      ValkeyModule_ReplyWithNull(ctx);
+void SearchCommand::ReplyAttributes(ValkeyModuleCtx *ctx,
+                                    const indexes::Neighbor &neighbor,
+                                    const RowFormat &format,
+                                    bool as_map) const {
+  auto reply_header = [&](size_t pairs) {
+    if (as_map) {
+      ValkeyModule_ReplyWithMap(ctx, pairs);
     } else {
-      ReplyWithStringView(ctx, prefix + value.value_or(""));
+      ValkeyModule_ReplyWithArray(ctx, 2 * pairs);
     }
-    ++elements;
-  }
-
-  // Vector queries also reply the distance, as the score_as field. A
-  // standalone/compound VR query (no KNN) instead reports its distance under
-  // the $yield_distance_as (or AS) name (format.vr_field), and only for a
-  // neighbor that carries a VR distance (not a non-VR OR-branch match outside
-  // the radius).
-  const bool is_vector = !IsNonVectorQuery();
-  const bool emit_vr_field =
-      !format.vr_field.empty() && HasVrDistance(neighbor);
-  const auto &contents = neighbor.attribute_contents.value();
-  if (return_attributes.empty()) {
-    ValkeyModule_ReplyWithArray(ctx, 2 * contents.size() + (is_vector ? 2 : 0) +
-                                         (emit_vr_field ? 2 : 0));
-    if (is_vector) {
-      ReplyScore(ctx, *score_as, neighbor);
-    }
-    if (emit_vr_field) {
-      ReplyWithStringView(ctx, format.vr_field);
-      auto score_value = expr::FormatDouble(neighbor.distance);
-      ReplyWithStringView(ctx, score_value);
-    }
-    for (const auto &attribute_content : contents) {
-      ValkeyModule_ReplyWithString(ctx,
-                                   attribute_content.second.GetIdentifier());
-      ValkeyModule_ReplyWithString(ctx, attribute_content.second.value.get());
-    }
-  } else {
-    const ReturnFields fields = CollectReturnFields(neighbor, format);
-    ValkeyModule_ReplyWithArray(ctx, 2 * fields.size());
+  };
+  if (!return_attributes.empty()) {
+    const ReturnFields fields = CollectReturnFields(neighbor, format, as_map);
+    reply_header(fields.size());
     for (const auto &field : fields) {
       ReplyWithStringView(ctx, field.name);
       if (field.is_distance) {
@@ -507,43 +444,110 @@ size_t SearchCommand::ReplyRowElements(ValkeyModuleCtx *ctx,
         ReplyWithStringView(ctx, field.value);
       }
     }
+    return;
   }
-  return elements + 1;
+  // Vector queries also reply the distance, as the score_as field. A
+  // standalone/compound VR query (no KNN) instead reports its distance under
+  // the $yield_distance_as (or AS) name (format.vr_field), and only for a
+  // neighbor that carries a VR distance (not a non-VR OR-branch match outside
+  // the radius).
+  const bool is_vector = !IsNonVectorQuery();
+  const bool emit_vr_field =
+      !format.vr_field.empty() && HasVrDistance(neighbor);
+  const auto &contents = neighbor.attribute_contents.value();
+  // A map can't repeat the distance's name; Redis Search drops the field.
+  auto skipped = [&](absl::string_view name) {
+    return as_map &&
+           ((is_vector && name == vmsdk::ToStringView(score_as.get())) ||
+            (emit_vr_field && name == format.vr_field));
+  };
+  size_t pairs = contents.size() + is_vector + emit_vr_field;
+  if (as_map) {
+    for (const auto &attribute_content : contents) {
+      pairs -= skipped(attribute_content.first);
+    }
+  }
+  reply_header(pairs);
+  if (is_vector) {
+    ReplyScore(ctx, *score_as, neighbor);
+  }
+  if (emit_vr_field) {
+    ReplyWithStringView(ctx, format.vr_field);
+    auto score_value = expr::FormatDouble(neighbor.distance);
+    ReplyWithStringView(ctx, score_value);
+  }
+  for (const auto &attribute_content : contents) {
+    if (skipped(attribute_content.first)) {
+      continue;
+    }
+    ValkeyModule_ReplyWithString(ctx, attribute_content.second.GetIdentifier());
+    ValkeyModule_ReplyWithString(ctx, attribute_content.second.value.get());
+  }
 }
 
-void SearchCommand::ReplyRows(ValkeyModuleCtx *ctx,
+class SearchCommand::RowFields : public ResultsReply::Fields {
+ public:
+  RowFields(const SearchCommand &command, const indexes::Neighbor &neighbor,
+            const RowFormat &format)
+      : command_(command), neighbor_(neighbor), format_(format) {}
+  void Reply(ValkeyModuleCtx *ctx, bool as_map) const override {
+    command_.ReplyAttributes(ctx, neighbor_, format_, as_map);
+  }
+
+ private:
+  const SearchCommand &command_;
+  const indexes::Neighbor &neighbor_;
+  const RowFormat &format_;
+};
+
+ResultsReply::Columns SearchCommand::ReplyColumns() const {
+  return {.id = true,
+          .score = with_scores,
+          .sort_key = with_sort_keys,
+          .fields = !no_content};
+}
+
+void SearchCommand::ReplyRows(ValkeyModuleCtx *ctx, ResultsReply &reply,
                               const query::SearchResult &search_result,
                               size_t start, size_t end) const {
-  ReplyRows(ctx, search_result, start, end, GetRowFormat());
+  ReplyRows(ctx, reply, search_result, start, end,
+            GetRowFormat(reply.RespVersion()));
 }
 
-void SearchCommand::ReplyRows(ValkeyModuleCtx *ctx,
+void SearchCommand::ReplyRows(ValkeyModuleCtx *ctx, ResultsReply &reply,
                               const query::SearchResult &search_result,
                               size_t start, size_t end,
                               const RowFormat &format) const {
+  std::string sort_key_buffer;
   for (auto i = start; i < end; ++i) {
-    ValkeyModule_ReplyWithArray(ctx, RowElementCount());
-    [[maybe_unused]] size_t replied =
-        ReplyRowElements(ctx, search_result.neighbors[i], format);
-    DCHECK_EQ(replied, RowElementCount());
+    const auto &neighbor = search_result.neighbors[i];
+    RowFields fields(*this, neighbor, format);
+    ResultsReply::Row row;
+    row.id = neighbor.external_id->Str();
+    row.score = format.has_relevance ? neighbor.score : 0.0;
+    if (with_sort_keys) {
+      row.sort_key_nil = !SortKey(neighbor, format, sort_key_buffer,
+                                  row.sort_key_prefix, row.sort_key);
+    }
+    row.fields = &fields;
+    reply.AddRow(row);
   }
 }
 
-// Without a cursor the reply is [total, row elements...], with each row's
-// elements inline. With WITHCURSOR it is [total, [row...], cursor_id].
 // SendReply respects the Limit, see https://valkey.io/commands/ft.search/
 void SearchCommand::SendReply(ValkeyModuleCtx *ctx,
                               query::SearchResult &search_result) {
   // Increment success counter.
   ++Metrics::GetStats().query_successful_requests_cnt;
 
+  auto reply =
+      ResultsReply::Create(ctx,
+                           cursor_options ? ResultsReply::Layout::kSearchCursor
+                                          : ResultsReply::Layout::kSearch,
+                           ReplyColumns());
   if (query::ShouldReturnNoResults(*this)) {
-    ValkeyModule_ReplyWithArray(ctx, cursor_options ? 3 : 1);
-    ValkeyModule_ReplyWithLongLong(ctx, search_result.total_count);
-    if (cursor_options) {
-      ValkeyModule_ReplyWithArray(ctx, 0);
-      ValkeyModule_ReplyWithLongLong(ctx, 0);
-    }
+    reply->Begin(TotalResults(search_result, *this), 0);
+    reply->End();
     return;
   }
 
@@ -564,33 +568,22 @@ void SearchCommand::SendReply(ValkeyModuleCtx *ctx,
   if (inkeys.has_value()) {
     ApplyInkeysFilter(search_result, *inkeys);
   }
-  const auto format = GetRowFormat();
+  const auto format = GetRowFormat(reply->RespVersion());
   if (!skip_content && format.sortby_key.has_value()) {
     ApplySorting(search_result.neighbors, *this, *format.sortby_key);
   }
 
   auto range = search_result.GetSerializationRange(*this);
-  if (!cursor_options) {
-    const size_t expected = 1 + range.count() * RowElementCount();
-    ValkeyModule_ReplyWithArray(ctx, expected);
-    ReplyAvailNeighbors(ctx, search_result, *this);
-    size_t elements = 1;
-    for (auto i = range.start_index; i < range.end_index; ++i) {
-      elements += ReplyRowElements(ctx, search_result.neighbors[i], format);
-    }
-    DCHECK_EQ(elements, expected);
-    return;
-  }
-
+  // WITHCURSOR replies at most COUNT rows now and keeps the rest in a cursor.
   const size_t count =
-      std::min(static_cast<size_t>(cursor_options->count), range.count());
-  ValkeyModule_ReplyWithArray(ctx, 3);
-  ReplyAvailNeighbors(ctx, search_result, *this);
-  ValkeyModule_ReplyWithArray(ctx, count);
-  ReplyRows(ctx, search_result, range.start_index, range.start_index + count,
-            format);
+      cursor_options
+          ? std::min(static_cast<size_t>(cursor_options->count), range.count())
+          : range.count();
+  reply->Begin(TotalResults(search_result, *this), count);
+  ReplyRows(ctx, *reply, search_result, range.start_index,
+            range.start_index + count, format);
   if (count == range.count()) {
-    ValkeyModule_ReplyWithLongLong(ctx, 0);
+    reply->End();
     return;
   }
   // The cursor keeps this command, including its search_result.
@@ -600,7 +593,7 @@ void SearchCommand::SendReply(ValkeyModuleCtx *ctx,
       range.end_index);
   auto id =
       CursorTable::Instance().Insert(std::move(cursor), db_num, absl::Now());
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(id));
+  reply->End(id);
 }
 
 absl::Status FTSearchCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,

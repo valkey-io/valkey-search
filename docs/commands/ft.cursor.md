@@ -30,6 +30,8 @@ A cursor is destroyed when its last row has been read, when it is deleted with `
 
 A row of an `FT.AGGREGATE` or `FT.HYBRID` cursor is an array of field/value pairs. A row of an `FT.SEARCH` cursor is an array containing the elements for one key of a non-cursor `FT.SEARCH` response, i.e. the key name followed by the optional score, the optional sort key and the array of field/value pairs.
 
+With RESP3, the first element of the reply to an `FT.SEARCH` or `FT.AGGREGATE` cursor is the Redis Search compatible map described for those commands, with `total_results` 0. `FT.HYBRID` cursors reply in the format above.
+
 `FT.CURSOR DEL` returns OK. It applies the same checks as `FT.CURSOR READ`: `<index-name>` must name an existing index, which need not be the cursor's own, the cursor must belong to the currently selected database, and the user must have permission to read the cursor's index.
 
 ### Errors

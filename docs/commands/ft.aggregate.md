@@ -136,6 +136,10 @@ If `WITHCURSOR` was specified, then the output is an array of two elements:
 | `[0][N]` | Array   | The last record: its field/value pairs.                                                                                                               |
 | `[1]`    | Integer | The cursor id to pass to [`FT.CURSOR READ`](ft.cursor.md), or 0 if this reply contains all the remaining records, in which case no cursor is created. |
 
+### RESP3
+
+With RESP3 (`HELLO 3`), the output is a Redis Search compatible map: `{attributes: [], warning: [], total_results, format: "STRING", results}`. `total_results` is the number of records output by the final processing stage, and each entry in `results` is a map holding the record's field/value pairs under `extra_attributes` and an empty `values` array. With `WITHCURSOR`, the output is a two element array of the map, holding the first batch of records, and the cursor id.
+
 ## Examples
 
 Count the products in each category and total their prices, most numerous category first:

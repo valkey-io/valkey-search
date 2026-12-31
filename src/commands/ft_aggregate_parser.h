@@ -82,8 +82,9 @@ struct AggregateParameters : public expr::Expression::CompileContext,
   AggregateParameters(int db_num) : QueryCommand(db_num){};
   absl::Status ParseCommand(vmsdk::ArgsIterator& itr) override;
   void SendReply(ValkeyModuleCtx* ctx, query::SearchResult& result) override;
-  // Replies [count, row...] with the first `count` records, removing them.
-  void ReplyRecords(ValkeyModuleCtx* ctx, RecordSet& records, size_t count);
+  // Replies and removes the first `count` records; total_results is RESP3-only.
+  void ReplyRecords(ValkeyModuleCtx* ctx, RecordSet& records, size_t count,
+                    size_t total_results);
   bool loadall_{false};
   // A record column the pipeline needs but the reply must not carry.
   // FT.HYBRID registers its fused score as a column so SORTBY/APPLY/FILTER
@@ -112,7 +113,8 @@ struct AggregateParameters : public expr::Expression::CompileContext,
 
   // Set by FT.HYBRID, which embeds these parameters for its pipeline. Unlike
   // FT.AGGREGATE it is new in 1.3.0, so it has no older release to emulate:
-  // its reply is written under an options::ScopedMinimumRelease.
+  // its reply is written under an options::ScopedMinimumRelease. It also keeps
+  // its RESP2 reply shape under RESP3.
   bool hybrid_{false};
 
   absl::StatusOr<expr::Value> GetParam(

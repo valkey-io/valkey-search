@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdlib>
 
-#include "absl/cleanup/cleanup.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -174,11 +173,6 @@ absl::Status PerformRDBLoad(ValkeyModuleCtx *ctx, SafeRDB *rdb, int encver) {
   Metrics::GetStats().rdb_restore_completed_indexes = 0;
   Metrics::GetStats().rdb_restore_current_index_keys_total = 0;
   Metrics::GetStats().rdb_restore_current_index_keys_loaded = 0;
-  // Clear progress tracking on every exit path (success or failure) so a
-  // stale residual can't leak into the at-rest number_of_indexes metric.
-  absl::Cleanup clear_restore_progress = [] {
-    Metrics::GetStats().rdb_restore_in_progress = false;
-  };
 
   // Begin RDBSection iteration
   RDBSectionIter it(rdb, rdb_section_count);
@@ -206,31 +200,38 @@ absl::Status PerformRDBLoad(ValkeyModuleCtx *ctx, SafeRDB *rdb, int encver) {
     }
   }
 
-  // Restore progress counters are cleared by clear_restore_progress above.
+  // Mark restore as complete (all indexes loaded successfully)
+  Metrics::GetStats().rdb_restore_in_progress = false;
   Metrics::GetStats().rdb_last_restore_aux_load_duration_ms =
       absl::ToInt64Milliseconds(absl::Now() - rdb_load_start);
 
   return absl::OkStatus();
 }
 
-vmsdk::UniqueValkeyDetachedThreadSafeContext CreateRDBDetachedContext(
-    ValkeyModuleIO *rdb) {
+absl::StatusOr<vmsdk::UniqueValkeyDetachedThreadSafeContext>
+CreateRDBDetachedContext(ValkeyModuleIO *rdb) {
   /* Wrap the RDB context in a detached context to ensure we have a client. */
   auto ctx = ValkeyModule_GetContextFromIO(rdb);
-  return vmsdk::MakeUniqueValkeyDetachedThreadSafeContext(ctx);
+  return vmsdk::MakeUniqueValkeyDetachedThreadSafeContext(
+      ValkeyModule_GetDetachedThreadSafeContext(ctx));
 }
 
 int AuxLoadCallback(ValkeyModuleIO *rdb, int encver, int when) {
   auto ctx = CreateRDBDetachedContext(rdb);
+  if (!ctx.ok()) {
+    VMSDK_LOG(WARNING, nullptr)
+        << "Could not create RDB load context: " << ctx.status().message();
+    return VALKEYMODULE_ERR;
+  }
   SafeRDB safe_rdb(rdb);
-  auto result = PerformRDBLoad(ctx.get(), &safe_rdb, encver);
+  auto result = PerformRDBLoad(ctx.value().get(), &safe_rdb, encver);
   if (result.ok()) {
     Metrics::GetStats().rdb_load_success_cnt++;
 
     return VALKEYMODULE_OK;
   }
   Metrics::GetStats().rdb_load_failure_cnt++;
-  VMSDK_LOG_EVERY_N_SEC(WARNING, ctx.get(), 0.1)
+  VMSDK_LOG_EVERY_N_SEC(WARNING, ctx.value().get(), 0.1)
       << "Failed to load ValkeySearch aux section from RDB: "
       << result.message();
   return VALKEYMODULE_ERR;

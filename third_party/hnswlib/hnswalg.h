@@ -46,7 +46,7 @@ class HierarchicalNSW
   static const unsigned char DELETE_MARK = 0x01;
   static const unsigned int ENCODING_VERSION = 0;
 
-  size_t max_elements_{0};
+  std::atomic<size_t> max_elements_{0};
   mutable std::atomic<size_t> cur_element_count_{
       0};  // current number of elements
   size_t size_data_per_element_{0};
@@ -128,7 +128,7 @@ class HierarchicalNSW
         element_levels_(max_elements),
         normalized_(normalized),
         allow_replace_deleted_(allow_replace_deleted) {
-    max_elements_ = max_elements;
+    max_elements_.store(max_elements, std::memory_order_relaxed);
     num_deleted_ = 0;
     vector_size_ = s->get_data_size();
     fstdistfunc_ = s->get_dist_func();
@@ -387,7 +387,9 @@ class HierarchicalNSW
     return (int)r;
   }
 
-  size_t getMaxElements() { return max_elements_; }
+  size_t getMaxElements() const {
+    return max_elements_.load(std::memory_order_relaxed);
+  }
 
   size_t getCurrentElementCount() { return cur_element_count_; }
 
@@ -1022,7 +1024,7 @@ class HierarchicalNSW
     // Reallocate all other layers
     linkLists_->resize(new_max_elements);
 
-    max_elements_ = new_max_elements;
+    max_elements_.store(new_max_elements, std::memory_order_relaxed);
   }
 
   size_t indexFileSize() const {
@@ -1058,7 +1060,7 @@ class HierarchicalNSW
                          const SavedVectorSerializer &serializer) {
     data_model::HNSWIndexHeader header;
     header.set_offset_level_0(offsetLevel0_);
-    header.set_max_elements(max_elements_);
+    header.set_max_elements(max_elements_.load(std::memory_order_relaxed));
     header.set_curr_element_count(cur_element_count_);
     header.set_serialize_size_data_per_element(
         serialize_size_data_per_element_);
@@ -1085,8 +1087,9 @@ class HierarchicalNSW
 
     // Resize internal data structures to match the true max elements so
     // that the saved index is self-consistent.
-    data_level0_memory_->resize(max_elements_);
-    linkLists_->resize(max_elements_);
+    const size_t max_elements = max_elements_.load(std::memory_order_relaxed);
+    data_level0_memory_->resize(max_elements);
+    linkLists_->resize(max_elements);
     std::vector<char> buf(serialize_size_data_per_element_);
     for (int i = 0; i < cur_element_count_; i++) {
       memcpy(buf.data(), (*data_level0_memory_)[i], size_links_level0_);
@@ -1151,7 +1154,7 @@ class HierarchicalNSW
 
     // --- Read raw header fields (untrusted) ---
     offsetLevel0_ = header->offset_level_0();
-    max_elements_ = header->max_elements();
+    const size_t header_max_elements = header->max_elements();
     size_t target_element_count = header->curr_element_count();
     cur_element_count_ = 0;
     serialize_size_data_per_element_ =
@@ -1188,8 +1191,8 @@ class HierarchicalNSW
     // the caller-requested cap and the file's recorded capacity.
     size_t cur_count = target_element_count;
     size_t max_elements =
-        std::max(cur_count, std::max(max_elements_i, max_elements_));
-    max_elements_ = max_elements;
+        std::max(cur_count, std::max(max_elements_i, header_max_elements));
+    max_elements_.store(max_elements, std::memory_order_relaxed);
 
     // --- Header validation (the kill switch lives inside loadCheck) ---
     {
@@ -1216,7 +1219,7 @@ class HierarchicalNSW
       }
 
       // Element-count / level / entry-point consistency.
-      loadCheck(target_element_count <= max_elements_,
+      loadCheck(target_element_count <= max_elements,
                 "curr_element_count exceeds max_elements");
       int max_level = maxlevel_.load(std::memory_order_relaxed);
       if (target_element_count == 0) {
@@ -1235,11 +1238,11 @@ class HierarchicalNSW
       // Guard every load allocation against size_t overflow / address-space
       // wraparound, which also bounds an absurd element count.
       loadCheck(size_data_per_element_ > 0, "size_data_per_element is 0");
-      loadCheck(max_elements_ <= SIZE_MAX / size_data_per_element_,
+      loadCheck(max_elements <= SIZE_MAX / size_data_per_element_,
                 "level-0 allocation size overflows");
-      loadCheck(max_elements_ <= SIZE_MAX / sizeof(void *),
+      loadCheck(max_elements <= SIZE_MAX / sizeof(void *),
                 "linkLists allocation size overflows");
-      loadCheck(max_elements_ <= SIZE_MAX / sizeof(int),
+      loadCheck(max_elements <= SIZE_MAX / sizeof(int),
                 "element_levels allocation size overflows");
     }
 
@@ -1831,7 +1834,7 @@ class HierarchicalNSW
         return existingInternalId;
       }
 
-      if (cur_element_count_ >= max_elements_) {
+      if (cur_element_count_ >= max_elements_.load(std::memory_order_relaxed)) {
         throw std::runtime_error(
             "The number of elements exceeds the specified limit");
       }
@@ -1872,6 +1875,8 @@ class HierarchicalNSW
 
     if ((signed)currObj != -1) {
       if (curlevel < maxlevelcopy) {
+        const size_t max_elements =
+            max_elements_.load(std::memory_order_relaxed);
         dist_t curdist =
             EvaluateDistance(data_point, GetDataByInternalId(currObj));
         for (int level = maxlevelcopy; level > curlevel; level--) {
@@ -1886,7 +1891,7 @@ class HierarchicalNSW
             tableint *datal = (tableint *)(data + 1);
             for (int i = 0; i < size; i++) {
               tableint cand = datal[i];
-              if (cand < 0 || cand > max_elements_)
+              if (cand < 0 || cand > max_elements)
                 throw std::runtime_error("cand error");
               dist_t d =
                   EvaluateDistance(data_point, GetDataByInternalId(cand));
@@ -1970,6 +1975,7 @@ class HierarchicalNSW
     tableint currObj = enterpoint_node_.load(std::memory_order_acquire);
     dist_t curdist = EvaluateDistance(query_data, GetDataByInternalId(currObj));
 
+    const size_t max_elements = max_elements_.load(std::memory_order_relaxed);
     for (int level = element_levels_[currObj]; level > 0; level--) {
       bool changed = true;
       while (changed) {
@@ -1984,7 +1990,7 @@ class HierarchicalNSW
         tableint *datal = (tableint *)(data + 1);
         for (int i = 0; i < size; i++) {
           tableint cand = datal[i];
-          if (cand < 0 || cand > max_elements_)
+          if (cand < 0 || cand > max_elements)
             throw std::runtime_error("cand error");
           dist_t d = EvaluateDistance(query_data, GetDataByInternalId(cand));
           if (d < curdist) {
@@ -2037,6 +2043,7 @@ class HierarchicalNSW
       return result;
     }
 
+    const size_t max_elements = max_elements_.load(std::memory_order_relaxed);
     for (int level = element_levels_[currObj]; level > 0; level--) {
       bool changed = true;
       while (changed) {
@@ -2051,7 +2058,7 @@ class HierarchicalNSW
         tableint *datal = (tableint *)(data + 1);
         for (int i = 0; i < size; i++) {
           tableint cand = datal[i];
-          if (cand < 0 || cand > max_elements_)
+          if (cand < 0 || cand > max_elements)
             throw std::runtime_error("cand error");
           dist_t d = EvaluateDistance(query_data, GetDataByInternalId(cand));
           if (stop_condition.observe_distance(d)) {

@@ -618,7 +618,6 @@ absl::Status VectorBase::ValidateProto(const data_model::Attribute &attribute) {
 }
 
 std::unique_ptr<data_model::Index> VectorBase::ToProto() const {
-  absl::ReaderMutexLock lock(&key_to_metadata_mutex_);
   auto index_proto = std::make_unique<data_model::Index>();
   auto vector_index = std::make_unique<data_model::VectorIndex>();
   vector_index->set_normalize(normalize_);

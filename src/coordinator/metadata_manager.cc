@@ -467,17 +467,16 @@ absl::Status MetadataManager::ReconcileMetadata(const GlobalMetadata &proposed,
                                                 absl::string_view source,
                                                 bool trigger_callbacks,
                                                 bool prefer_incoming) {
-  if (proposed.version_header().top_level_min_version() >
-      kModuleVersion.ToInt()) {
+  if (proposed.version_header().top_level_version() > kModuleVersion.ToInt()) {
     VMSDK_LOG(WARNING, nullptr)
         << "Proposed GlobalMetadata from " << source
         << " requires minimum version "
-        << proposed.version_header().top_level_min_version()
+        << proposed.version_header().top_level_version()
         << ", current version is " << kModuleVersion.ToString();
     return absl::InternalError(absl::StrCat(
         "Proposed GlobalMetadata from ", source, " requires minimum version ",
-        proposed.version_header().top_level_min_version(),
-        ", current version is ", kModuleVersion.ToString()));
+        proposed.version_header().top_level_version(), ", current version is ",
+        kModuleVersion.ToString()));
   }
   // We synthesize the new version in a new variable, so that if we need to
   // fail, the state is unchanged. The new version starts as a copy of the
@@ -734,12 +733,13 @@ void MetadataManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
     const auto &entries = global_metadata->type_namespace_map()
                               .at(kSchemaManagerMetadataTypeName)
                               .entries();
-    for (const auto &[id, entry] : entries) {
-      auto obj_name = ObjName::Decode(id);
+    for (const auto &[name, entry] : entries) {
+      // In cluster mode, only support DB 0 for now
+      uint32_t db_num = 0;
       uint64_t fingerprint = entry.fingerprint();
       uint32_t version = entry.version();
       SchemaManager::Instance().PopulateFingerprintVersionFromMetadata(
-          obj_name.GetDbNum(), obj_name.GetName(), fingerprint, version);
+          db_num, name, fingerprint, version);
     }
   }
 }

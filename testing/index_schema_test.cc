@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
@@ -1319,6 +1320,159 @@ TEST_F(IndexSchemaRDBTest, SaveAndLoad) ABSL_NO_THREAD_SAFETY_ANALYSIS {
 
   EXPECT_TRUE(index_schema->IsBackfillInProgress());
   EXPECT_EQ(index_schema->CountRecords(), 10);
+}
+
+// Sections stored out of alias order still get text field numbers in alias
+// order.
+TEST_F(IndexSchemaRDBTest, LoadNumbersTextFieldsInAliasOrder)
+ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  data_model::IndexSchema proto;
+  proto.set_name("idx");
+  proto.add_subscribed_key_prefixes("doc:");
+  proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
+  proto.set_language(data_model::LANGUAGE_ENGLISH);
+  // Saved order, alias order and identifier order all differ.
+  for (auto [alias, identifier] :
+       {std::pair{"title", "x"}, std::pair{"body", "z"},
+        std::pair{"summary", "y"}}) {
+    auto *attribute = proto.add_attributes();
+    attribute->set_alias(alias);
+    attribute->set_identifier(identifier);
+    *attribute->mutable_index()->mutable_text_index() =
+        CreateTextIndexProto(/*with_suffix_trie=*/false, /*no_stem=*/false,
+                             /*weight=*/1.0);
+  }
+  FakeSafeRDB rdb_stream;
+  for (const auto &attribute : proto.attributes()) {
+    data_model::SupplementalContentHeader header;
+    header.set_type(data_model::SUPPLEMENTAL_CONTENT_INDEX_CONTENT);
+    *header.mutable_index_content_header()->mutable_attribute() = attribute;
+    VMSDK_EXPECT_OK(rdb_stream.SaveStringBuffer(header.SerializeAsString()));
+    // A chunk without content ends the section.
+    VMSDK_EXPECT_OK(rdb_stream.SaveStringBuffer(
+        data_model::SupplementalContentChunk().SerializeAsString()));
+  }
+
+  ValkeyModuleCtx parent_ctx;
+  ValkeyModuleCtx scan_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(&parent_ctx))
+      .WillRepeatedly(Return(&scan_ctx));
+  auto index_schema = IndexSchema::LoadFromRDB(
+      &parent_ctx, /*mutations_thread_pool=*/nullptr,
+      std::make_unique<data_model::IndexSchema>(proto),
+      SupplementalContentIter(&rdb_stream, proto.attributes_size()));
+  VMSDK_EXPECT_OK_STATUSOR(index_schema);
+
+  auto field_number = [&](absl::string_view alias) {
+    auto index = (*index_schema)->GetIndex(alias).value();
+    return dynamic_cast<const indexes::Text &>(*index).GetTextFieldNumber();
+  };
+  EXPECT_EQ(field_number("body"), 0);
+  EXPECT_EQ(field_number("summary"), 1);
+  EXPECT_EQ(field_number("title"), 2);
+  // Attribute positions keep the saved order.
+  EXPECT_EQ((*index_schema)->GetAttributePositionByAlias("title").value(), 0);
+  EXPECT_EQ((*index_schema)->GetAttributePositionByAlias("body").value(), 1);
+}
+
+// RDB load must number text fields in alias order whatever
+// search.text-fields-in-alias-order is. With search.skip-rdb-load on it builds
+// the attributes in IndexSchema::Create, the path that setting controls, so
+// this case needs its own test.
+TEST_F(IndexSchemaRDBTest, SkipRdbLoadNumbersTextFieldsInAliasOrder)
+ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  data_model::IndexSchema proto;
+  proto.set_name("idx");
+  proto.add_subscribed_key_prefixes("doc:");
+  proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
+  proto.set_language(data_model::LANGUAGE_ENGLISH);
+  // Saved order and alias order differ.
+  for (auto alias : {"title", "body", "summary"}) {
+    auto *attribute = proto.add_attributes();
+    attribute->set_alias(alias);
+    attribute->set_identifier(alias);
+    *attribute->mutable_index()->mutable_text_index() =
+        CreateTextIndexProto(/*with_suffix_trie=*/false, /*no_stem=*/false,
+                             /*weight=*/1.0);
+  }
+  FakeSafeRDB rdb_stream;
+  for (const auto &attribute : proto.attributes()) {
+    data_model::SupplementalContentHeader header;
+    header.set_type(data_model::SUPPLEMENTAL_CONTENT_INDEX_CONTENT);
+    *header.mutable_index_content_header()->mutable_attribute() = attribute;
+    VMSDK_EXPECT_OK(rdb_stream.SaveStringBuffer(header.SerializeAsString()));
+    // A chunk without content ends the section.
+    VMSDK_EXPECT_OK(rdb_stream.SaveStringBuffer(
+        data_model::SupplementalContentChunk().SerializeAsString()));
+  }
+
+  auto &skip_rdb_load = options::GetSkipIndexLoadMutable();
+  auto &alias_order = const_cast<vmsdk::config::Boolean &>(
+      options::GetTextFieldsInAliasOrder());
+  absl::Cleanup restore = [&, skip_rdb_load_was = skip_rdb_load.GetValue(),
+                           alias_order_was = alias_order.GetValue()] {
+    VMSDK_EXPECT_OK(skip_rdb_load.SetValue(skip_rdb_load_was));
+    VMSDK_EXPECT_OK(alias_order.SetValue(alias_order_was));
+  };
+  VMSDK_EXPECT_OK(skip_rdb_load.SetValue(true));
+  VMSDK_EXPECT_OK(alias_order.SetValue(false));
+
+  ValkeyModuleCtx parent_ctx;
+  ValkeyModuleCtx scan_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(&parent_ctx))
+      .WillRepeatedly(Return(&scan_ctx));
+  auto index_schema = IndexSchema::LoadFromRDB(
+      &parent_ctx, /*mutations_thread_pool=*/nullptr,
+      std::make_unique<data_model::IndexSchema>(proto),
+      SupplementalContentIter(&rdb_stream, proto.attributes_size()));
+  VMSDK_EXPECT_OK_STATUSOR(index_schema);
+
+  std::vector<size_t> numbers;
+  for (auto alias : {"title", "body", "summary"}) {
+    auto index = (*index_schema)->GetIndex(alias).value();
+    numbers.push_back(
+        dynamic_cast<const indexes::Text &>(*index).GetTextFieldNumber());
+  }
+  EXPECT_THAT(numbers, testing::ElementsAre(2, 0, 1));
+}
+
+// An index built from its definition must keep the written order by default,
+// for backward compatibility, and use alias order only with
+// search.text-fields-in-alias-order on.
+TEST_F(IndexSchemaRDBTest, CreateNumbersTextFieldsInAliasOrderOnlyWhenSet)
+ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  data_model::IndexSchema proto;
+  proto.set_name("idx");
+  proto.add_subscribed_key_prefixes("doc:");
+  proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
+  proto.set_language(data_model::LANGUAGE_ENGLISH);
+  for (auto alias : {"title", "body", "summary"}) {
+    auto *attribute = proto.add_attributes();
+    attribute->set_alias(alias);
+    attribute->set_identifier(alias);
+    *attribute->mutable_index()->mutable_text_index() =
+        CreateTextIndexProto(/*with_suffix_trie=*/false, /*no_stem=*/false,
+                             /*weight=*/1.0);
+  }
+  auto &setting = const_cast<vmsdk::config::Boolean &>(
+      options::GetTextFieldsInAliasOrder());
+  absl::Cleanup restore = [&] { VMSDK_EXPECT_OK(setting.SetValue(false)); };
+  auto field_numbers = [&](bool alias_order) {
+    VMSDK_EXPECT_OK(setting.SetValue(alias_order));
+    auto index_schema = IndexSchema::Create(
+        &fake_ctx_, proto, /*mutations_thread_pool=*/nullptr,
+        /*skip_attributes=*/false, /*reload=*/false);
+    VMSDK_EXPECT_OK_STATUSOR(index_schema);
+    std::vector<size_t> numbers;
+    for (auto alias : {"title", "body", "summary"}) {
+      auto index = (*index_schema)->GetIndex(alias).value();
+      numbers.push_back(
+          dynamic_cast<const indexes::Text &>(*index).GetTextFieldNumber());
+    }
+    return numbers;
+  };
+  EXPECT_THAT(field_numbers(false), testing::ElementsAre(0, 1, 2));
+  EXPECT_THAT(field_numbers(true), testing::ElementsAre(2, 0, 1));
 }
 
 TEST_F(IndexSchemaRDBTest, SaveAndLoadTextIndex)

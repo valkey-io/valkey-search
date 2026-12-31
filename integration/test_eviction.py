@@ -129,21 +129,6 @@ class TestEviction(ValkeySearchTestCaseBase):
             # Small delay between batches
             time.sleep(0.01)
 
-        # Verify that some eviction occurred
-        final_info = index.info(client)
-        total_expected = total_docs
-
-        # With eviction, we should have fewer docs than total added
-        assert (
-            final_info.num_docs < total_expected
-        ), f"Expected eviction to reduce document count from {total_expected}, got {final_info.num_docs}"
-
-        # But we should still have a reasonable number of documents
-        min_expected_docs = total_expected // 10  # At least 10% should remain
-        assert (
-            final_info.num_docs >= min_expected_docs
-        ), f"Too many documents evicted: {final_info.num_docs} < {min_expected_docs}"
-
         # Search while maxmemory is still active, using a query that doesn't
         # depend on any particular key surviving eviction.
         results = client.execute_command("FT.SEARCH", index.name, "*", "LIMIT", "0", "10")
@@ -152,6 +137,12 @@ class TestEviction(ValkeySearchTestCaseBase):
         # Disable eviction so the key picked for verification can't be evicted
         # between reading it and searching for it (e.g. under allkeys-random).
         client.config_set("maxmemory", 0)
+
+        # This database contains only the indexed hashes. The memory limit is
+        # in bytes, so the number of hashes that survive eviction can vary.
+        remaining_keys = client.dbsize()
+        assert 0 < remaining_keys < total_docs
+        assert index.info(client).num_docs == remaining_keys
 
         self._verify_search_operations(client, index, expected_min_results=10)
 

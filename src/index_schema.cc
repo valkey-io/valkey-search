@@ -253,7 +253,9 @@ absl::StatusOr<std::shared_ptr<indexes::IndexBase>> IndexFactory(
   }
 }
 
-// The order RDB saves attributes in. Text field numbers follow it.
+// Alias order, the order RDB saves attributes in. RDB load always numbers text
+// fields in this order. An index built from its definition does when
+// search.text-fields-in-alias-order is on.
 static bool InAliasOrder(absl::string_view a, absl::string_view b) {
   return a < b;
 }
@@ -319,12 +321,13 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
       vmsdk::DestructByMainThread<IndexSchema>{});
   VMSDK_RETURN_IF_ERROR(res->Init(ctx));
   if (!skip_attributes) {
-    // With search.text-fields-in-alias-order off (the default), text_indexes
-    // stays empty and the loop below builds each text index in the written
-    // order.
+    // RDB load (reload) always builds the text indexes in alias order. For an
+    // index built from its definition, search.text-fields-in-alias-order
+    // decides: with that setting off (the default), text_indexes stays empty
+    // and the loop below builds each text index in the written order.
     absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>>
         text_indexes;
-    if (options::GetTextFieldsInAliasOrder().GetValue()) {
+    if (reload || options::GetTextFieldsInAliasOrder().GetValue()) {
       VMSDK_ASSIGN_OR_RETURN(
           text_indexes, BuildTextIndexes(ctx, res.get(), index_schema_proto));
     }

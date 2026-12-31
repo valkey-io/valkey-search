@@ -179,7 +179,35 @@ TEST(MultiSearchTrackerTest, EmptyButSuccessfulArmIsNotAFailure) {
   EXPECT_EQ(arm1_count, 1u);
 }
 
-// Both arms failed: the first error is the one reported.
+// A retryable shard failure must not mask a deterministic ranking error.
+TEST(MultiSearchTrackerTest, FatalArmErrorWinsInEitherOrder) {
+  for (bool partial : {false, true}) {
+    for (bool fatal_first : {false, true}) {
+      auto params = MakeParams(2);
+      params->enable_partial_results = partial;
+      absl::Status final_status;
+      params->on_all_arms_complete =
+          [&](std::unique_ptr<MultiSearchParameters> p) {
+            final_status = p->search_result.status;
+          };
+      auto tracker = std::make_shared<MultiSearchTracker>(std::move(params));
+      SearchResult transient;
+      transient.status = absl::UnavailableError("shard offline");
+      SearchResult fatal;
+      fatal.status = absl::InvalidArgumentError("score overflow");
+      if (fatal_first) {
+        tracker->OnArmComplete(1, std::move(fatal), nullptr);
+        tracker->OnArmComplete(0, std::move(transient), nullptr);
+      } else {
+        tracker->OnArmComplete(0, std::move(transient), nullptr);
+        tracker->OnArmComplete(1, std::move(fatal), nullptr);
+      }
+      EXPECT_TRUE(absl::IsInvalidArgument(final_status)) << final_status;
+    }
+  }
+}
+
+// Among errors of equal priority the first error is reported.
 TEST(MultiSearchTrackerTest, AllArmsFailedUnderPartialResultsIsAnError) {
   auto params = MakeParams(2);
   params->enable_partial_results = true;

@@ -16,7 +16,6 @@
 #include <vector>
 
 #include "src/attribute_data_type.h"
-#include "src/indexes/vector_base.h"
 #include "src/query/search.h"
 #include "src/utils/string_interning.h"
 #include "vmsdk/src/module_config.h"
@@ -87,14 +86,14 @@ size_t MoveChangedIntoHead(std::vector<indexes::Neighbor> &neighbors,
 
 // Adds all local content for neighbors to the list of neighbors.
 // Skipping neighbors if one of the following:
-// Neighbor already contained in the attribute content map.
+// Content was resolved remotely or the local projection is still current.
 // Neighbor without any attribute content.
 // Neighbor not comply to the pre-filter expression.
 //
 // Only the first `head_limit` neighbors are processed (bounded content
 // fan-out); the rest are left in place, in order and without content, and are
 // neither fetched nor removed.
-void ProcessNeighborsForReply(
+absl::Status ProcessNeighborsForReply(
     ValkeyModuleCtx *ctx, const AttributeDataType &attribute_data_type,
     std::vector<indexes::Neighbor> &neighbors,
     const query::SearchParameters &parameters,

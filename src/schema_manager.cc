@@ -150,7 +150,7 @@ SchemaManager::SchemaManager(
           return this->OnMetadataCallback(obj_name, metadata, fingerprint,
                                           version);
         },
-        [this](auto) { return this->GetMinVersion(); }, ValidateMetadata);
+        IndexSchema::GetMinVersion, ValidateMetadata);
   }
 }
 
@@ -511,11 +511,21 @@ absl::Status ValidateVectorIndex(const data_model::Attribute &attribute) {
   }
 }
 
-absl::Status ValidateAttribute(const data_model::Attribute &attribute) {
+absl::Status ValidateAttribute(const data_model::Attribute &attribute,
+                               const data_model::IndexSchema &schema) {
   const auto &index = attribute.index();
   switch (index.index_type_case()) {
     case data_model::Index::kVectorIndex:
       return ValidateVectorIndex(attribute);
+    case data_model::Index::kSparseIndex:
+      if (schema.attribute_data_type() !=
+          data_model::ATTRIBUTE_DATA_TYPE_HASH) {
+        return Invalid({schema, "attribute_data_type"}, "SPARSE requires HASH");
+      }
+      if (attribute.sortable()) {
+        return Invalid({attribute, "sortable"}, "SPARSE cannot be sorted");
+      }
+      return absl::OkStatus();
     case data_model::Index::kNumericIndex:
       return indexes::Numeric::ValidateProto(attribute);
     case data_model::Index::kTagIndex:
@@ -565,7 +575,7 @@ absl::Status SchemaManager::ValidateIndexSchema(
                             VerifyNameLength, "An identifier");
     PROTOBUF_VALIDATE_FIELD(ValidateWith, attribute, alias, VerifyNameLength,
                             "An attribute name");
-    VMSDK_RETURN_IF_ERROR(ValidateAttribute(attribute));
+    VMSDK_RETURN_IF_ERROR(ValidateAttribute(attribute, schema));
   }
   if (text_count > kMaxTextFieldsCount) {
     return Invalid({schema, "attributes"}, "too many TEXT attributes");

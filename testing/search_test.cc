@@ -40,6 +40,7 @@
 #include "src/indexes/index_base.h"
 #include "src/indexes/numeric.h"
 #include "src/indexes/scoring/scorer.h"
+#include "src/indexes/sparse.h"
 #include "src/indexes/tag.h"
 #include "src/indexes/text.h"
 #include "src/indexes/text/rax_wrapper.h"
@@ -547,6 +548,58 @@ std::shared_ptr<MockIndexSchema> CreateIndexSchemaWithMultipleAttributes(
   }
 
   return index_schema;
+}
+
+// Both the local and remote gates must be independent of completion order.
+TEST(MultiArmErrorTest, FatalErrorsTakePrecedenceOverTransientFailures) {
+  using Code = absl::StatusCode;
+  for (auto transient : {Code::kDeadlineExceeded, Code::kResourceExhausted}) {
+    EXPECT_TRUE(
+        query::PreferArmError(transient, Code::kInvalidArgument, false));
+    EXPECT_FALSE(
+        query::PreferArmError(Code::kInvalidArgument, transient, false));
+    EXPECT_TRUE(
+        query::PreferArmError(transient, Code::kFailedPrecondition, true));
+    EXPECT_FALSE(
+        query::PreferArmError(Code::kFailedPrecondition, transient, true));
+    EXPECT_FALSE(
+        query::PreferArmError(transient, Code::kFailedPrecondition, false));
+  }
+}
+
+// Only exact TAG predicates can use the cheap sparse prefilter estimate.
+TEST_F(ValkeySearchTest, SparsePlannerRecognizesTagPrefixes) {
+  auto schema = CreateIndexSchema(kIndexSchemaName).value();
+  auto tag = std::make_shared<indexes::Tag>(CreateTagIndexProto(",", false));
+  VMSDK_EXPECT_OK(schema->AddIndex("region", "region", tag));
+  auto exact =
+      FilterParser(*schema, "@region:{shop|store}", TextParsingOptions{})
+          .Parse();
+  ASSERT_TRUE(exact.ok()) << exact.status();
+  EXPECT_FALSE(exact->query_operations & QueryOperations::kContainsTagPrefix);
+  auto prefix =
+      FilterParser(*schema, "@region:{store|shop*}", TextParsingOptions{})
+          .Parse();
+  ASSERT_TRUE(prefix.ok()) << prefix.status();
+  EXPECT_TRUE(prefix->query_operations & QueryOperations::kContainsTagPrefix);
+}
+
+// An empty key restriction cannot bypass a sparse request's expired deadline.
+TEST_F(ValkeySearchTest, CancelledSparseDecodePrecedesEmptyInkeys) {
+  auto schema = CreateIndexSchema(kIndexSchemaName).value();
+  VMSDK_EXPECT_OK(
+      schema->AddIndex("s", "s", std::make_shared<indexes::Sparse>()));
+  for (const bool partial : {false, true}) {
+    UnitTestSearchParameters params;
+    params.index_schema = schema;
+    params.attribute_alias = "s";
+    params.query.resize(8);
+    params.inkeys.emplace();
+    params.enable_partial_results = partial;
+    params.cancellation_token = cancel::MakeForTesting([] { return true; });
+    EXPECT_EQ(query::Search(params, query::SearchMode::kLocal).code(),
+              absl::StatusCode::kDeadlineExceeded);
+  }
 }
 
 struct LocalSearchTestCase {

@@ -958,6 +958,10 @@ void RemoveTextAttribute(data_model::IndexSchema &schema) {
 TEST_F(SchemaManagerTest, ValidateMetadataAcceptsValidSchemas) {
   VMSDK_EXPECT_OK(Validate(ValidSchema()));
 
+  auto sparse = ValidSchema();
+  sparse.mutable_attributes(kNumeric)->mutable_index()->mutable_sparse_index();
+  VMSDK_EXPECT_OK(Validate(sparse));
+
   // Indexes without TEXT from before 1.2 leave the text settings unset.
   auto legacy = ValidSchema();
   RemoveTextAttribute(legacy);
@@ -1104,6 +1108,19 @@ INSTANTIATE_TEST_SUITE_P(
          [](auto &s) { s.clear_min_stem_size(); }},
         {"query_timeout_out_of_range", "IndexSchema.query_timeout_ms",
          [](auto &s) { s.set_query_timeout_ms(0); }},
+        {"sparse_json", "IndexSchema.attribute_data_type",
+         [](auto &s) {
+           s.mutable_attributes(kNumeric)
+               ->mutable_index()
+               ->mutable_sparse_index();
+           s.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_JSON);
+         }},
+        {"sparse_sortable", "Attribute.sortable",
+         [](auto &s) {
+           auto *a = s.mutable_attributes(kNumeric);
+           a->mutable_index()->mutable_sparse_index();
+           a->set_sortable(true);
+         }},
         {"index_type_not_set", "Index.index_type",
          [](auto &s) { s.mutable_attributes(0)->clear_index(); }},
         {"index_name_too_long", "IndexSchema.name",

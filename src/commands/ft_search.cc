@@ -288,9 +288,9 @@ absl::Status ProcessNeighborsForQuery(ValkeyModuleCtx *ctx,
   }
   // Handle vector queries
 
-  query::ProcessNeighborsForReply(
+  VMSDK_RETURN_IF_ERROR(query::ProcessNeighborsForReply(
       ctx, command.index_schema->GetAttributeDataType(),
-      search_result.neighbors, command, vector_identifier);
+      search_result.neighbors, command, vector_identifier));
   // Adjust total count based on neighbors removed during processing
   // due to filtering or missing attributes.
   search_result.total_count -= (original_size - search_result.neighbors.size());
@@ -534,10 +534,8 @@ void SearchCommand::ReplyRows(ValkeyModuleCtx *ctx,
 // SendReply respects the Limit, see https://valkey.io/commands/ft.search/
 void SearchCommand::SendReply(ValkeyModuleCtx *ctx,
                               query::SearchResult &search_result) {
-  // Increment success counter.
-  ++Metrics::GetStats().query_successful_requests_cnt;
-
   if (query::ShouldReturnNoResults(*this)) {
+    ++Metrics::GetStats().query_successful_requests_cnt;
     ValkeyModule_ReplyWithArray(ctx, cursor_options ? 3 : 1);
     ValkeyModule_ReplyWithLongLong(ctx, search_result.total_count);
     if (cursor_options) {
@@ -559,6 +557,8 @@ void SearchCommand::SendReply(ValkeyModuleCtx *ctx,
       return;
     }
   }
+
+  ++Metrics::GetStats().query_successful_requests_cnt;
 
   // INKEYS post-filter + sort
   if (inkeys.has_value()) {

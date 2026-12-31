@@ -45,6 +45,7 @@ enum class QueryOperations : uint64_t {
   kContainsTextSuffix = 1 << 10,
   kContainsTextFuzzy = 1 << 11,
   kContainsVectorRange = 1 << 12,
+  kContainsTagPrefix = 1 << 13,
 };
 
 inline QueryOperations operator|(QueryOperations a, QueryOperations b) {

@@ -1375,6 +1375,66 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   EXPECT_EQ((*index_schema)->GetAttributePositionByAlias("body").value(), 1);
 }
 
+// With search.skip-rdb-load on, the load builds the attributes from the saved
+// definition. Text field numbers are in alias order all the same, with
+// search.text-fields-in-alias-order off.
+TEST_F(IndexSchemaRDBTest, SkipRdbLoadNumbersTextFieldsInAliasOrder)
+ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  data_model::IndexSchema proto;
+  proto.set_name("idx");
+  proto.add_subscribed_key_prefixes("doc:");
+  proto.set_attribute_data_type(data_model::ATTRIBUTE_DATA_TYPE_HASH);
+  proto.set_language(data_model::LANGUAGE_ENGLISH);
+  // Saved order and alias order differ.
+  for (auto alias : {"title", "body", "summary"}) {
+    auto *attribute = proto.add_attributes();
+    attribute->set_alias(alias);
+    attribute->set_identifier(alias);
+    *attribute->mutable_index()->mutable_text_index() =
+        CreateTextIndexProto(/*with_suffix_trie=*/false, /*no_stem=*/false,
+                             /*weight=*/1.0);
+  }
+  FakeSafeRDB rdb_stream;
+  for (const auto &attribute : proto.attributes()) {
+    data_model::SupplementalContentHeader header;
+    header.set_type(data_model::SUPPLEMENTAL_CONTENT_INDEX_CONTENT);
+    *header.mutable_index_content_header()->mutable_attribute() = attribute;
+    VMSDK_EXPECT_OK(rdb_stream.SaveStringBuffer(header.SerializeAsString()));
+    // A chunk without content ends the section.
+    VMSDK_EXPECT_OK(rdb_stream.SaveStringBuffer(
+        data_model::SupplementalContentChunk().SerializeAsString()));
+  }
+
+  auto &skip_rdb_load = options::GetSkipIndexLoadMutable();
+  auto &alias_order = const_cast<vmsdk::config::Boolean &>(
+      options::GetTextFieldsInAliasOrder());
+  absl::Cleanup restore = [&, skip_rdb_load_was = skip_rdb_load.GetValue(),
+                           alias_order_was = alias_order.GetValue()] {
+    VMSDK_EXPECT_OK(skip_rdb_load.SetValue(skip_rdb_load_was));
+    VMSDK_EXPECT_OK(alias_order.SetValue(alias_order_was));
+  };
+  VMSDK_EXPECT_OK(skip_rdb_load.SetValue(true));
+  VMSDK_EXPECT_OK(alias_order.SetValue(false));
+
+  ValkeyModuleCtx parent_ctx;
+  ValkeyModuleCtx scan_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetDetachedThreadSafeContext(&parent_ctx))
+      .WillRepeatedly(Return(&scan_ctx));
+  auto index_schema = IndexSchema::LoadFromRDB(
+      &parent_ctx, /*mutations_thread_pool=*/nullptr,
+      std::make_unique<data_model::IndexSchema>(proto),
+      SupplementalContentIter(&rdb_stream, proto.attributes_size()));
+  VMSDK_EXPECT_OK_STATUSOR(index_schema);
+
+  std::vector<size_t> numbers;
+  for (auto alias : {"title", "body", "summary"}) {
+    auto index = (*index_schema)->GetIndex(alias).value();
+    numbers.push_back(
+        dynamic_cast<const indexes::Text &>(*index).GetTextFieldNumber());
+  }
+  EXPECT_THAT(numbers, testing::ElementsAre(2, 0, 1));
+}
+
 // Create numbers text fields in the written order unless
 // text-fields-in-alias-order is set.
 TEST_F(IndexSchemaRDBTest, CreateNumbersTextFieldsInAliasOrderOnlyWhenSet)

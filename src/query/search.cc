@@ -1426,8 +1426,8 @@ void ExplainGroup(ScoreExplanation *out, const QueryContext &query_ctx,
 // of several indexed words, a tag union) as a group carrying the weight over
 // its parts at weight 1, and a leaf with one part as that part.
 struct LeafExplainer {
-  ScoreExplanation *out;
-  bool grouped;
+  ScoreExplanation *out = nullptr;
+  bool grouped = false;
   const QueryContext &query_ctx;
   float unit_sum = 0.0f;
 

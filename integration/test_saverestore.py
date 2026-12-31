@@ -741,6 +741,39 @@ class TestMutationQueue(ValkeySearchTestCaseDebugMode):
         ]
         assert reads == [len(make_data())]
 
+    @pytest.mark.parametrize("save_while_pending", [True, False], ids=["pending", "ready"])
+    def test_saverestore_backfill_last_write(self, save_while_pending):
+        self.client.config_set("search.info-developer-visible", "yes")
+        # One cron tick scans both keys, but only one queues a write.
+        idx = Index("idx", [Tag("color")], prefixes=["doc:"])
+        self.client.hset("doc:1", "color", "red")
+        self.client.hset("other:1", "color", "blue")
+        self.client.execute_command("FT._DEBUG PAUSEPOINT SET mutation_processing")
+        try:
+            idx.create(self.client, wait_for_backfill=False)
+            waiters.wait_for_true(lambda: self.get_pausepoint("mutation_processing") == 1)
+            info = idx.info(self.client)
+            assert info.backfill_in_progress
+            assert info.state == "backfill_in_progress"
+            assert info.backfill_complete_percent == 0.5
+            if save_while_pending:
+                self.client.execute_command("SAVE")
+        finally:
+            self.client.execute_command("FT._DEBUG PAUSEPOINT RESET mutation_processing")
+
+        idx.wait_for_backfill_complete(self.client)
+        info = idx.info(self.client)
+        assert not info.backfill_in_progress
+        assert info.state == "ready"
+        assert info.backfill_complete_percent == 1.0
+        if not save_while_pending:
+            self.client.execute_command("SAVE")
+
+        # Read the flag from the chosen snapshot without overwriting it.
+        self.client.execute_command("DEBUG", "RELOAD", "NOSAVE")
+        stats = self.client.info("search")
+        assert stats["search_rdb_load_backfilling_indexes"] == int(save_while_pending)
+
     def test_saverestore_backfill_only(self):
         #
         # Fill the mutation queue with only backfills on an index that's not done backfilling and assert that no keys get saved.

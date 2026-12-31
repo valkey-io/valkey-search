@@ -263,9 +263,8 @@ class IndexSchema : public KeyspaceEventSubscription,
   static void MigrateRequestedHugeMaps(size_t n);
 
   bool IsBackfillInProgress() const {
-    auto &backfill_job = backfill_job_.Get();
-    return backfill_job.has_value() &&
-           (!backfill_job->IsScanDone() || stats_.backfill_inqueue_tasks > 0);
+    return !backfill_job_.Get().IsScanDone() ||
+           stats_.backfill_inqueue_tasks > 0;
   }
 
   float GetBackfillPercent() const;
@@ -584,23 +583,35 @@ class IndexSchema : public KeyspaceEventSubscription,
   // A MigrateWriterMaps() task is queued or running.
   std::atomic<bool> writer_migration_scheduled_{false};
 
-  struct BackfillJob {
-    BackfillJob() = delete;
-    BackfillJob(ValkeyModuleCtx *ctx, absl::string_view name, int db_num);
-    bool IsScanDone() const { return scan_ctx.get() == nullptr; }
+  // The scan runs on the main thread. Writer tasks can outlive the scan and
+  // are tracked separately in Stats::backfill_inqueue_tasks.
+  class BackfillJob {
+   public:
+    void Start(ValkeyModuleCtx *ctx, absl::string_view name, int db_num);
+    // Counts all keys visited, including those scanned before an OOM pause.
+    template <typename OnKey>
+    uint32_t ScanBatch(ValkeyModuleCtx *ctx, uint32_t batch_size,
+                       absl::string_view name, const OnKey &on_key);
+    void SelectDb(int db_num);
     void MarkScanAsDone() {
-      scan_ctx.reset();
-      cursor.reset();
+      scan_ctx_.reset();
+      cursor_.reset();
     }
-    vmsdk::UniqueValkeyDetachedThreadSafeContext scan_ctx;
-    vmsdk::UniqueValkeyScanCursor cursor;
-    uint64_t scanned_key_count{0};
-    uint64_t db_size;
-    vmsdk::StopWatch stopwatch;
-    bool paused_by_oom{false};
+    bool IsScanDone() const { return scan_ctx_ == nullptr; }
+    bool IsPausedByOom() const { return paused_by_oom_; }
+    uint64_t GetScannedKeyCount() const { return scanned_key_count_; }
+    uint64_t GetDbSize() const { return db_size_; }
+
+   private:
+    vmsdk::UniqueValkeyDetachedThreadSafeContext scan_ctx_;
+    vmsdk::UniqueValkeyScanCursor cursor_;
+    uint64_t scanned_key_count_{0};
+    uint64_t db_size_{0};
+    vmsdk::StopWatch stopwatch_;
+    bool paused_by_oom_{false};
   };
 
-  vmsdk::MainThreadAccessGuard<std::optional<BackfillJob>> backfill_job_;
+  vmsdk::MainThreadAccessGuard<BackfillJob> backfill_job_;
 
   mutable Stats stats_;
   const std::shared_ptr<query::fanout::ShapeStats> fanout_shape_stats_ =
@@ -640,9 +651,6 @@ class IndexSchema : public KeyspaceEventSubscription,
   // the entire key when any field contains invalid data.
   void RemoveKeyFromAllIndexes(ValkeyModuleCtx *ctx, const Key &key)
       ABSL_SHARED_LOCKS_REQUIRED(time_sliced_mutex_);
-  static void BackfillScanCallback(ValkeyModuleCtx *ctx,
-                                   ValkeyModuleString *keyname,
-                                   ValkeyModuleKey *key, void *privdata);
   bool DeleteIfNotInValkeyDict(ValkeyModuleCtx *ctx, ValkeyModuleString *key,
                                const Attribute &attribute);
   vmsdk::BlockedClientCategory GetBlockedCategoryFromProto() const;
@@ -728,7 +736,6 @@ class IndexSchema : public KeyspaceEventSubscription,
   // Orphan multi/exec key is skipped on save (test-only access).
   FRIEND_TEST(IndexSchemaFriendTest, OrphanMultiKeySkippedOnSave);
   FRIEND_TEST(ValkeySearchTest, Info);
-  FRIEND_TEST(OnSwapDBCallbackTest, OnSwapDBCallback);
 };
 
 }  // namespace valkey_search

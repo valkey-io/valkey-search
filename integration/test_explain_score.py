@@ -202,6 +202,25 @@ class TestExplainScore(ValkeySearchTestCaseBase):
         got = explain(client, "crlf", "@tg:{a\r\nb}")
         assert got["crlf:1"][1][1][0].startswith("a  b: (")
 
+    def test_expansion_word_beyond_cap(self):
+        """The tree explains the expansion word the score used, even when the
+        document's own walk stops at max-term-expansions before reaching it."""
+        client = self.server.get_new_client()
+        load(client, ["FT.CREATE", "cap", "ON", "HASH", "PREFIX", "1", "cap:",
+                      "SCHEMA", "t", "TEXT", "c", "TAG"],
+             {"cap:0": {"t": "help", "c": "ok"},
+              "cap:1": {"t": "hello help", "c": "ok"}})
+        client.execute_command("CONFIG", "SET", "search.max-term-expansions", "1")
+        try:
+            # The negation scores the expansion through its representative.
+            for score, tree in explain(client, "cap",
+                                       "@t:hel* -@c:{blocked}").values():
+                assert tree[0] == (f"Final BM25 : words BM25 {score:.2f} * "
+                                   "document score 1.00")
+        finally:
+            client.execute_command("CONFIG", "SET",
+                                   "search.max-term-expansions", "200")
+
 
 class TestExplainScoreCluster(ValkeySearchClusterTestCase):
 

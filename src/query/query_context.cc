@@ -201,8 +201,11 @@ std::optional<ExpansionMatch> QueryContext::FindExpansionMatch(
           const indexes::text::InvasivePtr<indexes::text::Postings> &postings,
           const ExpansionMatch &match, size_t df) {
         if (!leaf.representative || leaf.representative->df < df) {
-          leaf.representative.emplace(
-              ExpansionLeaf::Term{{LockWord(word), postings}, df, match.idf});
+          leaf.representative.emplace(ExpansionLeaf::Term{
+              {LockWord(word), postings},
+              df,
+              match.idf,
+              expansion_words_ ? std::string(word) : std::string()});
         }
         found.emplace(match);
         return false;
@@ -216,6 +219,23 @@ std::optional<ExpansionCandidate> QueryContext::ExplainExpansionMatch(
     const InternedStringPtr &key) const {
   const indexes::text::Postings *preferred =
       RecordedExpansionWord(&predicate, BorrowedInternedStringPtr(key));
+  // Probed as the score did, with the idf it used.
+  if (const auto *representative =
+          preferred ? expansion_words_->FindRepresentative(preferred)
+                    : nullptr) {
+    auto get = [&] {
+      return preferred->GetPostingValue(BorrowedInternedStringPtr(key),
+                                        predicate.GetFieldMask());
+    };
+    auto entry = ShortLocks() ? text_index_schema_->WithWordLock(
+                                    representative->word, get)
+                              : get();
+    if (entry) {
+      return ExpansionCandidate{
+          representative->word,
+          ExpansionMatch{representative->idf, *entry, preferred}};
+    }
+  }
   std::optional<ExpansionCandidate> found;
   ForEachExpansionMatch(
       predicate, per_key_index, key,

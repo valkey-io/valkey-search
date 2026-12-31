@@ -81,6 +81,7 @@ struct ExpansionLeaf {
     WordPostings term;
     size_t df = 0;
     float idf = 0.0f;
+    std::string explain_word;  // Set only under EXPLAINSCORE.
   };
   std::optional<Term> representative;
   // Whether the expansion matches more than one indexed word, which decides

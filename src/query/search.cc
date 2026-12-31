@@ -1560,8 +1560,8 @@ std::optional<float> ScoreNode(const Predicate *predicate,
           if (auto entry =
                   score_ctx.query_ctx.Probe(expansion->representative->term,
                                             key, expansion->field_mask)) {
-            score_ctx.query_ctx.RecordExpansionWord(
-                predicate, key, &*expansion->representative->term.postings);
+            score_ctx.query_ctx.RecordRepresentativeWord(
+                predicate, key, *expansion->representative);
             return score_ctx.query_ctx.ScoreLeaf(
                 {.idf = expansion->representative->idf,
                  .term_frequency = entry->doc_stats.tf,
@@ -1873,6 +1873,8 @@ void ExplainScores(SearchParameters &parameters)
                          indexes::scoring::GetScorer(parameters.scorer));
   query_ctx.SetExpansionWords(parameters.expansion_words.get());
   for (auto &neighbor : neighbors) {
+    // Unbounded under SORTBY or INKEYS, which skip the trim.
+    if (parameters.cancellation_token.IsCancelled()) return;
     auto explanation = std::make_unique<ScoreExplanation>();
     if (!ExplainDocumentScore(parameters,
                               BorrowedInternedStringPtr(neighbor.external_id),

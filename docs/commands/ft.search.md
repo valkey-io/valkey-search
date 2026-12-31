@@ -110,7 +110,7 @@ Each line is a simple string:
 The values are rounded to two decimals. The explanation is debugging output, not a stable format for clients to parse.
 In cluster mode each shard explains its own keys with its own statistics. See [Search - Scoring](../topics/search-scoring.md).
 
-For example, with the data from [Read and Check Scores](../topics/search-scoring-examples.md#read-and-check-scores), `FT.SEARCH products running WITHSCORES EXPLAINSCORE NOCONTENT LIMIT 0 1` replies:
+For example, with the data from [Read and Check Scores](../topics/search-scoring-examples.md#read-and-check-scores) before step 7, `FT.SEARCH products running WITHSCORES EXPLAINSCORE NOCONTENT LIMIT 0 1` replies:
 
 ```
 1) (integer) 2

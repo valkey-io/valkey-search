@@ -177,10 +177,30 @@ class ExpansionWordRecorder {
     return it == words_.end() ? nullptr : it->second;
   }
 
+  // A leaf's representative is scored by a direct probe, so a document's own
+  // capped walk may not reach it: its text and idf are kept for the explain.
+  struct Representative {
+    std::string word;
+    float idf = 0.0f;
+  };
+  void RecordRepresentative(const text::Postings* postings,
+                            std::string_view word, float idf) {
+    if (!representatives_.contains(postings)) {
+      representatives_.emplace(postings,
+                               Representative{std::string(word), idf});
+    }
+  }
+  const Representative* FindRepresentative(
+      const text::Postings* postings) const {
+    auto it = representatives_.find(postings);
+    return it == representatives_.end() ? nullptr : &it->second;
+  }
+
  private:
   absl::flat_hash_map<std::pair<const void*, const char*>,
                       const text::Postings*>
       words_;
+  absl::flat_hash_map<const text::Postings*, Representative> representatives_;
 };
 
 const Scorer* GetScorer(ScorerType type);

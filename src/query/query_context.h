@@ -98,7 +98,8 @@ class QueryContext {
       const InternedStringPtr &key) const;
   // For EXPLAINSCORE: the word of the expansion that the document's own tree
   // carries, the recorded one (the word its score used) when there is one,
-  // else the first. Leaves the representative alone.
+  // else the first. A recorded representative is probed directly, with the idf
+  // its score used. Leaves the representative alone.
   std::optional<ExpansionCandidate> ExplainExpansionMatch(
       const ExpansionPredicate &predicate,
       const indexes::text::TextIndex &per_key_index,
@@ -144,6 +145,19 @@ class QueryContext {
                            const indexes::text::Postings *word) const {
     if (expansion_words_) {
       expansion_words_->Record(leaf, key->Str().data(), word);
+    }
+  }
+  void RecordRepresentativeWord(
+      const Predicate *leaf, BorrowedInternedStringPtr key,
+      const ExpansionLeaf::Term &representative) const {
+    if (expansion_words_) {
+      const auto *postings = &*representative.term.postings;
+      expansion_words_->Record(leaf, key->Str().data(), postings);
+      // Chosen while no recorder was set: the walk finds it instead.
+      if (!representative.explain_word.empty()) {
+        expansion_words_->RecordRepresentative(
+            postings, representative.explain_word, representative.idf);
+      }
     }
   }
   const indexes::text::Postings *RecordedExpansionWord(

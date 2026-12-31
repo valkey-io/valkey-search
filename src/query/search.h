@@ -215,7 +215,7 @@ struct SearchParameters {
   std::optional<uint32_t> slop;
   bool verbatim{false};
   coordinator::IndexFingerprintVersion index_fingerprint_version;
-  uint64_t slot_fingerprint;
+  uint64_t slot_fingerprint{0};
   SearchResult search_result;
   struct ParseTimeVariables {
     // Members of this struct are only valid during the parsing of

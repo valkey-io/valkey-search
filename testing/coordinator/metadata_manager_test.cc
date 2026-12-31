@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -494,6 +495,12 @@ class MetadataManagerReconciliationTest
   std::unique_ptr<MockClientPool> mock_client_pool_;
   MetadataManager* test_metadata_manager_;
 
+  // Queues a reconciliation of kV2Metadata over kV1Metadata, runs
+  // before_apply just before the queued main-thread callback, and expects
+  // the callback to apply nothing.
+  void ExpectQueuedReconciliationSkipped(
+      absl::FunctionRef<void(int& context_flags)> before_apply);
+
  protected:
   void SetUp() override {
     ValkeySearchTestWithParam::SetUp();
@@ -629,7 +636,7 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
   int sender_coordinator_port = sender_port + 20294;
   std::string sender_coordinator_addr =
       absl::StrCat(sender_ip, ":", sender_coordinator_port);
-  if (test_case.expect_get_cluster_node_info && !expect_failure) {
+  if (test_case.expect_get_cluster_node_info) {
     EXPECT_CALL(
         *kMockValkeyModule,
         GetClusterNodeInfo(&fake_ctx_, testing::StrEq(sender_id), testing::_,
@@ -651,7 +658,7 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
         .Times(0);
   }
 
-  if (test_case.expect_reconcile && !expect_failure) {
+  if (test_case.expect_reconcile) {
     auto mock_client = std::make_shared<MockClient>();
     EXPECT_CALL(*mock_client_pool_,
                 GetClient(testing::StrEq(sender_coordinator_addr)))
@@ -667,33 +674,27 @@ TEST_P(MetadataManagerReconciliationTest, TestReconciliation) {
         });
   }
 
-  if (!test_case.expected_callbacks.empty() && !expect_failure) {
+  if (!test_case.expected_callbacks.empty()) {
+    // A failed callback aborts reconciliation before FT.INTERNAL_UPDATE.
     EXPECT_CALL(*kMockValkeyModule,
                 Call(testing::_, testing::StrEq("FT.INTERNAL_UPDATE"),
                      testing::StrEq("!Kcbb"), testing::_, testing::_,
                      testing::_, testing::_, testing::_))
-        .Times(test_case.expected_callbacks.size());
+        .Times(expect_failure ? 0 : test_case.expected_callbacks.size());
   }
   std::string payload = proposed_metadata.version_header().SerializeAsString();
-
-  if (expect_failure) {
-    // Expect the process to crash when callback fails
-    VMSDK_ASSERT_DEATH(
-        {
-          test_metadata_manager_->HandleClusterMessage(
-              &fake_ctx_, sender_id.c_str(),
-              kMetadataBroadcastClusterMessageReceiverId,
-              reinterpret_cast<const unsigned char*>(payload.c_str()),
-              payload.length());
-        },
-        "");
-    return;
-  }
 
   test_metadata_manager_->HandleClusterMessage(
       &fake_ctx_, sender_id.c_str(), kMetadataBroadcastClusterMessageReceiverId,
       reinterpret_cast<const unsigned char*>(payload.c_str()),
       payload.length());
+
+  if (expect_failure) {
+    // A failed callback is logged and rejects the proposed metadata; the
+    // existing metadata must be left unchanged.
+    EXPECT_THAT(callbacks_tracker, testing::UnorderedElementsAreArray(
+                                       test_case.expected_callbacks));
+  }
 
   auto actual_metadata = test_metadata_manager_->GetGlobalMetadata();
   std::cout << "Actual Metadata: " << actual_metadata->DebugString()
@@ -1638,6 +1639,119 @@ INSTANTIATE_TEST_SUITE_P(
         MetadataManagerReconciliationTest::ParamType>& info) {
       return info.param.test_name;
     });
+
+void MetadataManagerReconciliationTest::ExpectQueuedReconciliationSkipped(
+    absl::FunctionRef<void(int& context_flags)> before_apply) {
+  GlobalMetadata existing_metadata;
+  GlobalMetadata proposed_metadata;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kV1Metadata, &existing_metadata));
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kV2Metadata, &proposed_metadata));
+  existing_metadata.mutable_version_header()->set_top_level_fingerprint(
+      MetadataManager::ComputeTopLevelFingerprint(
+          existing_metadata.type_namespace_map()));
+  proposed_metadata.mutable_version_header()->set_top_level_fingerprint(
+      MetadataManager::ComputeTopLevelFingerprint(
+          proposed_metadata.type_namespace_map()));
+
+  FakeSafeRDB fake_rdb;
+  auto section = std::make_unique<data_model::RDBSection>();
+  section->set_type(data_model::RDB_SECTION_GLOBAL_METADATA);
+  section->mutable_global_metadata_contents()->CopyFrom(existing_metadata);
+  section->set_supplemental_count(0);
+  VMSDK_EXPECT_OK(test_metadata_manager_->LoadMetadata(
+      &fake_ctx_, std::move(section), SupplementalContentIter(&fake_rdb, 0)));
+  test_metadata_manager_->OnLoadingEnded(&fake_ctx_);
+
+  bool callback_called = false;
+  test_metadata_manager_->RegisterType(
+      "my_type",
+      [](const google::protobuf::Any&) -> absl::StatusOr<uint64_t> {
+        return 1234;
+      },
+      [&](const ObjName&, const google::protobuf::Any*, uint64_t, uint32_t) {
+        callback_called = true;
+        return absl::OkStatus();
+      },
+      [](auto) { return kModuleVersion; }, vmsdk::ValkeyVersion{0, 0, 1});
+
+  int context_flags = 0;
+  ON_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillByDefault([&](ValkeyModuleCtx*) { return context_flags; });
+
+  std::string sender_id = "fake_sender";
+  sender_id += std::string(VALKEYMODULE_NODE_ID_LEN - sender_id.length(), 'a');
+  EXPECT_CALL(
+      *kMockValkeyModule,
+      GetClusterNodeInfo(&fake_ctx_, testing::StrEq(sender_id), testing::_,
+                         testing::_, testing::_, testing::_))
+      .WillOnce(
+          [](ValkeyModuleCtx*, const char*, char* ip, char*, int* port, int*) {
+            strcpy(ip, "127.0.0.1");
+            *port = 1234;
+            return VALKEYMODULE_OK;
+          });
+
+  auto mock_client = std::make_shared<MockClient>();
+  EXPECT_CALL(*mock_client_pool_, GetClient(testing::StrEq("127.0.0.1:21528")))
+      .WillOnce(testing::Return(mock_client));
+  GetGlobalMetadataCallback metadata_callback;
+  EXPECT_CALL(*mock_client, GetGlobalMetadata(testing::_))
+      .WillOnce([&](GetGlobalMetadataCallback callback) {
+        metadata_callback = std::move(callback);
+      });
+
+  EXPECT_CALL(*kMockValkeyModule,
+              Call(testing::_, testing::StrEq("FT.INTERNAL_UPDATE"),
+                   testing::StrEq("!Kcbb"), testing::_, testing::_, testing::_,
+                   testing::_, testing::_))
+      .Times(0);
+
+  ValkeyModuleEventLoopOneShotFunc pending_callback = nullptr;
+  void* pending_data = nullptr;
+  EXPECT_CALL(*kMockValkeyModule, EventLoopAddOneShot(testing::_, testing::_))
+      .WillOnce([&](ValkeyModuleEventLoopOneShotFunc callback, void* data) {
+        pending_callback = callback;
+        pending_data = data;
+        return VALKEYMODULE_OK;
+      });
+
+  std::string payload = proposed_metadata.version_header().SerializeAsString();
+  test_metadata_manager_->HandleClusterMessage(
+      &fake_ctx_, sender_id.c_str(), kMetadataBroadcastClusterMessageReceiverId,
+      reinterpret_cast<const unsigned char*>(payload.c_str()),
+      payload.length());
+  ASSERT_TRUE(metadata_callback);
+
+  GetGlobalMetadataResponse response;
+  response.mutable_metadata()->CopyFrom(proposed_metadata);
+  std::thread callback_thread(
+      [&] { metadata_callback(ToGrpcStatus(absl::OkStatus()), response); });
+  callback_thread.join();
+
+  ASSERT_NE(pending_callback, nullptr);
+  before_apply(context_flags);
+  pending_callback(pending_data);
+
+  EXPECT_FALSE(callback_called);
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(
+      *test_metadata_manager_->GetGlobalMetadata(), existing_metadata));
+}
+
+TEST_F(MetadataManagerReconciliationTest,
+       SkipsQueuedReconciliationAfterDemotion) {
+  ExpectQueuedReconciliationSkipped(
+      [](int& context_flags) { context_flags = VALKEYMODULE_CTX_FLAGS_SLAVE; });
+}
+
+TEST_F(MetadataManagerReconciliationTest,
+       SkipsQueuedReconciliationWhileWritesPaused) {
+  ExpectQueuedReconciliationSkipped([](int&) {
+    EXPECT_CALL(*kMockValkeyModule, AvoidReplicaTraffic())
+        .WillOnce(testing::Return(1));
+  });
+}
 
 class MetadataManagerTest : public vmsdk::ValkeyTest {
  public:

@@ -525,7 +525,7 @@ absl::Status PerformSearchFanoutAsync(
     // per-shard fetch limit. Instead of fetching K from every shard, we
     // calculate a limit based on the distribution profile to cover (offset +
     // limit) results across the cluster.
-    uint64_t K = parameters->limit.first_index + parameters->limit.number;
+    const uint64_t K = parameters->limit.EndIndex();
     // For queries requiring complete results (e.g., with SORTBY), we must
     // fetch K results from each shard to guarantee global correctness.
     // Also, for small indices (below the configured threshold), we skip the
@@ -541,9 +541,8 @@ absl::Status PerformSearchFanoutAsync(
       uint32_t U = options::GetFanoutDataUniformity().GetValue();
       // 1. Calculate the 'fair_share_limit' (The Base).
       // This is the minimum results needed per shard if data is perfectly
-      // uniform. We use ceiling division (K + N - 1) / N to ensure the total
-      // sum across N shards is at least K.
-      uint64_t fair_share_limit = (K + N - 1) / N;
+      // uniform. Round up without adding N - 1 to a possibly saturated K.
+      const uint64_t fair_share_limit = K / N + (K % N != 0);
       // 2. Calculate the 'skew_gap' (The Buffer).
       // The extra results needed if data is skewed. The maximum gap is K -
       // fair_share_limit.
@@ -552,10 +551,12 @@ absl::Status PerformSearchFanoutAsync(
       // - If U = 100 (Uniform): 0% gap added. Limit = fair_share_limit.
       // - If U = 0 (Skewed): 100% gap added. Limit = K.
       // Note: Currently, U is set to 0 by default and is a Dev config.
-      uint64_t optimized_limit =
-          fair_share_limit + ((100 - U) * skew_gap / 100);
+      // Split the product so even a full-width gap can be scaled safely.
+      const uint64_t skew_percent = 100 - U;
+      const uint64_t extra = (skew_gap / 100) * skew_percent +
+                             (skew_gap % 100) * skew_percent / 100;
       request->mutable_limit()->set_first_index(0);
-      request->mutable_limit()->set_number(optimized_limit);
+      request->mutable_limit()->set_number(fair_share_limit + extra);
     }
   } else {
     // Vector searches: Use k as the limit to find top k results. In worst case,

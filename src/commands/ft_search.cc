@@ -152,7 +152,7 @@ template <typename Comparator>
 void PerformSortingOnRelevantPortion(std::vector<indexes::Neighbor> &neighbors,
                                      const SearchCommand &parameters,
                                      Comparator &&comparator) {
-  auto amountToKeep = parameters.limit.first_index + parameters.limit.number;
+  const auto amountToKeep = parameters.limit.EndIndex();
   if (amountToKeep >= neighbors.size()) {
     std::stable_sort(neighbors.begin(), neighbors.end(), comparator);
   } else {

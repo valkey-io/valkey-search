@@ -26,8 +26,8 @@ class PatriciaTreeSetTest : public testing::Test {
     delete tree_;
     delete tree_case_sensitive_;
   }
-  PatriciaTree<int> *tree_;
-  PatriciaTree<int> *tree_case_sensitive_;
+  PatriciaTree<int> *tree_{nullptr};
+  PatriciaTree<int> *tree_case_sensitive_{nullptr};
 };
 
 TEST_F(PatriciaTreeSetTest, SimpleAddRemoveModify) {

@@ -124,7 +124,8 @@ absl::Status ExecuteCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
 //
 // Common stuff for FT.SEARCH and FT.AGGREGATE command
 //
-struct QueryCommand : public query::SearchParameters {
+struct QueryCommand : public query::SearchParameters,
+                      public query::BoundedContentCapable {
   QueryCommand(int db_num)
       : query::SearchParameters(0, cancel::Token(), db_num) {}
   //
@@ -182,6 +183,16 @@ struct QueryCommand : public query::SearchParameters {
   // Releases the state that may only be released on the main thread.
   //
   void ReleaseMainThreadState();
+
+  // ----- BoundedContentCapable, for the commands that opt in -----
+
+  // The reply serializes results up to the end of the LIMIT window; the ones
+  // the offset skips must be valid too, to take up their places.
+  size_t ContentNeededEnd(const query::SearchResult &result) const override;
+  // Fans the command out again the way ExecuteCommand does, with content
+  // bounding disabled.
+  void RestartWithFullContent(
+      std::unique_ptr<query::SearchParameters> self) const override;
 
   std::optional<vmsdk::BlockedClient> blocked_client;
   // Set by WITHCURSOR.

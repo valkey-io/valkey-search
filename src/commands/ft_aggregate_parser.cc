@@ -255,6 +255,10 @@ ConstructParamsParser() {
          vmsdk::ArgsIterator &itr) -> absl::Status {
         uint32_t cnt{0};
         VMSDK_RETURN_IF_ERROR(vmsdk::ParseParamValue(itr, cnt));
+        if (cnt & 1) {
+          return absl::InvalidArgumentError(
+              "Parameter count must be an even number.");
+        }
         for (auto i = 0; i < cnt; i += 2) {
           VMSDK_ASSIGN_OR_RETURN(auto name, itr.PopNext());
           VMSDK_ASSIGN_OR_RETURN(auto value, itr.PopNext());

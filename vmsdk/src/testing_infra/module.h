@@ -485,8 +485,8 @@ class ReplyCapture {
 
 struct RegisteredKey {
   std::string key;
-  void *data;
-  ValkeyModuleType *module_type;
+  void *data{nullptr};
+  ValkeyModuleType *module_type{nullptr};
   bool operator==(const RegisteredKey &other) const {
     return key == other.key && data == other.data &&
            module_type == other.module_type;

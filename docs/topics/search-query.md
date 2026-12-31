@@ -235,7 +235,7 @@ For examples, see [Example Vector Range Queries](#example-vector-range-queries).
 
 Unlike the other search operators. The text search operators do not require that a field be specified. If a field is not specified for a text search operator, then all text fields within the index are searched. Regardless, if multiple text search operators are combined in an expression, then only keys which have all of the text search operators will satisfy the query.
 
-With `search.emulate-release` 1.3.0 or later, a query that is not valid UTF-8 fails with `Invalid UTF-8 in query expression`. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+With `search.emulate-release` 1.3.0 or later, a query that is not valid UTF-8 fails with `Invalid UTF-8 in query expression`. See [COMPATIBILITY.md](https://github.com/valkey-io/valkey-search/blob/main/COMPATIBILITY.md).
 
 ### Field-scoped Groups
 

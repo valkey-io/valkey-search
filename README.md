@@ -97,13 +97,13 @@ sudo apt install -y clangd          \
 ```
 
 
-**IMPORTANT**: building valkey-search requires GCC version 12 or higher, or Clang version 16 or higher. For Debian/Ubuntu, in case a lower version of GCC is installed, you may upgrade to gcc/g++ 12 with:
+**IMPORTANT**: building valkey-search requires GCC version 13 or higher, or Clang version 16 or higher. For Debian/Ubuntu, in case a lower version of GCC is installed, you may upgrade to gcc/g++ 13 with:
 
 ```sh
 sudo apt update
-sudo apt install -y gcc-12 g++-12
-sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-12 1000
-sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-12 1000
+sudo apt install -y gcc-13 g++-13
+sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 1000
+sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 1000
 ```
 
 #### Red Hat / CentOS / Amazon Linux
@@ -156,12 +156,35 @@ sudo apt install -y lsb-release      \
                      python3.12-venv \
                      locales-all     \
                      locales         \
-                     gpg
+                     build-essential \
+                     autoconf        \
+                     automake        \
+                     pkg-config      \
+                     libevent-dev    \
+                     zlib1g-dev      \
+                     libssl-dev
+```
 
-curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-sudo apt update
-sudo apt-get install -y memtier-benchmark
+Build `memtier_benchmark` from the source release pinned in
+[.devcontainer/Dockerfile](.devcontainer/Dockerfile) (`MEMTIER_COMMIT` and
+`MEMTIER_SHA256`):
+
+```sh
+MEMTIER_COMMIT=ffcaed71e557d033b7c798577198025cbffd3ae5
+MEMTIER_SHA256=7df5a76c9dffe66041f42cf9e414fea0b77245fc2a504183f5be982a875346a8
+MEMTIER_DIR=$(mktemp -d) &&
+  curl -fsSL "https://github.com/RedisLabs/memtier_benchmark/archive/${MEMTIER_COMMIT}.tar.gz" -o "${MEMTIER_DIR}/memtier.tar.gz" &&
+  echo "${MEMTIER_SHA256}  ${MEMTIER_DIR}/memtier.tar.gz" | sha256sum -c - &&
+  mkdir "${MEMTIER_DIR}/src" &&
+  tar -xzf "${MEMTIER_DIR}/memtier.tar.gz" -C "${MEMTIER_DIR}/src" --strip-components=1 &&
+  (cd "${MEMTIER_DIR}/src" && autoreconf -ivf && ./configure && make -j"$(nproc)" && sudo make install)
+```
+
+If you previously added the Redis APT repository for `memtier-benchmark`,
+remove it:
+
+```sh
+sudo rm -f /etc/apt/sources.list.d/redis.list /usr/share/keyrings/redis-archive-keyring.gpg
 ```
 
 Run the integration tests with:

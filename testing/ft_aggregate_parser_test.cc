@@ -575,6 +575,43 @@ TEST_F(AggregateTest, AddScoresFlagParses) {
   }
 }
 
+TEST_F(AggregateTest, ParamsClauseTakesWholePairs) {
+  static constexpr absl::string_view kOddError =
+      "Error parsing value for the parameter `PARAMS` - Parameter count must "
+      "be an even number.";
+  struct {
+    std::string text;
+    bool ok;
+    size_t params;
+    size_t stages;
+  } test_cases[] = {
+      {"PARAMS 0", true, 0, 0},
+      {"PARAMS 2 a 1", true, 1, 0},
+      {"PARAMS 4 a 1 b 2 LIMIT 0 5", true, 2, 1},
+      {"PARAMS 1 a", false, 0, 0},
+      {"PARAMS 3 a 1 b", false, 0, 0},
+      {"PARAMS 3 a 1 b 2", false, 0, 0},
+      {"PARAMS 3 a b c LIMIT 0 10", false, 0, 0},
+      {"LIMIT 0 5 PARAMS 5 a 1 b 2 c", false, 0, 1},
+  };
+  for (auto &tc : test_cases) {
+    auto argv = vmsdk::ToValkeyStringVector(tc.text);
+    vmsdk::ArgsIterator itr(argv.data(), argv.size());
+    AggregateParameters params(0);
+    params.parse_vars_.index_interface_ = &fake_index;
+    auto result = CreateAggregateParser().Parse(params, itr);
+    EXPECT_EQ(result.ok(), tc.ok) << tc.text << " Status: " << result;
+    if (!tc.ok) {
+      EXPECT_EQ(result.message(), kOddError) << tc.text;
+    }
+    EXPECT_EQ(params.parse_vars.params.size(), tc.params) << tc.text;
+    EXPECT_EQ(params.stages_.size(), tc.stages) << tc.text;
+    for (auto arg : argv) {
+      ValkeyModule_FreeString(nullptr, arg);
+    }
+  }
+}
+
 // GetParam must return a value that owns its bytes: the params map views the
 // command's argv, which is freed before a WITHCURSOR reply is sent.
 TEST_F(AggregateTest, GetParamReturnsOwnedCopy) {

@@ -30,6 +30,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "src/attribute_data_type.h"
+#include "src/commands/ft_create_parser.h"
 #include "src/indexes/bfloat16.h"
 #include "src/indexes/fp16.h"
 #include "src/indexes/index_base.h"
@@ -40,9 +41,11 @@
 #include "src/query/search.h"
 #include "src/rdb_serialization.h"
 #include "src/utils/cancel.h"
+#include "src/utils/proto_validation.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search.h"
 #include "src/valkey_search_options.h"
+#include "src/vector_registry.h"
 #include "valkey_search_options.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/status/status_macros.h"
@@ -132,6 +135,11 @@ absl::StatusOr<std::shared_ptr<VectorHNSW<T>>> VectorHNSW<T>::LoadFromRDB(
           }
           ++keys_changed_since_save;
         }
+      }
+      if (is_marked_deleted) {
+        return VectorRegistry::Instance().DedupTombstoneOnLoad(
+            db_num, index->GetInternedAttributeIdentifier(), vector_data,
+            static_cast<FixedSizeAllocator *>(allocator));
       }
       return VectorRecord::Construct(
           vector_data, 1.0f, static_cast<FixedSizeAllocator *>(allocator));
@@ -652,6 +660,21 @@ template <typename T>
 size_t VectorHNSW<T>::GetLabelCount() const {
   std::unique_lock<std::mutex> lock_label(algo_->label_lookup_lock);
   return algo_->label_lookup_.size();
+}
+
+template <typename T>
+absl::Status VectorHNSW<T>::ValidateProto(
+    const data_model::HNSWAlgorithm &proto) {
+  PROTOBUF_VALIDATE_FIELD(ValidateRange, proto, m, 2,
+                          options::GetMaxM().GetValue());
+  // hnswlib saves max(ef_construction, m), so a saved value may exceed the
+  // limit FT.CREATE checked by as much as m does.
+  PROTOBUF_VALIDATE_FIELD(
+      ValidateRange, proto, ef_construction, 1,
+      std::max<int64_t>(options::GetMaxEfConstruction().GetValue(), proto.m()));
+  PROTOBUF_VALIDATE_FIELD(ValidateRange, proto, ef_runtime, 1,
+                          options::GetMaxEfRuntime().GetValue());
+  return absl::OkStatus();
 }
 
 template class VectorHNSW<float>;

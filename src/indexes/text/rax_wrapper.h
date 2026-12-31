@@ -194,7 +194,7 @@ class Rax {
    private:
     friend class Rax;
 
-    raxIterator iter_;
+    raxIterator iter_{};
     std::string prefix_;
     bool done_ = false;
   };

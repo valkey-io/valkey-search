@@ -27,6 +27,7 @@
 #include "src/index_schema.pb.h"
 #include "vmsdk/src/command_parser.h"
 #include "vmsdk/src/managed_pointers.h"
+#include "vmsdk/src/module_config.h"
 #include "vmsdk/src/thread_pool.h"
 #include "vmsdk/src/utils.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
@@ -88,6 +89,10 @@ class SchemaManager {
 
   void OnLoadingEnded(ValkeyModuleCtx *ctx)
       ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
+  // Drops what a failed load left behind: the staged indexes of a replication
+  // load, or the indexes a non-staged load added to the live set.
+  void OnLoadingFailed(ValkeyModuleCtx *ctx)
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
   void OnReplicationLoadStart(ValkeyModuleCtx *ctx);
 
   void PerformBackfill(ValkeyModuleCtx *ctx, uint32_t batch_size)
@@ -123,6 +128,10 @@ class SchemaManager {
   absl::Status SaveIndexes(ValkeyModuleCtx *ctx, SafeRDB *rdb, int when);
   static absl::StatusOr<uint64_t> ComputeFingerprint(
       const google::protobuf::Any &metadata);
+  // Validates an index schema received from outside the module, from the
+  // metadata manager or the RDB.
+  static absl::Status ValidateIndexSchema(
+      const data_model::IndexSchema &schema);
   static absl::Status ValidateMetadata(absl::string_view encoded_id,
                                        const google::protobuf::Any &metadata);
   absl::StatusOr<vmsdk::ValkeyVersion> GetMinVersion() const;
@@ -176,6 +185,8 @@ class SchemaManager {
       int db_num, absl::string_view name) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(db_to_index_schemas_mutex_);
   vmsdk::MainThreadAccessGuard<bool> staging_indices_due_to_repl_load_ = false;
+  // Marks the staged indexes as destructing, then drops them.
+  void DiscardStagedIndexes();
 
   bool coordinator_enabled_;
 };

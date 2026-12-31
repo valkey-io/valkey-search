@@ -31,7 +31,7 @@ namespace valkey_search::query::rank_fusion {
 // makes per-arm scores reachable from the aggregate pipeline (APPLY, FILTER,
 // SORTBY).
 struct ArmInput {
-  const std::vector<indexes::Neighbor>* neighbors;  // owned by caller
+  const std::vector<indexes::Neighbor>* neighbors{nullptr};  // owned by caller
   std::optional<std::string> score_alias;
   // For LINEAR: per-arm weight (alpha for arm 0, beta for arm 1, ...).
   double weight = 1.0;

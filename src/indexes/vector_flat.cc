@@ -235,6 +235,16 @@ absl::Status VectorFlat<T>::RemoveRecordImpl(uint64_t internal_id) {
 }
 
 template <typename T>
+void VectorFlat<T>::MigrateSome(size_t n) {
+  if (this->VectorBase::NeedsMigration()) {
+    this->VectorBase::MigrateSome(n);
+    return;
+  }
+  absl::ReaderMutexLock lock(&resize_mutex_);
+  algo_->MigrateSome(n);
+}
+
+template <typename T>
 absl::StatusOr<std::vector<Neighbor>> VectorFlat<T>::Search(
     absl::string_view query, uint64_t count, cancel::Token &cancellation_token,
     std::unique_ptr<hnswlib::BaseFilterFunctor> filter,
@@ -379,6 +389,13 @@ VectorRecord VectorFlat<T>::GetVector(uint64_t internal_id) const {
   std::unique_lock<std::mutex> index_lock(algo_->index_lock);
   auto *ptr = algo_->GetPointLockFree(internal_id);
   return ptr ? *ptr : VectorRecord();
+}
+
+template <typename T>
+absl::Status VectorFlat<T>::ValidateProto(const data_model::FlatAlgorithm &) {
+  // Any block_size: indexes from before 1.3 may hold 0, which VectorFlat
+  // refuses only when it next has to grow.
+  return absl::OkStatus();
 }
 
 template class VectorFlat<float>;

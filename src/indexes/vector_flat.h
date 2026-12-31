@@ -51,6 +51,10 @@ class VectorFlat : public VectorType<T> {
  public:
   using FlatIndex = hnswlib::BruteforceSearch<float, VectorRecord>;
 
+  // Validates a proto received from outside the module. It does not depend on
+  // T. See src/utils/proto_validation.h.
+  static absl::Status ValidateProto(const data_model::FlatAlgorithm &proto);
+
   static absl::StatusOr<std::shared_ptr<VectorFlat<T>>> Create(
       const data_model::VectorIndex &vector_index_proto,
       absl::string_view attribute_identifier,
@@ -96,6 +100,12 @@ class VectorFlat : public VectorType<T> {
                                           const RangeQuery &range,
                                           cancel::Token &cancellation_token)
       override ABSL_NO_THREAD_SAFETY_ANALYSIS;
+
+  // algo_ is set only when the index is created or loaded.
+  bool NeedsMigration() const override ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    return this->VectorBase::NeedsMigration() || algo_->NeedsMigration();
+  }
+  void MigrateSome(size_t n) override ABSL_LOCKS_EXCLUDED(resize_mutex_);
 
  protected:
   absl::Status ResizeIfFull() ABSL_LOCKS_EXCLUDED(resize_mutex_);

@@ -32,6 +32,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "src/attribute_data_type.h"
+#include "src/commands/ft_create_parser.h"
 #include "src/index_schema.h"
 #include "src/index_schema.pb.h"
 #include "src/indexes/bfloat16.h"
@@ -44,6 +45,7 @@
 #include "src/query/predicate.h"
 #include "src/query/query_context.h"
 #include "src/rdb_serialization.h"
+#include "src/utils/proto_validation.h"
 #include "src/utils/string_interning.h"
 #include "src/valkey_search_options.h"
 #include "src/vector_registry.h"
@@ -602,6 +604,19 @@ std::optional<VectorRecord> VectorBase::ShareIfUnchangedSinceSave(
       .vector_record;
 }
 
+absl::Status VectorBase::ValidateProto(const data_model::Attribute &attribute) {
+  const auto &proto = attribute.index().vector_index();
+  PROTOBUF_VALIDATE_FIELD(ValidateRange, proto, dimension_count, 1,
+                          options::GetMaxDimensions().GetValue());
+  PROTOBUF_VALIDATE_FIELD(ValidateEnum, proto, distance_metric);
+  PROTOBUF_VALIDATE_FIELD(ValidateEnum, proto, vector_data_type);
+  // Saved as the capacity the index has grown to, so FT.CREATE's upper bound
+  // does not apply.
+  PROTOBUF_VALIDATE_FIELD(ValidateRange, proto, initial_cap, 1,
+                          std::numeric_limits<uint32_t>::max());
+  return absl::OkStatus();
+}
+
 std::unique_ptr<data_model::Index> VectorBase::ToProto() const {
   absl::ReaderMutexLock lock(&key_to_metadata_mutex_);
   auto index_proto = std::make_unique<data_model::Index>();
@@ -617,6 +632,15 @@ std::unique_ptr<data_model::Index> VectorBase::ToProto() const {
 
 uint32_t VectorBase::GetMutationWeight() const {
   return options::GetMutationWeightVector().GetValue();
+}
+
+void VectorBase::MigrateSome(size_t n) {
+  absl::MutexLock lock(&key_to_metadata_mutex_);
+  if (tracked_metadata_by_key_.NeedsMigration()) {
+    tracked_metadata_by_key_.MigrateSome(n);
+  } else {
+    key_by_internal_id_.MigrateSome(n);
+  }
 }
 
 absl::StatusOr<std::pair<float, hnswlib::labeltype>>

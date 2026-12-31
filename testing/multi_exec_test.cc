@@ -90,7 +90,7 @@ class MultiExecTest : public ValkeySearchTest {
     }
   }
   const char *record_value_ = "value";
-  vmsdk::ThreadPool *mutations_thread_pool;
+  vmsdk::ThreadPool *mutations_thread_pool{nullptr};
   std::shared_ptr<MockIndexSchema> index_schema;
   std::shared_ptr<MockIndex> mock_index;
   void *cb_data{nullptr};

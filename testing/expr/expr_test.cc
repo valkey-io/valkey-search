@@ -9,8 +9,12 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/strings/str_join.h"
 #include "gtest/gtest.h"
 #include "src/expr/value.h"
 #include "src/valkey_search_options.h"
@@ -206,6 +210,46 @@ TEST_F(ExprTest, NotOperatorRequiresOperand) {
     EXPECT_FALSE(compiled.ok())
         << "Expression unexpectedly compiled: '" << expr << "'";
   }
+}
+
+TEST_F(ExprTest, LongOperatorChainsEvaluate) {
+  // `-` checks that the chain folds left: 1 - 49,999. The operand is `@one`,
+  // not `1`, so compile time does not depend on the number parser.
+  constexpr int kTerms = 50000;
+  const std::vector<std::string> terms(kTerms, "@one");
+  for (const bool fixed : {false, true}) {
+    std::optional<options::ScopedMinimumRelease> minimum;
+    if (fixed) {
+      minimum.emplace(vmsdk::ValkeyVersion(1, 3, 0));
+    }
+    std::vector<std::pair<std::string, double>> cases = {
+        {" + ", kTerms}, {" - ", 2 - kTerms}, {"*", 1}, {"||", 1}, {"&&", 1}};
+    // Before 1.3.0, `^` is left-associative too.
+    if (!fixed) {
+      cases.push_back({"^", 1});
+    }
+    for (const auto& [op, want] : cases) {
+      auto e = Expression::Compile(cc, absl::StrJoin(terms, op));
+      ASSERT_TRUE(e.ok()) << fixed << op << ": " << e.status();
+      Expression::EvalContext ec;
+      EXPECT_EQ((*e)->Evaluate(ec, *record_), Value(want)) << fixed << op;
+    }
+  }
+}
+
+TEST_F(ExprTest, AttributeNamesTakeNonAsciiCharacters) {
+  // As in Redis, every code point past ASCII belongs to the name: `@café`
+  // names the field `café`, and `@a😀` the field `a😀`.
+  for (std::string name : {"café", "a\U0001F600", "a\U00029F34"}) {
+    cc.known_attr.insert(name);
+    record_->attrs[name] = Value(3.0);
+    auto e = Expression::Compile(cc, "@" + name + " + 1");
+    ASSERT_TRUE(e.ok()) << name << ": " << e.status();
+    Expression::EvalContext ec;
+    EXPECT_EQ((*e)->Evaluate(ec, *record_), Value(4.0)) << name;
+  }
+  // A malformed UTF-8 byte ends the name and is a syntax error.
+  EXPECT_FALSE(Expression::Compile(cc, "@one\xff").ok());
 }
 
 TEST_F(ExprTest, ResultTypes) {

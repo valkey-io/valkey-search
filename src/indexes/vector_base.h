@@ -450,6 +450,10 @@ struct TrackedKeys {
 
 class VectorBase : public IndexBase {
  public:
+  // Validates the fields of a vector attribute common to every algorithm; the
+  // algorithm's own message is validated by its index type. See
+  // src/utils/proto_validation.h.
+  static absl::Status ValidateProto(const data_model::Attribute &attribute);
   absl::StatusOr<indexes::RecordResult> AddRecord(const InternedStringPtr &key,
                                                   AttributeData &&data) override
       ABSL_LOCKS_EXCLUDED(key_to_metadata_mutex_);
@@ -479,6 +483,13 @@ class VectorBase : public IndexBase {
       SupplementalContentChunkIter &&iter);
 
   uint32_t GetMutationWeight() const override;
+
+  bool NeedsMigration() const override ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    return tracked_metadata_by_key_.NeedsMigration() ||
+           key_by_internal_id_.NeedsMigration();
+  }
+  void MigrateSome(size_t n) override
+      ABSL_LOCKS_EXCLUDED(key_to_metadata_mutex_);
 
   size_t GetTrackedKeyCount() const override
       ABSL_LOCKS_EXCLUDED(key_to_metadata_mutex_);
@@ -758,7 +769,7 @@ class VectorBase : public IndexBase {
   InternedStringPtr interned_attribute_identifier_;
   bool normalize_{false};
   data_model::AttributeDataType attribute_data_type_;
-  data_model::DistanceMetric distance_metric_;
+  data_model::DistanceMetric distance_metric_{};
   virtual float ComputeDistance(absl::string_view query,
                                 const VectorRecord &vector_record,
                                 float query_magnitude) const = 0;

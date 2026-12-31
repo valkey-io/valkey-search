@@ -731,6 +731,19 @@ class TestFtHybridBase(ValkeySearchTestCaseBase):
                 "PARAMS", "2", "q", self.Q,
             )
 
+    def test_params_odd_count_rejected(self):
+        client = self.server.get_new_client()
+        self.setup_index(client)
+        query = ("FT.HYBRID", self.INDEX, "SEARCH", "@title:hello",
+                 "VSIM", "@vec", "$q", "KNN", "2", "K", "5")
+        assert client.execute_command(*query, "PARAMS", "2", "q", self.Q)[0] == 10
+        for params in (["1", "q"],
+                       ["3", "q", self.Q, "x"],
+                       ["3", "q", self.Q, "LIMIT", "0", "1"]):
+            with pytest.raises(ResponseError,
+                               match=r"Parameter count must be an even number"):
+                client.execute_command(*query, "PARAMS", *params)
+
     # ---------------------------------------------------------------------
     # VSIM RANGE: parsed but not yet implemented.
     # ---------------------------------------------------------------------

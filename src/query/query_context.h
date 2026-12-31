@@ -156,7 +156,7 @@ class QueryContext {
       // Chosen while no recorder was set: the walk finds it instead.
       if (!representative.explain_word.empty()) {
         expansion_words_->RecordRepresentative(
-            postings, representative.explain_word, representative.idf);
+            leaf, postings, representative.explain_word, representative.idf);
       }
     }
   }

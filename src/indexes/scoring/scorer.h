@@ -183,16 +183,17 @@ class ExpansionWordRecorder {
     std::string word;
     float idf = 0.0f;
   };
-  void RecordRepresentative(const text::Postings* postings,
+  // Keyed by leaf too: leaves sharing a word may have cached different idfs.
+  void RecordRepresentative(const void* leaf, const text::Postings* postings,
                             std::string_view word, float idf) {
-    if (!representatives_.contains(postings)) {
-      representatives_.emplace(postings,
+    if (!representatives_.contains({leaf, postings})) {
+      representatives_.emplace(std::pair{leaf, postings},
                                Representative{std::string(word), idf});
     }
   }
   const Representative* FindRepresentative(
-      const text::Postings* postings) const {
-    auto it = representatives_.find(postings);
+      const void* leaf, const text::Postings* postings) const {
+    auto it = representatives_.find({leaf, postings});
     return it == representatives_.end() ? nullptr : &it->second;
   }
 
@@ -200,7 +201,9 @@ class ExpansionWordRecorder {
   absl::flat_hash_map<std::pair<const void*, const char*>,
                       const text::Postings*>
       words_;
-  absl::flat_hash_map<const text::Postings*, Representative> representatives_;
+  absl::flat_hash_map<std::pair<const void*, const text::Postings*>,
+                      Representative>
+      representatives_;
 };
 
 const Scorer* GetScorer(ScorerType type);

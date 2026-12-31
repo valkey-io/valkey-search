@@ -221,8 +221,9 @@ std::optional<ExpansionCandidate> QueryContext::ExplainExpansionMatch(
       RecordedExpansionWord(&predicate, BorrowedInternedStringPtr(key));
   // Probed as the score did, with the idf it used.
   if (const auto *representative =
-          preferred ? expansion_words_->FindRepresentative(preferred)
-                    : nullptr) {
+          preferred
+              ? expansion_words_->FindRepresentative(&predicate, preferred)
+              : nullptr) {
     auto get = [&] {
       return preferred->GetPostingValue(BorrowedInternedStringPtr(key),
                                         predicate.GetFieldMask());

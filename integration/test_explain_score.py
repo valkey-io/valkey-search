@@ -213,10 +213,16 @@ class TestExplainScore(ValkeySearchTestCaseBase):
         client.execute_command("CONFIG", "SET", "search.max-term-expansions", "1")
         try:
             # The negation scores the expansion through its representative.
-            for score, tree in explain(client, "cap",
-                                       "@t:hel* -@c:{blocked}").values():
+            got = explain(client, "cap", "@t:hel* -@c:{blocked}")
+            assert set(got) == {"cap:0", "cap:1"}
+            # Which word represents the leaf depends on scoring order.
+            for score, tree in got.values():
                 assert tree[0] == (f"Final BM25 : words BM25 {score:.2f} * "
                                    "document score 1.00")
+                word, negation = tree[1][0][1]
+                assert word.startswith((f"help: ({score:.2f} = ",
+                                        f"hello: ({score:.2f} = "))
+                assert negation == IRRELEVANT
         finally:
             client.execute_command("CONFIG", "SET",
                                    "search.max-term-expansions", "200")

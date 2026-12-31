@@ -330,6 +330,33 @@ TEST_F(AggregateExecTest, ReducerTest) {
     }
   }
 }
+
+// Helper: create a record with a specific n1 value and constant n2 group key.
+static std::unique_ptr<Record> RecordWithValue(expr::Value n1, double group) {
+  auto rec = std::make_unique<Record>(2);
+  rec->fields_[0] = std::move(n1);
+  rec->fields_[1] = expr::Value(group);
+  return rec;
+}
+
+// STDDEV must not lose the spread of values that share a large offset.
+TEST_F(AggregateExecTest, StddevReducerPrecisionTest) {
+  auto stddev = [&](const std::vector<double>& n1) {
+    auto param = MakeStages("groupby 1 @n2 reduce stddev 1 @n1");
+    RecordSet records(nullptr);
+    for (double v : n1) {
+      records.emplace_back(RecordWithValue(expr::Value(v), 0));
+    }
+    EXPECT_TRUE((param->stages_[0]->Execute(records)).ok());
+    EXPECT_EQ(records.size(), 1);
+    auto record = records.pop_front();
+    EXPECT_TRUE(record->fields_.at(2).IsDouble());
+    return *record->fields_.at(2).AsDouble();
+  };
+  EXPECT_DOUBLE_EQ(stddev({1e9, 1e9 + 1}), std::sqrt(0.5));
+  EXPECT_DOUBLE_EQ(stddev({1e15, 1e15 + 2, 1e15 + 4}), 2.0);
+}
+
 /*
 TEST_F(AggregateExecTest, testHash) {
   GroupKey key1({expr::Value(1.0), expr::Value(2.0)});

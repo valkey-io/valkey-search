@@ -217,6 +217,57 @@ TEST_F(MultiExecTest, SmallGroupAppliedBeforeFork) {
   index_schema = nullptr;
 }
 
+TEST_F(MultiExecTest, ProcessAllMultiQueuesAppliesEveryIndex) {
+  // Each index holds one queued key, below the pool size, so neither arms a
+  // drain. One call must apply both groups.
+  ASSERT_GT(mutations_thread_pool->Size(), 1);
+  auto second_schema = CreateVectorHNSWSchema("second_index_schema", &fake_ctx_,
+                                              mutations_thread_pool)
+                           .value();
+  auto second_index = std::make_shared<MockIndex>(indexes::IndexerType::kTag);
+  VMSDK_EXPECT_OK(second_schema->AddIndex("attribute_name", "test_identifier",
+                                          second_index));
+  EXPECT_CALL(*second_index, IsTracked(testing::_))
+      .WillRepeatedly(testing::Return(false));
+  std::vector<std::string> second_added_keys;
+  EXPECT_CALL(*second_index, AddRecord(testing::_, testing::_))
+      .WillRepeatedly([this, &second_added_keys](const InternedStringPtr &key,
+                                                 AttributeData &&data) {
+        absl::MutexLock lock(&mutex);
+        second_added_keys.push_back(std::string(*key));
+        return indexes::RecordResult::kAdded;
+      });
+  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_CTX_FLAGS_MULTI));
+  EXPECT_CALL(*kMockValkeyModule, EventLoopAddOneShot(testing::_, testing::_))
+      .Times(0);
+
+  const std::string first_key = key_prefix + "0";
+  const std::string second_key = key_prefix + "1";
+  auto first_key_str = vmsdk::MakeUniqueValkeyString(first_key);
+  auto second_key_str = vmsdk::MakeUniqueValkeyString(second_key);
+  index_schema->OnKeyspaceNotification(&fake_ctx_, VALKEYMODULE_NOTIFY_HASH,
+                                       "event", first_key_str.get());
+  second_schema->OnKeyspaceNotification(&fake_ctx_, VALKEYMODULE_NOTIFY_HASH,
+                                        "event", second_key_str.get());
+  WaitWorkerTasksAreCompleted(*mutations_thread_pool);
+  {
+    absl::MutexLock lock(&mutex);
+    EXPECT_TRUE(added_keys.empty());
+    EXPECT_TRUE(second_added_keys.empty());
+  }
+
+  SchemaManager::ProcessAllMultiQueues();
+  {
+    absl::MutexLock lock(&mutex);
+    EXPECT_THAT(added_keys, testing::ElementsAre(first_key));
+    EXPECT_THAT(second_added_keys, testing::ElementsAre(second_key));
+  }
+  EXPECT_FALSE(mutations_thread_pool->IsSuspended());
+  second_schema = nullptr;
+  index_schema = nullptr;
+}
+
 TEST_F(MultiExecTest, TrackMutationOverride) {
   // Get initial metrics values to compare after operations
   auto &metrics = Metrics::GetStats();

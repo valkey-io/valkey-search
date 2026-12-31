@@ -123,14 +123,14 @@ class RemoteResponderSearch : public query::SearchParameters {
   void QueryCompleteBackground(
       std::unique_ptr<SearchParameters> self) override {
     CHECK(!vmsdk::IsMainThread());
-    CHECK(NoProcessingRequired());
+    CHECK(no_content);
     QueryCompleteImpl();
   }
 
   void QueryCompleteMainThread(
       std::unique_ptr<SearchParameters> self) override {
     CHECK(vmsdk::IsMainThread());
-    CHECK(!NoProcessingRequired());
+    CHECK(!no_content);  // Shouldn't be here!
     QueryCompleteImpl();
   }
 

@@ -163,8 +163,9 @@ static auto hnsw_validation_enable =
         .Build();
 
 /// Number the text fields of an index built from its definition (FT.CREATE,
-/// the cluster, AOF) in alias order, the order RDB load uses. Read when the
-/// index is built. When the setting is off, the written order is kept.
+/// the cluster, AOF) in alias order, the order RDB load uses. Off by default
+/// for backward compatibility: in a mixed-version cluster, nodes without
+/// this setting use the written order. Read when the index is built.
 constexpr absl::string_view kTextFieldsInAliasOrder{
     "text-fields-in-alias-order"};
 static auto text_fields_in_alias_order =

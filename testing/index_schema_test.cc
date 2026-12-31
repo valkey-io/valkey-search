@@ -1375,9 +1375,10 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   EXPECT_EQ((*index_schema)->GetAttributePositionByAlias("body").value(), 1);
 }
 
-// With search.skip-rdb-load on, the load builds the attributes from the saved
-// definition. Text field numbers are in alias order all the same, with
-// search.text-fields-in-alias-order off.
+// RDB load must number text fields in alias order whatever
+// search.text-fields-in-alias-order is. With search.skip-rdb-load on it builds
+// the attributes in IndexSchema::Create, the path that setting controls, so
+// this case needs its own test.
 TEST_F(IndexSchemaRDBTest, SkipRdbLoadNumbersTextFieldsInAliasOrder)
 ABSL_NO_THREAD_SAFETY_ANALYSIS {
   data_model::IndexSchema proto;
@@ -1435,8 +1436,9 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   EXPECT_THAT(numbers, testing::ElementsAre(2, 0, 1));
 }
 
-// Create numbers text fields in the written order unless
-// text-fields-in-alias-order is set.
+// An index built from its definition must keep the written order by default,
+// for backward compatibility, and use alias order only with
+// search.text-fields-in-alias-order on.
 TEST_F(IndexSchemaRDBTest, CreateNumbersTextFieldsInAliasOrderOnlyWhenSet)
 ABSL_NO_THREAD_SAFETY_ANALYSIS {
   data_model::IndexSchema proto;

@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -101,7 +102,7 @@ static inline absl::StatusOr<T> ToNumeric(absl::string_view str) {
 template <>
 inline absl::StatusOr<float> To(absl::string_view str) {
   float value;
-  if (absl::AsciiStrToLower(str) == "nan" || !absl::SimpleAtof(str, &value)) {
+  if (!absl::SimpleAtof(str, &value) || std::isnan(value)) {
     return absl::InvalidArgumentError(
         absl::StrCat(str, " is not a valid float"));
   }
@@ -140,7 +141,7 @@ inline absl::StatusOr<uint64_t> To(absl::string_view str) {
 template <>
 inline absl::StatusOr<double> To(absl::string_view str) {
   double value;
-  if (absl::AsciiStrToLower(str) == "nan" || !absl::SimpleAtod(str, &value)) {
+  if (!absl::SimpleAtod(str, &value) || std::isnan(value)) {
     return absl::InvalidArgumentError(
         absl::StrCat(str, " is not a valid double"));
   }

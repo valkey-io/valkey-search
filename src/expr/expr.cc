@@ -10,11 +10,8 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <string>
 #include <utility>
-#include <vector>
 
-#include "absl/container/inlined_vector.h"
 #include "absl/strings/str_cat.h"
 #include "src/utils/scanner.h"
 #include "src/valkey_search_options.h"
@@ -386,54 +383,24 @@ absl::StatusOr<const FunctionTableEntry *> FunctionCall::LookUpAndValidate(
 //    LorOps    ||
 //
 
-// One precedence level of left-associative operators: `a + b - c` is
-// `(a + b) - c`. The operators sit in a list, not in nested nodes, so that a
-// long chain cannot overflow the stack. Right-associative `^` (1.3.0) is a
-// one-step node whose right operand is the next `^`.
 struct Dyadic : Expression {
   using ValueFunc = Value (*)(const Value &, const Value &);
-  // One operator and its right operand.
-  struct Step {
-    ExprPtr rexpr;
-    ValueFunc func;
-    absl::string_view name;
-    bool short_circuit = false;
-  };
-  // Most nodes hold one operator. One inline step keeps such a node at 64
-  // bytes, one cache line, with no allocation for its steps.
-  using Steps = absl::InlinedVector<Step, 1>;
-  Dyadic(ExprPtr lexpr, Steps steps)
-      : lexpr_(std::move(lexpr)), steps_(std::move(steps)) {}
+  Dyadic(ExprPtr lexpr, ExprPtr rexpr, ValueFunc func, absl::string_view name,
+         bool short_circuit = false)
+      : lexpr_(std::move(lexpr)),
+        rexpr_(std::move(rexpr)),
+        func_(func),
+        name_(name),
+        short_circuit_(short_circuit) {}
   Value Evaluate(EvalContext &ctx, const Record &record) const override {
-    Value value = lexpr_->Evaluate(ctx, record);
-    for (const Step &step : steps_) {
-      value = Apply(step, value, ctx, record);
-    }
-    return value;
-  }
-  // Every dyadic operator yields a number: arithmetic, and the 0/1 of a
-  // comparison or a logical operator.
-  Type GetResultType() const override { return Type::kNumber; }
-  void Dump(std::ostream &os) const override {
-    os << std::string(steps_.size(), '(');
-    lexpr_->Dump(os);
-    for (const Step &step : steps_) {
-      os << step.name;
-      step.rexpr->Dump(os);
-      os << ')';
-    }
-  }
-
- private:
-  static Value Apply(const Step &step, const Value &lvalue, EvalContext &ctx,
-                     const Record &record) {
+    auto lvalue = lexpr_->Evaluate(ctx, record);
     if (lvalue.IsError()) {
       return lvalue;
     }
     // Operands are evaluated left to right, as Redisearch does: a missing
     // left operand ends the evaluation before the right one is looked at, so
     // an error there cannot outrank it. `&&` is exempt, as below.
-    const bool logical_and = step.name == "&&";
+    const bool logical_and = name_ == "&&";
     if (!logical_and && lvalue.IsMissing() && MissingPropagates()) {
       return Value::Missing();
     }
@@ -441,16 +408,16 @@ struct Dyadic : Expression {
     // side does not decide the answer, so an error there goes unnoticed:
     // `0 && (@n < 'abc')` is 0. AsBool always has a result, and reads a nil
     // as false.
-    if (step.short_circuit) {
+    if (short_circuit_) {
       const bool left = *lvalue.AsBool();
-      if (step.name == "&&" && !left) {
+      if (name_ == "&&" && !left) {
         return Value(false);
       }
-      if (step.name == "||" && left) {
+      if (name_ == "||" && left) {
         return Value(true);
       }
     }
-    auto rvalue = step.rexpr->Evaluate(ctx, record);
+    auto rvalue = rexpr_->Evaluate(ctx, record);
     if (rvalue.IsError()) {
       return rvalue;
     }
@@ -469,22 +436,29 @@ struct Dyadic : Expression {
     if (!logical_and && rvalue.IsMissing() && MissingPropagates()) {
       return Value::Missing();
     }
-    return (*step.func)(lvalue, rvalue);
+    return (*func_)(lvalue, rvalue);
   }
+  // Every dyadic operator yields a number: arithmetic, and the 0/1 of a
+  // comparison or a logical operator.
+  Type GetResultType() const override { return Type::kNumber; }
+  void Dump(std::ostream &os) const override {
+    os << '(';
+    lexpr_->Dump(os);
+    os << name_;
+    rexpr_->Dump(os);
+    os << ')';
+  }
+
+ private:
   ExprPtr lexpr_;
-  Steps steps_;
+  ExprPtr rexpr_;
+  ValueFunc func_;
+  absl::string_view name_;
+  bool short_circuit_;
 };
 
 bool IsIdentifierChar(int c) {
   return c != EOF && (std::isalnum(c) || c == '_');
-}
-
-// As in Redis, an attribute name also takes every code point past ASCII.
-// std::isalnum takes only EOF and 0..255. The bound rejects kEOF and
-// kInvalidCp, so a malformed byte ends the name.
-bool IsAttributeChar(utils::Scanner::Char c) {
-  return utils::Scanner::IsAscii(c) ? IsIdentifierChar(c)
-                                    : c <= utils::Scanner::kMaxCodepoint;
 }
 
 struct DepthGuard {
@@ -549,7 +523,6 @@ struct Compiler {
       DBG << "Dyadic Failed first: " << ops[0].name << "\n";
       return nullptr;
     }
-    Dyadic::Steps steps;
     while (s_.SkipWhiteSpacePeekByte() != EOF) {
       s = s_;
       bool found = false;
@@ -565,18 +538,16 @@ struct Compiler {
           } else {
             DBG << "Dyadic: " << lvalue << ' ' << op.name << ' ' << rvalue
                 << " Remaining: '" << s_.GetUnscanned() << "'\n";
-            // The left operand of a later operator is the chain so far, a
-            // number.
-            auto func = SelectFunc(op,
-                                   steps.empty() ? lvalue->GetResultType()
-                                                 : Expression::Type::kNumber,
+            auto func = SelectFunc(op, lvalue->GetResultType(),
                                    rvalue->GetResultType());
             const bool short_circuit =
                 (op.name == "&&" || op.name == "||") &&
                 VALKEY_SEARCH_COMPATIBILITY_FIX(
                     1, 3, 0, "expr_short_circuit", [] { return true; },
                     [] { return false; });
-            steps.push_back({std::move(rvalue), func, op.name, short_circuit});
+            lvalue =
+                std::make_unique<Dyadic>(std::move(lvalue), std::move(rvalue),
+                                         func, op.name, short_circuit);
             s = s_;
             found = true;
             break;
@@ -588,10 +559,7 @@ struct Compiler {
         break;
       }
     }
-    if (steps.empty()) {
-      return lvalue;
-    }
-    return std::make_unique<Dyadic>(std::move(lvalue), std::move(steps));
+    return lvalue;
   }
 
   absl::StatusOr<ExprPtr> ParseParameter(CompileContext &ctx) {
@@ -678,7 +646,7 @@ struct Compiler {
     CHECK(s_.PopByte('@'));
     size_t pos = s_.GetPosition();
     std::string identifier;
-    while (IsAttributeChar(s_.PeekUtf8())) {
+    while (IsIdentifierChar(s_.PeekUtf8())) {
       utils::Scanner::PushBackUtf8(identifier, s_.NextUtf8());
     }
     DBG << "Identifier: " << identifier << " Remainder:'" << s_.GetUnscanned()
@@ -894,9 +862,8 @@ struct Compiler {
       if (!rvalue) {
         return absl::InvalidArgumentError("Invalid or missing expression");
       }
-      Dyadic::Steps steps;
-      steps.push_back({std::move(rvalue), &FuncPower, "^"});
-      lvalue = std::make_unique<Dyadic>(std::move(lvalue), std::move(steps));
+      lvalue = std::make_unique<Dyadic>(std::move(lvalue), std::move(rvalue),
+                                        &FuncPower, "^");
     }
     return lvalue;
   }

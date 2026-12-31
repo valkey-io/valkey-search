@@ -177,8 +177,8 @@ if(UNIX AND NOT APPLE)
   target_link_libraries(lib_to_add_end_group_flag INTERFACE "-Wl,--end-group")
 endif()
 
-macro(_finalize_executable_flags __TARGET)
-  # --end-group will be added by our fake target "lib_to_add_end_group_flag".
+macro(finalize_test_flags __TARGET)
+  # --end-group will added by our fake target "lib_to_add_end_group_flag"
   if(UNIX AND NOT APPLE)
     target_link_options(${__TARGET} PRIVATE "LINKER:--start-group")
   endif()
@@ -191,6 +191,7 @@ macro(_finalize_executable_flags __TARGET)
                         "LINKER:--allow-multiple-definition")
   endif()
 
+  target_compile_options(${__TARGET} PRIVATE -O1)
   valkey_search_target_update_compile_flags(${__TARGET})
   set_target_properties(${__TARGET} PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                "${CMAKE_BINARY_DIR}/tests")
@@ -201,21 +202,11 @@ macro(_finalize_executable_flags __TARGET)
   if(VALKEY_SEARCH_IS_ARM)
     target_link_libraries(${__TARGET} PRIVATE pthread)
   endif()
-  if(SAN_BUILD)
-    target_link_options(${__TARGET} PRIVATE "-fsanitize=${SAN_BUILD}")
-  endif()
-endmacro()
-
-macro(finalize_test_flags __TARGET)
-  target_compile_options(${__TARGET} PRIVATE -O1)
-  _finalize_executable_flags(${__TARGET})
   target_link_libraries(${__TARGET} PRIVATE GTest::gtest GTest::gtest_main
                                             GTest::gmock)
-  add_test(NAME ${__TARGET} COMMAND "${CMAKE_BINARY_DIR}/tests/${__TARGET}")
-endmacro()
+  if(SAN_BUILD)
+    target_link_options(${__TARGET} PRIVATE "-fsanitize=${SAN_BUILD}")
 
-# Benchmarks are standalone binaries, not GTest tests. Keep them out of the
-# test registry and retain the release optimization level for measurements.
-macro(finalize_benchmark_flags __TARGET)
-  _finalize_executable_flags(${__TARGET})
+  endif()
+  add_test(NAME ${__TARGET} COMMAND "${CMAKE_BINARY_DIR}/tests/${__TARGET}")
 endmacro()

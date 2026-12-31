@@ -99,7 +99,8 @@ message(STATUS "Collecting absl libs. CMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}")
 
 find_package(absl REQUIRED CONFIG)
 
-if("${SAN_BUILD_LOWER}" STREQUAL "no" AND BUILD_BENCHMARKS)
+string(TOLOWER "$ENV{SAN_BUILD}" SAN_BUILD_LOWER)
+if("${SAN_BUILD_LOWER}" STREQUAL "no")
   find_package(benchmark REQUIRED)
 endif()
 

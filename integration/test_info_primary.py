@@ -142,11 +142,12 @@ class TestFTInfoPrimary(ValkeySearchClusterTestCaseDebugMode):
             "ON", "HASH",
             "PREFIX", "1", "doc:",
             "SCHEMA", "title", "TEXT",
-            "body", "TEXT"
+            "body", "TEXT",
+            "tags", "TAG"
         ) == b"OK"
 
-        cluster.execute_command("HSET", "doc:1", "title", "hello", "body", "world")
-        cluster.execute_command("HSET", "doc:2", "title", "valkey")
+        cluster.execute_command("HSET", "doc:1", "title", "hello", "body", "world", "tags", "red, blue")
+        cluster.execute_command("HSET", "doc:2", "title", "valkey", "tags", "green")
 
         waiters.wait_for_true(lambda: self.is_indexing_complete(node0, index_name, 2))
 
@@ -159,7 +160,7 @@ class TestFTInfoPrimary(ValkeySearchClusterTestCaseDebugMode):
         assert str(info.get("index_name")) == index_name
         assert str(info.get("mode")) == "primary"
         assert int(info["num_docs"]) == 2
-        assert int(info["num_records"] == 3)
+        assert int(info["num_records"]) == 5
         assert int(info["hash_indexing_failures"]) == 0
 
         # Parse attributes into a dict keyed by attribute name
@@ -170,5 +171,7 @@ class TestFTInfoPrimary(ValkeySearchClusterTestCaseDebugMode):
         }
         assert attrs["title"]["user_indexed_memory"] > 0
         assert attrs["body"]["user_indexed_memory"] > 0
+        # A HASH TAG counts the whole stored value, separators included.
+        assert attrs["tags"]["user_indexed_memory"] == len("red, blue") + len("green")
         assert attrs["title"]["num_records"] == 2
         assert attrs["body"]["num_records"] == 1

@@ -486,6 +486,8 @@ class TestableValkeySearch : public ValkeySearch {
   void InitThreadPools(std::optional<size_t> readers,
                        std::optional<size_t> writers,
                        std::optional<size_t> utility);
+  // Unit tests skip OnLoad, where IsCluster() is read from the context flags.
+  void SetClusterForTesting(bool is_cluster) { is_cluster_ = is_cluster; }
 };
 
 class TestableSchemaManager : public SchemaManager {

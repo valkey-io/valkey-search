@@ -1,0 +1,153 @@
+name: Integration tests TSAN
+
+# The suite takes about an hour under TSAN, so it runs nightly on main rather
+# than on every PR. PRs that change the TSAN setup itself still run it.
+on:
+  schedule:
+    - cron: "0 10 * * *"  # 02:00 US Pacific (standard time)
+  pull_request:
+    branches:
+      - main
+      - "[0-9].[0-9]"
+    paths:
+      - '.github/workflows/integration_tests-tsan.yml'
+      - 'ci/tsan.supp'
+  workflow_dispatch:
+
+concurrency:
+  group: integration-tests-tsan-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Skip a nightly run when the last finished one, pass or fail, already tested
+  # this commit. If the lookup fails, run anyway.
+  changed:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+    - name: Check for new commits since the last nightly run
+      id: check
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        last=$(gh run list --workflow integration_tests-tsan.yml --event schedule \
+          --branch "${GITHUB_REF_NAME}" --status completed --limit 20 \
+          --json headSha,conclusion \
+          --jq '[.[] | select(.conclusion == "success" or .conclusion == "failure")][0].headSha // ""') || last=""
+        if [[ "${last}" == "${GITHUB_SHA}" ]]; then
+          echo "Already tested ${GITHUB_SHA}; skipping."
+          echo "run=false" >> "${GITHUB_OUTPUT}"
+        else
+          echo "run=true" >> "${GITHUB_OUTPUT}"
+        fi
+
+  integration-tests-tsan:
+    needs: changed
+    # Runs when `changed` is skipped (not a nightly run) or found new commits.
+    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+      issues: write  # Report nightly failures
+
+    steps:
+    # Checkout the code from the repository
+    - name: Checkout Code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        # The build and tests run PR code with this workspace mounted, and
+        # nothing here needs git credentials after checkout.
+        persist-credentials: false
+
+    # Set up Docker to build and run the container
+    - name: Set up Docker
+      uses: docker/setup-buildx-action@v2
+
+    # Build the Docker image from the Dockerfile in your repo
+    - name: Build Docker Image
+      run: docker build -t presubmit-image -f .devcontainer/Dockerfile .
+
+    - name: Restore ccache
+      uses: actions/cache/restore@v4
+      with:
+        path: .ccache
+        key: ccache-integration-tsan-${{ github.sha }}
+        restore-keys: |
+          ccache-integration-tsan-
+
+    # GCC 13's TSAN aborts with "unexpected memory mapping" at the kernel default.
+    - name: Limit mmap randomization for TSAN
+      run: |
+        sudo sysctl vm.mmap_rnd_bits
+        sudo sysctl -w vm.mmap_rnd_bits=28
+
+    - name: Run Integration Tests
+      id: test-run
+      timeout-minutes: 140
+      continue-on-error: true
+      run: |
+        mkdir -p test-results .ccache
+        docker run --privileged --rm \
+          --mount type=bind,source="$(pwd)/test-results",target=/workspace/test-results \
+          -v "$(pwd):/workspace" \
+          -e CCACHE_DIR=/workspace/.ccache \
+          -e CCACHE_MAXSIZE=1G \
+          --user "ubuntu:ubuntu" \
+          presubmit-image \
+          sudo -E ci/build_ubuntu.sh --run-integration-tests --tsan --jobs=4 --integration-output=/workspace/test-results
+
+    - name: Save ccache
+      if: always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v4
+      with:
+        path: .ccache
+        key: ccache-integration-tsan-${{ github.sha }}
+
+    - name: Prune superseded ccache
+      if: always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: ci/prune_ccache.sh ccache-integration-tsan-
+
+    - name: Update Test Results Permissions
+      if: always()
+      run: sudo chmod -R 755 test-results
+
+    # Upload test results as artifacts
+    - name: Upload Test Results
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: integration-test-results
+        path: test-results
+
+    # Fail the job if tests failed
+    - name: Check Test Results
+      if: steps.test-run.outcome == 'failure'
+      run: exit 1
+
+    # Keep one open issue for nightly failures: comment on it if it is open,
+    # otherwise open it. Watchers of the repository or the issue get email.
+    - name: Report Nightly Failure
+      if: failure() && github.event_name == 'schedule'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TITLE: Nightly TSAN failure
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        body="The nightly TSAN integration run failed on ${GITHUB_SHA}: ${RUN_URL}"
+        number=$(gh issue list --state open --search "in:title \"${TITLE}\"" \
+          --json number,title --jq ".[] | select(.title == env.TITLE) | .number" | head -n 1)
+        if [[ -n "${number}" ]]; then
+          gh issue comment "${number}" --body "${body}"
+        else
+          gh issue create --title "${TITLE}" --body "${body}"
+        fi

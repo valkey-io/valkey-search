@@ -2,6 +2,8 @@
 
 import struct
 
+import pytest
+from valkey import ResponseError
 from valkey_search_test_case import ValkeySearchClusterTestCaseDebugMode
 from valkeytestframework.conftest import resource_port_tracker  # noqa: F401
 
@@ -46,3 +48,23 @@ class TestShardFilterInput(ValkeySearchClusterTestCaseDebugMode):
         reply = coordinator.execute_command(
             "FT.SEARCH", "idx", "@c:'great wall'", "NOCONTENT", "ALLSHARDS")
         assert set(reply[1:]) == set(coordinator.keys("doc:*"))
+
+    def test_consistent_search_fails_when_a_shard_has_an_older_index(self):
+        """CONSISTENT reports the older index, though the filter does not parse on it."""
+        coordinator = self.client_for_primary(0)
+
+        def create(field):
+            return ("FT.CREATE", "idx", "ON", "HASH", "SCHEMA", field, "TEXT")
+
+        coordinator.execute_command(*create("other"))
+        self.client_for_primary(1).execute_command(
+            "FT._DEBUG", "CONTROLLED_VARIABLE", "SET", "PauseHandleClusterMessage", "yes")
+        coordinator.config_set("search.ft-info-timeout-ms", "100")
+        # Both change the index, then time out waiting for the paused shard.
+        for command in (("FT.DROPINDEX", "idx"), create("title")):
+            with pytest.raises(ResponseError, match="Unable to contact all"):
+                coordinator.execute_command(*command)
+
+        with pytest.raises(ResponseError, match="consistency"):
+            coordinator.execute_command(
+                "FT.SEARCH", "idx", "@title:hello", "SOMESHARDS", "CONSISTENT")

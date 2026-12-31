@@ -57,14 +57,20 @@ class TestShardFilterInput(ValkeySearchClusterTestCaseDebugMode):
             return ("FT.CREATE", "idx", "ON", "HASH", "SCHEMA", field, "TEXT")
 
         coordinator.execute_command(*create("other"))
-        self.client_for_primary(1).execute_command(
-            "FT._DEBUG", "CONTROLLED_VARIABLE", "SET", "PauseHandleClusterMessage", "yes")
-        coordinator.config_set("search.ft-info-timeout-ms", "100")
-        # Both change the index, then time out waiting for the paused shard.
-        for command in (("FT.DROPINDEX", "idx"), create("title")):
-            with pytest.raises(ResponseError, match="Unable to contact all"):
-                coordinator.execute_command(*command)
+        stale = self.client_for_primary(1)
+        pause = ("FT._DEBUG", "CONTROLLED_VARIABLE", "SET", "PauseHandleClusterMessage")
+        stale.execute_command(*pause, "yes")
+        try:
+            coordinator.config_set("search.ft-info-timeout-ms", "100")
+            # Both change the index, then time out waiting for the paused shard.
+            for command in (("FT.DROPINDEX", "idx"), create("title")):
+                with pytest.raises(ResponseError, match="Unable to contact all"):
+                    coordinator.execute_command(*command)
 
-        with pytest.raises(ResponseError, match="consistency"):
-            coordinator.execute_command(
-                "FT.SEARCH", "idx", "@title:hello", "SOMESHARDS", "CONSISTENT")
+            with pytest.raises(ResponseError, match="consistency"):
+                coordinator.execute_command(
+                    "FT.SEARCH", "idx", "@title:hello", "SOMESHARDS", "CONSISTENT")
+        finally:
+            stale.execute_command(*pause, "no")
+            # A paused message waits in a 100 ms timer; WAIT keeps the server up past it.
+            stale.execute_command("WAIT", 1, 200)

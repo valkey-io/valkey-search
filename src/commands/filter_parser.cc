@@ -8,6 +8,7 @@
 #include "src/commands/filter_parser.h"
 
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -1323,27 +1324,27 @@ absl::StatusOr<double> FilterParser::ParseQMABlock() {
   if (IsEnd() || Peek() == ';' || Peek() == '}') {
     return absl::InvalidArgumentError("Missing value for QMA attribute name");
   }
-  // Parse the number manually. Non-numeric input fails SimpleAtod below and
-  // negative values (a leading '-') are caught by value < 0.
-  std::string number_str;
-  if (!IsEnd() && Peek() == '-') {
-    number_str += expression_[pos_++];
-  }
-  while (!IsEnd() && (std::isdigit(Peek()) || Peek() == '.')) {
-    number_str += expression_[pos_++];
-  }
-  double value;
-  if (!absl::SimpleAtod(number_str, &value)) {
+  utils::Scanner scanner(expression_.substr(pos_));
+  const auto weight = scanner.PopDouble();
+  const auto token = expression_.substr(pos_, scanner.GetPosition());
+  pos_ += token.size();
+  // Keep the decimal weight syntax. PopDouble also accepts a leading '+',
+  // hexadecimal numbers and valid prefixes of malformed numbers like "1e+".
+  if (!weight || token.front() == '+' ||
+      token.find_first_of("xX") != absl::string_view::npos ||
+      (!IsEnd() && Peek() != ';' && Peek() != '}' &&
+       !absl::ascii_isspace(Peek()))) {
     return absl::InvalidArgumentError(
         "Invalid weight value: expected a non-negative number");
   }
+  const double value = *weight;
   if (value < 0.0) {
     return absl::InvalidArgumentError("Weight must be a non-negative number");
   }
   // SetWeight narrows to float, so a value above FLT_MAX would become inf and
   // then produce a NaN score wherever it meets a zero document score. Reject it
   // here instead.
-  if (value > static_cast<double>(std::numeric_limits<float>::max())) {
+  if (!std::isfinite(value) || value > std::numeric_limits<float>::max()) {
     return absl::InvalidArgumentError("Weight must be a finite number");
   }
   // Consume optional semicolon

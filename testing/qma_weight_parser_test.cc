@@ -86,7 +86,7 @@ TEST_P(QMAWeightParserTest, ParseQMA) {
   FilterParser parser(*index_schema, test_case.filter, options);
   auto result = parser.Parse();
 
-  EXPECT_EQ(test_case.parse_success, result.ok())
+  ASSERT_EQ(test_case.parse_success, result.ok())
       << "Filter: " << test_case.filter << " Error: "
       << (result.ok() ? "" : std::string(result.status().message()));
 
@@ -139,6 +139,24 @@ INSTANTIATE_TEST_SUITE_P(
             .filter = "(@title:{dogs}) => { $weight: 99.9; }",
             .parse_success = true,
             .expected_weight = 99.9f,
+        },
+        {
+            .test_name = "weight_exponent",
+            .filter = "(shoes)=>{$weight: 1e2}",
+            .parse_success = true,
+            .expected_weight = 100.0f,
+        },
+        {
+            .test_name = "weight_negative_exponent",
+            .filter = "(@title:{dogs}) => { $weight: 2.5E-1; }",
+            .parse_success = true,
+            .expected_weight = 0.25f,
+        },
+        {
+            .test_name = "weight_positive_exponent",
+            .filter = "(@title:{dogs}) => { $weight: 1.5e+1 }",
+            .parse_success = true,
+            .expected_weight = 15.0f,
         },
         {
             .test_name = "weight_no_semicolon",
@@ -196,6 +214,42 @@ INSTANTIATE_TEST_SUITE_P(
             .filter = "(@title:{dogs}) => { $weight: -1.0; }",
             .parse_success = false,
             .expected_error_substr = "non-negative",
+        },
+        {
+            .test_name = "weight_incomplete_exponent",
+            .filter = "(@title:{dogs}) => { $weight: 1e+; }",
+            .parse_success = false,
+            .expected_error_substr = "Invalid weight value",
+        },
+        {
+            .test_name = "weight_trailing_junk",
+            .filter = "(@title:{dogs}) => { $weight: 1e2x }",
+            .parse_success = false,
+            .expected_error_substr = "Invalid weight value",
+        },
+        {
+            .test_name = "weight_exponent_overflows_float",
+            .filter = "(@title:{dogs}) => { $weight: 1e39 }",
+            .parse_success = false,
+            .expected_error_substr = "finite",
+        },
+        {
+            .test_name = "weight_exponent_overflows_double",
+            .filter = "(@title:{dogs}) => { $weight: 1e400 }",
+            .parse_success = false,
+            .expected_error_substr = "finite",
+        },
+        {
+            .test_name = "weight_hex",
+            .filter = "(@title:{dogs}) => { $weight: 0x1p2 }",
+            .parse_success = false,
+            .expected_error_substr = "Invalid weight value",
+        },
+        {
+            .test_name = "weight_leading_plus",
+            .filter = "(@title:{dogs}) => { $weight: +1 }",
+            .parse_success = false,
+            .expected_error_substr = "Invalid weight value",
         },
         {
             .test_name = "weight_non_numeric_abc",

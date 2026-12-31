@@ -410,6 +410,9 @@ class TestScoring(ValkeySearchTestCaseBase):
         assert weighted == pytest.approx({k: 5 * v for k, v in hello.items()},
                                          abs=SCORE_ABS_TOL)
 
+        scientific = search(client, IDX_MAIN, "(hello)=>{$weight:0.5e1}")
+        assert scientific == (keys, weighted)
+
         # Inner leaf weights (4 on hello, 3 on world) and an outer group weight
         # of 2 compound: each doc scores 2 * (4 * hello_leaf + 3 * world_leaf).
         keys, nested = search(

@@ -66,6 +66,14 @@ absl::StatusOr<CursorOptions> ParseCursorOptions(vmsdk::ArgsIterator &itr) {
   }
 }
 
+absl::Status SkipCursorOptions(vmsdk::ArgsIterator &itr) {
+  while (itr.PopIfNextIgnoreCase("COUNT") ||
+         itr.PopIfNextIgnoreCase("MAXIDLE")) {
+    VMSDK_RETURN_IF_ERROR(vmsdk::SkipArgs(itr, 1));
+  }
+  return absl::OkStatus();
+}
+
 void CursorTable::InitInstance(std::unique_ptr<CursorTable> instance) {
   *cursor_table_instance = std::move(instance);
 }

@@ -80,6 +80,7 @@ struct AggregateParameters : public expr::Expression::CompileContext,
                              public QueryCommand {
   ~AggregateParameters() override = default;
   AggregateParameters(int db_num) : QueryCommand(db_num){};
+  void PreParseCommand(vmsdk::ArgsIterator itr) override;
   absl::Status ParseCommand(vmsdk::ArgsIterator& itr) override;
   void SendReply(ValkeyModuleCtx* ctx, query::SearchResult& result) override;
   // Replies [count, row...] with the first `count` records, removing them.
@@ -496,6 +497,8 @@ absl::StatusOr<std::unique_ptr<QueryCommand>> ParseAggregateParameters(
 // Only here for unit tests
 //
 vmsdk::KeyValueParser<AggregateParameters> CreateAggregateParser();
+// The table FT.AGGREGATE and the FT.HYBRID suffix are parsed with.
+const vmsdk::KeyValueParser<AggregateParameters>& AggregateParser();
 
 }  // namespace aggregate
 }  // namespace valkey_search

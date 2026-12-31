@@ -13,6 +13,7 @@
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "ft_search_parser.h"
 #include "src/commands/commands.h"
 #include "src/commands/ft_aggregate_exec.h"
@@ -259,13 +260,37 @@ absl::Status ManipulateReturnsClause(AggregateParameters &params) {
   return absl::OkStatus();
 }
 
+void AggregateParameters::PreParseCommand(vmsdk::ArgsIterator itr) {
+  pre_parsed_ = AggregateParser().PreParse(*this, itr);
+}
+
 absl::Status AggregateParameters::ParseCommand(vmsdk::ArgsIterator &itr) {
-  static vmsdk::KeyValueParser<AggregateParameters> parser =
-      CreateAggregateParser();
   RealIndexInterface real_index_interface(index_schema);
   parse_vars_.index_interface_ = &real_index_interface;
 
-  VMSDK_RETURN_IF_ERROR(PreParseQueryString());
+  // Redis reads PARAMS before the query string. Parse reports a bad PARAMS
+  // after any bad clause ahead of it. Redis does so for malformed clause
+  // arguments, but a stage that fails on its meaning (an unknown field) loses
+  // to a bad PARAMS there.
+  if (auto status = PreParseQueryString(); !status.ok()) {
+    VMSDK_RETURN_IF_ERROR(pre_parsed_.status);
+    return status;
+  }
+  // PreParseCommand has read PARAMS, so a `$name` score alias is named before
+  // the stages look the score column up. If it stopped short of the end,
+  // Parse reports why.
+  if (pre_parsed_.complete &&
+      absl::StartsWith(parse_vars.score_as_string, "$")) {
+    VMSDK_ASSIGN_OR_RETURN(
+        auto alias, query::SubstituteParam(*this, parse_vars.score_as_string),
+        _.SetPrepend() << "Error parsing vector similarity parameters: ");
+    if (alias == "__key") {
+      return absl::InvalidArgumentError(
+          "Score name `__key` attempts to redefine the reserved `__key` "
+          "field");
+    }
+    score_as = vmsdk::MakeUniqueValkeyString(alias);
+  }
   // Resolve the single VR predicate's distance field name (if any).
   if (has_vector_range) {
     vr_score_field_name_ = query::GetVrScoreFieldName(*this);
@@ -292,7 +317,7 @@ absl::Status AggregateParameters::ParseCommand(vmsdk::ArgsIterator &itr) {
                            indexes::IndexerType::kNone,
                            expr::Expression::Type::kNumber) == kScoreColumn);
 
-  VMSDK_RETURN_IF_ERROR(parser.Parse(*this, itr, true));
+  VMSDK_RETURN_IF_ERROR(AggregateParser().Parse(*this, itr, true, pre_parsed_));
   if (itr.DistanceEnd() > 0) {
     return absl::InvalidArgumentError(
         absl::StrCat("Unexpected parameter at position ", (itr.Position() + 1),

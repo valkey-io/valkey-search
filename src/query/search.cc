@@ -2347,6 +2347,20 @@ absl::StatusOr<absl::string_view> SubstituteParam(
   }
 }
 
+absl::Status CheckParamsNotRepeated(SearchParameters &parameters) {
+  if (!std::exchange(parameters.parse_vars.params_clause_read, true)) {
+    return absl::OkStatus();
+  }
+  return VALKEY_SEARCH_COMPATIBILITY_FIX(
+      1, 3, 0, "repeated_params_merged",
+      [] {
+        return absl::InvalidArgumentError(
+            "Multiple PARAMS are not allowed. Parameters can be defined only "
+            "once");
+      },
+      [] { return absl::OkStatus(); });
+}
+
 absl::Status ParseKnnInner(query::SearchParameters &parameters,
                            std::string_view filter) {
   absl::InlinedVector<absl::string_view, 8> params =

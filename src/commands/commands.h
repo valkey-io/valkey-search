@@ -106,6 +106,7 @@ absl::Status ShowCursorsCmd(ValkeyModuleCtx *ctx);
 //     timeout_ms, enable_partial_results, local_only,
 //     index_fingerprint_version, slot_fingerprint, blocked_client.
 //   - Static methods:
+//       static void Cmd::PreParse(Cmd&, vmsdk::ArgsIterator);
 //       static absl::Status Cmd::ParseAfterIndex(Cmd&, vmsdk::ArgsIterator&);
 //       static absl::Status Cmd::ExecuteSyncLocal(ValkeyModuleCtx*,
 //                                                 std::unique_ptr<Cmd>);
@@ -137,6 +138,11 @@ struct QueryCommand : public query::SearchParameters,
 
   // ----- Hooks consumed by ExecuteCommand<QueryCommand> -----
 
+  // Skip the query string and forward the rest of `itr` to the
+  // subclass-specific PreParseCommand. Called by ExecuteCommand before
+  // ParseAfterIndex.
+  static void PreParse(QueryCommand &cmd, vmsdk::ArgsIterator itr);
+
   // Parse the leading bare query string and forward the rest of `itr` to the
   // subclass-specific ParseCommand. Called by ExecuteCommand after index name.
   static absl::Status ParseAfterIndex(QueryCommand &cmd,
@@ -161,6 +167,13 @@ struct QueryCommand : public query::SearchParameters,
       std::vector<vmsdk::cluster_map::NodeInfo> &search_targets,
       coordinator::ClientPool *client_pool, vmsdk::ThreadPool *pool);
 
+  //
+  // Read the clauses other clauses need while they parse (PARAMS), wherever
+  // they are written, and skip the rest (after index and query string). Sets
+  // pre_parsed_, which ParseCommand hands to the parser.
+  //
+  virtual void PreParseCommand(vmsdk::ArgsIterator itr) = 0;
+  vmsdk::PreParsed pre_parsed_;
   //
   // Parse command (after index and query string)
   //

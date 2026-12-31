@@ -362,6 +362,151 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.test_name;
     });
 
+class PreParseTest : public vmsdk::ValkeyTest {
+ protected:
+  PreParseTest() {
+    parser_.AddPreParser(kIntParam,
+                         GENERATE_VALUE_PARSER(TestParameters, int_param),
+                         SkipArgs(1));
+    parser_.AddParamParser(kStringParam,
+                           GENERATE_VALUE_PARSER(TestParameters, string_param),
+                           SkipArgs(1));
+    parser_.AddParamParser(kFlagParam,
+                           GENERATE_FLAG_PARSER(TestParameters, flag_param),
+                           SkipArgs(0));
+    parser_.AddParamParser(
+        kEnumParam,
+        GENERATE_ENUM_PARSER(TestParameters, enum_param, kEnumTestByStr),
+        SkipArgs(1));
+  }
+  // Runs PreParse, then Parse, as a command does.
+  absl::Status Run(absl::string_view text, TestParameters &params) {
+    args_ = ToValkeyStringVector(text);
+    ArgsIterator itr{args_.data(), static_cast<int>(args_.size())};
+    ArgsIterator pre_itr = itr;
+    auto pre_parsed = parser_.PreParse(params, pre_itr);
+    pre_parsed_int_ = params.int_param;
+    return parser_.Parse(params, itr, false, pre_parsed);
+  }
+  void TearDown() override {
+    for (auto arg : args_) {
+      TestValkeyModule_FreeString(nullptr, arg);
+    }
+    vmsdk::ValkeyTest::TearDown();
+  }
+  KeyValueParser<TestParameters> parser_;
+  std::vector<ValkeyModuleString *> args_;
+  int pre_parsed_int_{-1};
+};
+
+TEST_F(PreParseTest, ReadsPreParserAfterAValueSpelledLikeIt) {
+  TestParameters params;
+  VMSDK_EXPECT_OK(Run("FLAG_PARAM STRING_PARAM INT_PARAM INT_PARAM 5", params));
+  EXPECT_EQ(pre_parsed_int_, 5);
+  EXPECT_EQ(params.string_param, "INT_PARAM");
+  EXPECT_TRUE(params.flag_param);
+}
+
+TEST_F(PreParseTest, StopsAtUnknownKeyword) {
+  TestParameters params;
+  VMSDK_EXPECT_OK(Run("BOGUS INT_PARAM 5", params));
+  EXPECT_EQ(pre_parsed_int_, 0);
+}
+
+TEST_F(PreParseTest, StopsAtShortClause) {
+  TestParameters params;
+  args_ = ToValkeyStringVector("STRING_PARAM");
+  ArgsIterator itr{args_.data(), static_cast<int>(args_.size())};
+  auto pre_parsed = parser_.PreParse(params, itr);
+  VMSDK_EXPECT_OK(pre_parsed.status);
+  EXPECT_EQ(pre_parsed.end, 0);
+  EXPECT_EQ(itr.Position(), 0);
+}
+
+// PreParse reads every clause, so the last value wins there; Parse reapplies
+// each where it is written, so a clause between two sees the first value.
+TEST_F(PreParseTest, ParseReappliesPreParserInPlace) {
+  KeyValueParser<TestParameters> parser;
+  parser.AddPreParser(
+      kIntParam, GENERATE_VALUE_PARSER(TestParameters, int_param), SkipArgs(1),
+      GENERATE_VALUE_PARSER(TestParameters, int_param));
+  int seen = -1;
+  parser.AddParamParser(kStringParam,
+                        std::make_unique<ParamParser<TestParameters>>(
+                            [&seen](TestParameters &p, ArgsIterator &itr) {
+                              seen = p.int_param;
+                              return SkipArgs(itr, 1);
+                            }),
+                        SkipArgs(1));
+  TestParameters params;
+  args_ = ToValkeyStringVector("INT_PARAM 5 STRING_PARAM a INT_PARAM 7");
+  ArgsIterator itr{args_.data(), static_cast<int>(args_.size())};
+  ArgsIterator pre_itr = itr;
+  auto pre_parsed = parser.PreParse(params, pre_itr);
+  EXPECT_EQ(params.int_param, 7);
+  VMSDK_EXPECT_OK(parser.Parse(params, itr, true, pre_parsed));
+  EXPECT_EQ(seen, 5);
+  EXPECT_EQ(params.int_param, 7);
+}
+
+// Without a PreParse, Parse reads the pre-parser itself.
+TEST_F(PreParseTest, ParseReadsPreParserNotPreParsed) {
+  TestParameters params;
+  args_ = ToValkeyStringVector("STRING_PARAM a INT_PARAM 5");
+  ArgsIterator itr{args_.data(), static_cast<int>(args_.size())};
+  VMSDK_EXPECT_OK(parser_.Parse(params, itr));
+  EXPECT_EQ(params.int_param, 5);
+}
+
+TEST_F(PreParseTest, ReturnsPreParserError) {
+  TestParameters params;
+  EXPECT_EQ(
+      Run("STRING_PARAM a INT_PARAM abc", params).message(),
+      "Error parsing value for the parameter `INT_PARAM` - `abc` is not a "
+      "valid numeric value");
+  EXPECT_EQ(params.string_param, "a");
+}
+
+// Errors come in argument order: a bad clause ahead of a bad pre-parser is
+// reported first.
+TEST_F(PreParseTest, ReportsEarlierClauseErrorFirst) {
+  TestParameters params;
+  EXPECT_EQ(Run("ENUM_PARAM bogus INT_PARAM abc", params).message(),
+            "Error parsing value for the parameter `ENUM_PARAM` - Unknown "
+            "argument `bogus`");
+}
+
+void AddPreParserNextTo(ArgsSkipper skip, bool pre_parser_first) {
+  KeyValueParser<TestParameters> parser;
+  auto add_pre_parser = [&] {
+    parser.AddPreParser(kIntParam,
+                        GENERATE_VALUE_PARSER(TestParameters, int_param),
+                        SkipArgs(1));
+  };
+  if (pre_parser_first) {
+    add_pre_parser();
+  }
+  parser.AddParamParser(kStringParam,
+                        GENERATE_VALUE_PARSER(TestParameters, string_param),
+                        std::move(skip));
+  if (!pre_parser_first) {
+    add_pre_parser();
+  }
+}
+
+// PreParse would stop at a clause it cannot skip, and read a later pre-parser
+// only after the clauses ahead of it, so such a table is rejected when built.
+TEST(KeyValueParserDeathTest, PreParserNeedsASkipperOnEveryClause) {
+  AddPreParserNextTo(SkipArgs(1), true);
+  AddPreParserNextTo(SkipArgs(1), false);
+  VMSDK_EXPECT_DEATH(AddPreParserNextTo(nullptr, true), "needs a skipper");
+  VMSDK_EXPECT_DEATH(AddPreParserNextTo(nullptr, false), "needs a skipper");
+  VMSDK_EXPECT_DEATH(
+      KeyValueParser<TestParameters>().AddPreParser(
+          kIntParam, GENERATE_VALUE_PARSER(TestParameters, int_param), nullptr),
+      "needs a skipper");
+}
+
 // Every NaN spelling is rejected; infinities are accepted.
 TEST(ToDoubleTest, RejectsEveryNaNSpelling) {
   for (absl::string_view s :

@@ -781,6 +781,19 @@ absl::Status ParseCombineClause(MultiSearchParameters &env,
   return absl::OkStatus();
 }
 
+// Reads PARAMS from the aggregate suffix, so its clauses can use it wherever
+// it is written. LOCALONLY is the one suffix keyword the aggregate table does
+// not have; the suffix loop in ParseFtHybridCommand reads it.
+vmsdk::PreParsed PreParseSuffix(aggregate::AggregateParameters &agg,
+                                vmsdk::ArgsIterator itr) {
+  while (true) {
+    auto pre_parsed = aggregate::AggregateParser().PreParse(agg, itr);
+    if (!pre_parsed.status.ok() || !itr.PopIfNextIgnoreCase(kLocalOnlyKw)) {
+      return pre_parsed;
+    }
+  }
+}
+
 }  // namespace
 
 absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
@@ -932,6 +945,7 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
   HybridIndexInterface ii(env.index_schema, &env.per_arm_score_alias,
                           env.agg.get());
   env.agg->parse_vars_.index_interface_ = &ii;
+  const auto pre_parsed = PreParseSuffix(*env.agg, itr);
   // The aggregate parser owns the rest of the iterator (LOAD/APPLY/FILTER/
   // GROUPBY/SORTBY/LIMIT/PARAMS/TIMEOUT/SCORER). POLICY is valid only inside
   // the counted VSIM FILTER block parsed above.
@@ -967,27 +981,19 @@ absl::Status ParseFtHybridCommand(MultiSearchParameters &env,
       return absl::InvalidArgumentError(
           "NOCONTENT is not supported by FT.HYBRID");
     }
-    // Forward to the aggregate parser, which will consume one block of
-    // tokens. If it returns an error (e.g. unknown keyword), we surface it.
-    // We use the static aggregate parser table.
-    static auto agg_parser = aggregate::CreateAggregateParser();
-    // The parser walks itr as long as it recognizes leading keywords; on the
-    // first unknown keyword it returns OK and stops, leaving itr at that
-    // token. To support our POLICY-skip loop, drive the aggregate parser one
-    // keyword at a time by capturing the current position and asking it to
-    // parse non-strictly. The aggregate parser's Parse signature is
-    // (T&, ArgsIterator&, bool stop_on_unknown).
-    int before = itr.Position();
-    auto status = agg_parser.Parse(*env.agg, itr, true);
-    if (!status.ok()) {
-      return status;
-    }
-    if (itr.Position() == before) {
-      // Aggregate parser didn't recognize the leading keyword; surface error.
-      return absl::InvalidArgumentError(
-          absl::StrCat("Unexpected token at position ", itr.Position() + 1,
-                       ": `", next_or.value(), "`"));
-    }
+    // Forward the rest of the command to the aggregate parser. It parses
+    // strictly, to the end, so the checks above see only the keywords ahead
+    // of the first aggregate clause: after one, LOCALONLY, POLICY and
+    // NOCONTENT are an `Unexpected argument`, and DIALECT is read by the
+    // aggregate table and checked below. Valkey accepts LOCALONLY and DIALECT
+    // ahead of the first aggregate clause; Redis rejects both in FT.HYBRID
+    // wherever they are written.
+    VMSDK_RETURN_IF_ERROR(
+        aggregate::AggregateParser().Parse(*env.agg, itr, true, pre_parsed));
+  }
+  if (env.agg->dialect != 2) {
+    return absl::InvalidArgumentError(
+        "DIALECT requires a non negative integer >=2 and <= 2");
   }
 
   // SORTBY's retention bound is a property of the whole pipeline, so it can

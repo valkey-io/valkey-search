@@ -29,6 +29,7 @@ absl::Status VerifyQueryString(query::SearchParameters &parameters);
 //
 struct SearchCommand : public QueryCommand {
   SearchCommand(int db_num) : QueryCommand(db_num) {}
+  void PreParseCommand(vmsdk::ArgsIterator itr) override;
   absl::Status ParseCommand(vmsdk::ArgsIterator &itr) override;
   void SendReply(ValkeyModuleCtx *ctx,
                  query::SearchResult &search_result) override;
@@ -106,6 +107,9 @@ struct SearchCommand : public QueryCommand {
   void ReplyRows(ValkeyModuleCtx *ctx, const query::SearchResult &search_result,
                  size_t start, size_t end, const RowFormat &format) const;
 };
+
+// Only here for unit tests
+vmsdk::KeyValueParser<SearchCommand> CreateSearchParser();
 
 }  // namespace valkey_search
 #endif  // VALKEYSEARCH_SRC_COMMANDS_FT_SEARCH_PARSER_H_

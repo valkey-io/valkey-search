@@ -186,6 +186,7 @@ struct MultiSearchParameters {
   virtual ~MultiSearchParameters();
 
   // ----- Hooks consumed by ExecuteCommand<MultiSearchParameters> -----
+  static void PreParse(MultiSearchParameters &cmd, vmsdk::ArgsIterator itr);
   static absl::Status ParseAfterIndex(MultiSearchParameters &cmd,
                                       vmsdk::ArgsIterator &itr);
   static absl::Status ExecuteSyncLocal(

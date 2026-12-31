@@ -185,6 +185,14 @@ INSTANTIATE_TEST_SUITE_P(
             .evaluate_success = true,
         },
         {
+            .test_name = "numeric_invalid_embedded_minus",
+            .filter = "@num_field_1.5:[1-2 2.0]",
+            .create_success = false,
+            .create_expected_error_message =
+                "Expected space or `,` between start and end values of a "
+                "numeric field. Position: 17",
+        },
+        {
             .test_name = "numeric_invalid_leading_plus",
             .filter = "@num_field_1.5:[+1 2.0]",
             .create_success = false,

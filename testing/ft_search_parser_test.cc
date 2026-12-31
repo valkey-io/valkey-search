@@ -43,6 +43,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "src/index_schema.pb.h"
+#include "src/indexes/numeric.h"
 #include "src/indexes/vector_flat.h"
 #include "src/query/search.h"
 #include "src/schema_manager.h"
@@ -150,6 +151,10 @@ void DoVectorSearchParserTest(const FTSearchParserTestCase &test_case,
                    .value();
   VMSDK_EXPECT_OK(
       index_schema->AddIndex(test_case.attribute_alias, "id1", index));
+  data_model::NumericIndex numeric_index_proto;
+  auto numeric_index = std::make_shared<indexes::Numeric>(numeric_index_proto);
+  VMSDK_EXPECT_OK(
+      index_schema->AddIndex("attribute_identifier_1", "id2", numeric_index));
   args.push_back(
       RedisModule_CreateString(nullptr, key_str.data(), key_str.size()));
   args.push_back(RedisModule_CreateString(nullptr, test_case.filter_str.data(),
@@ -423,6 +428,14 @@ INSTANTIATE_TEST_SUITE_P(
             .success = true,
             .params_str = " PARAMS 2",
             .filter_str = " * => [KNN 10 @vec $BLOB]",
+            .k = 10,
+        },
+        {
+            .test_name = "happy_path_numeric_scientific_notation",
+            .success = true,
+            .params_str = " PARAMS 2",
+            .filter_str =
+                "@attribute_identifier_1:[-1e-2 1e+3]=>[KNN 10 @vec $BLOB]",
             .k = 10,
         },
         {

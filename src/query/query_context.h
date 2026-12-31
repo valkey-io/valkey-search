@@ -54,6 +54,14 @@ struct CorpusStats {
 struct ExpansionMatch {
   float idf = 0.0f;
   indexes::text::PostingValue entry{};
+  // The matched word, by its shared Postings.
+  const indexes::text::Postings *word = nullptr;
+};
+
+// One word of an expansion a document carries, and what scores it.
+struct ExpansionCandidate {
+  std::string word;
+  ExpansionMatch match;
 };
 
 // Per-query state shared by filtering and scoring: the leaves resolved once
@@ -88,6 +96,19 @@ class QueryContext {
       ExpansionLeaf &leaf, const ExpansionPredicate &predicate,
       const indexes::text::TextIndex &per_key_index,
       const InternedStringPtr &key) const;
+  // For EXPLAINSCORE: the word of the expansion that the document's own tree
+  // carries, the recorded one (the word its score used) when there is one,
+  // else the first. A recorded representative is probed directly, with the idf
+  // its score used. Leaves the representative alone.
+  std::optional<ExpansionCandidate> ExplainExpansionMatch(
+      const ExpansionPredicate &predicate,
+      const indexes::text::TextIndex &per_key_index,
+      const InternedStringPtr &key) const;
+
+  // Whether `predicate` matches more than one word of the global tree; cached
+  // in `leaf`.
+  bool ExpansionMatchesSeveralWords(ExpansionLeaf &leaf,
+                                    const ExpansionPredicate &predicate) const;
 
   // IDF for a term carried by `dt` documents, clamped to the corpus size since
   // the two counts come from independently locked counters.
@@ -95,6 +116,10 @@ class QueryContext {
   // One BM25 term for one document. Fills the query-wide fields; callers set
   // the per-leaf ones they have.
   float ScoreLeaf(indexes::scoring::LeafScoreInput input) const;
+  // The EXPLAINSCORE line for a leaf ScoreLeaf scored as `score`.
+  std::string ExplainLeaf(std::string_view term,
+                          indexes::scoring::LeafScoreInput input,
+                          float score) const;
 
   // Per-document scoring inputs, each read under the locks `mode` requires.
   // Every lock choice by mode lives in this class; add new inputs here rather
@@ -110,11 +135,52 @@ class QueryContext {
   bool ShortLocks() const { return mode_ == LockMode::kShortLocks; }
 
   const indexes::scoring::Scorer *Scorer() const { return scorer_; }
+  // EXPLAINSCORE: where scoring records the expansion words it chose; without
+  // one, recording is a no-op.
+  void SetExpansionWords(
+      indexes::scoring::ExpansionWordRecorder *expansion_words) {
+    expansion_words_ = expansion_words;
+  }
+  void RecordExpansionWord(const Predicate *leaf, BorrowedInternedStringPtr key,
+                           const indexes::text::Postings *word) const {
+    if (expansion_words_) {
+      expansion_words_->Record(leaf, key->Str().data(), word);
+    }
+  }
+  void RecordRepresentativeWord(
+      const Predicate *leaf, BorrowedInternedStringPtr key,
+      const ExpansionLeaf::Term &representative) const {
+    if (expansion_words_) {
+      const auto *postings = &*representative.term.postings;
+      expansion_words_->Record(leaf, key->Str().data(), postings);
+      // Chosen while no recorder was set: the walk finds it instead.
+      if (!representative.explain_word.empty()) {
+        expansion_words_->RecordRepresentative(
+            leaf, postings, representative.explain_word, representative.idf);
+      }
+    }
+  }
+  const indexes::text::Postings *RecordedExpansionWord(
+      const Predicate *leaf, BorrowedInternedStringPtr key) const {
+    return expansion_words_ ? expansion_words_->Find(leaf, key->Str().data())
+                            : nullptr;
+  }
   const CorpusStats &Stats() const { return stats_; }
   size_t Size() const { return leaf_cache_.size(); }
 
  private:
   ResolvedLeaf Resolve(const Predicate *predicate) const;
+  // Calls `sink` for each word of the expansion the document's own tree
+  // carries in the predicate's fields, until it returns false.
+  void ForEachExpansionMatch(
+      const ExpansionPredicate &predicate,
+      const indexes::text::TextIndex &per_key_index,
+      const InternedStringPtr &key,
+      absl::FunctionRef<bool(
+          absl::string_view word,
+          const indexes::text::InvasivePtr<indexes::text::Postings> &postings,
+          const ExpansionMatch &match, size_t df)>
+          sink) const;
   ResolvedLeaf ResolveText(const TextPredicate *predicate) const;
   ResolvedLeaf ResolveTag(const TagPredicate *predicate) const;
   WordPostings Lookup(absl::string_view word) const;
@@ -131,6 +197,7 @@ class QueryContext {
   bool needs_doc_len_;
   float avg_doc_len_;
   absl::node_hash_map<const Predicate *, ResolvedLeaf> leaf_cache_;
+  indexes::scoring::ExpansionWordRecorder *expansion_words_ = nullptr;
 };
 
 // The text dispatch both evaluators share: a term leaf is evaluated from the

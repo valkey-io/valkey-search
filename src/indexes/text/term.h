@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <utility>
+#include <vector>
 
 #include "absl/container/inlined_vector.h"
 #include "absl/types/span.h"
@@ -60,6 +61,11 @@ struct TermScoringParams {
   const scoring::Scorer* scorer = nullptr;
   // Expansion (prefix/suffix/fuzzy) scoring input: one dt per matched term.
   absl::InlinedVector<uint32_t, kWordExpansionInlineCapacity> per_term_dt;
+  // EXPLAINSCORE: records under `leaf` the word scored per key, out of
+  // per_term_word (index-aligned with per_term_dt).
+  scoring::ExpansionWordRecorder* expansion_words = nullptr;
+  const void* leaf = nullptr;
+  std::vector<const Postings*> per_term_word;
 };
 
 // A TermIterator fixed to one key: merges the positions of the term's words
@@ -256,6 +262,10 @@ class TermIterator : public TextIterator {
   // Per-matched-term IDF for prefix/suffix/fuzzy, index-aligned with
   // key_iterators_. Non-empty selects expansion mode in GetScore().
   absl::InlinedVector<float, kWordExpansionInlineCapacity> per_term_idf_;
+  // EXPLAINSCORE only; see TermScoringParams.
+  scoring::ExpansionWordRecorder* const expansion_words_;
+  const void* const leaf_;
+  const std::vector<const Postings*> per_term_word_;
 
   // Pending queue: heap of valid iterators not currently being processed.
   // Provides O(1) access to the minimum key and O(log K) extraction.

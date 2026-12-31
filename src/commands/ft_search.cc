@@ -87,6 +87,31 @@ void ReplyScoreTopLevel(ValkeyModuleCtx *ctx, float score) {
   ReplyWithStringView(ctx, score_value);
 }
 
+// A node with children is `[line, [children...]]`, a leaf its bare line, every
+// line a simple string, as the reference replies.
+// A line carries query and document words. A simple string ends at CR or LF
+// and is replied as a C string, so those and NUL become spaces.
+void ReplyExplanationLine(ValkeyModuleCtx *ctx, std::string line) {
+  std::replace_if(
+      line.begin(), line.end(),
+      [](char c) { return c == '\r' || c == '\n' || c == '\0'; }, ' ');
+  ValkeyModule_ReplyWithSimpleString(ctx, line.c_str());
+}
+
+void ReplyScoreExplanation(ValkeyModuleCtx *ctx,
+                           const indexes::scoring::ScoreExplanation &node) {
+  if (node.children.empty()) {
+    ReplyExplanationLine(ctx, node.line);
+    return;
+  }
+  ValkeyModule_ReplyWithArray(ctx, 2);
+  ReplyExplanationLine(ctx, node.line);
+  ValkeyModule_ReplyWithArray(ctx, node.children.size());
+  for (const auto &child : node.children) {
+    ReplyScoreExplanation(ctx, child);
+  }
+}
+
 // If the SORTBY field matches the VR distance alias, returns the formatted
 // distance for this neighbor (to be emitted with the numeric '#' prefix for
 // WITHSORTKEYS). Returns std::nullopt when the SORTBY field is not the VR
@@ -438,7 +463,19 @@ size_t SearchCommand::ReplyRowElements(ValkeyModuleCtx *ctx,
 
   // Score as top-level element when WITHSCORES is specified
   if (with_scores) {
+    // EXPLAINSCORE pairs the score with its explanation. An explanation is
+    // absent when scoring is off, or from a shard that predates the option.
+    if (explain_score) {
+      ValkeyModule_ReplyWithArray(ctx, 2);
+    }
     ReplyScoreTopLevel(ctx, format.has_relevance ? neighbor.score : 0.0f);
+    if (explain_score) {
+      if (neighbor.score_explanation) {
+        ReplyScoreExplanation(ctx, *neighbor.score_explanation);
+      } else {
+        ValkeyModule_ReplyWithEmptyArray(ctx);
+      }
+    }
     ++elements;
   }
   if (no_content) {

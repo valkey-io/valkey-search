@@ -111,6 +111,10 @@ void SerializeNeighbors(SearchIndexPartitionResponse *response,
     neighbor_proto->set_key(std::move(*neighbor.external_id));
     neighbor_proto->set_score(neighbor.score);
     neighbor_proto->set_distance(neighbor.distance);
+    if (neighbor.score_explanation) {
+      ScoreExplanationToGRPC(*neighbor.score_explanation,
+                             neighbor_proto->mutable_score_explanation());
+    }
     if (!neighbor.attribute_contents) {
       neighbor_proto->set_content_omitted(bounded_content);
     } else {

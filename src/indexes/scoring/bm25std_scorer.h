@@ -9,6 +9,7 @@
 #define VALKEYSEARCH_SRC_INDEXES_SCORING_BM25STD_SCORER_H_
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 #include "src/indexes/scoring/scorer.h"
@@ -44,6 +45,13 @@ class Bm25StdScorer : public Scorer {
 
   float ComposeDocumentScore(float sum_of_terms,
                              float document_score) const override;
+
+  std::string ExplainLeaf(std::string_view term, const LeafScoreInput& input,
+                          float score) const override;
+  std::string ExplainGroup(float weight, float children_sum) const override;
+  std::string ExplainNonScoringLeaf() const override;
+  std::string ExplainDocument(float sum_of_terms,
+                              float document_score) const override;
 };
 
 }  // namespace valkey_search::indexes::scoring

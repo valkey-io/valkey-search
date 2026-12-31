@@ -210,6 +210,8 @@ message SearchIndexPartitionRequest {
   // content for every result. A shard that predates this field ignores it and
   // returns full content.
   optional uint64 content_limit = 28;
+  // EXPLAINSCORE: the shard attaches each result's score explanation.
+  bool explain_score = 29;
 }
 
 message InkeysFilter {
@@ -226,6 +228,14 @@ message NeighborEntry {
   // from a shard predating content_limit, which never sets it, reads as
   // carrying content.
   bool content_omitted = 5;
+  // Set when the request asked for explain_score.
+  optional ScoreExplanation score_explanation = 6;
+}
+
+// One node of an EXPLAINSCORE tree: its line, then the lines it sums.
+message ScoreExplanation {
+  string line = 1;
+  repeated ScoreExplanation children = 2;
 }
 
 message SearchIndexPartitionResponse {

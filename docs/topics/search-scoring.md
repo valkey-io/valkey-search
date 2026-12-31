@@ -206,6 +206,7 @@ These options return scores to the client:
 | Command | Option | Result |
 | :--- | :--- | :--- |
 | [`FT.SEARCH`](../commands/ft.search.md) | `WITHSCORES` | The score follows each key name in the reply. |
+| `FT.SEARCH` | `WITHSCORES EXPLAINSCORE` | The score and an explanation of how it was computed follow each key name. See [EXPLAINSCORE](../commands/ft.search.md#explainscore-was-specified). |
 | [`FT.AGGREGATE`](../commands/ft.aggregate.md) | `ADDSCORES` | Each record contains a `__score` field. Later stages can use it as `@__score`. |
 | [`FT.HYBRID`](../commands/ft.hybrid.md) | `COMBINE ... YIELD_SCORE_AS` | Without a `LOAD` clause, each record contains the fused score, under `__score` or under the alias that you name. With a `LOAD` clause, the fused score appears only if you name it with `YIELD_SCORE_AS` or load `@__score`. |
 | `FT.SEARCH` with a KNN query | `AS <name>` | Each result contains the vector distance, under `__<field>_score` or under `<name>`, unless `NOCONTENT` is given or a `RETURN` clause does not list that name. A smaller distance is a better match. See [Vector Fields](#vector-fields). |

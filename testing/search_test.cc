@@ -2869,6 +2869,26 @@ class ScoreTextQueryTestBase : public ValkeySearchTest {
                                          query_ctx, records);
   }
 
+  // The EXPLAINSCORE tree for `key` and `filter`, in the read phase.
+  indexes::scoring::ScoreExplanation Explain(MockIndexSchema &schema,
+                                             absl::string_view filter,
+                                             const std::string &key) {
+    TextParsingOptions options{};
+    auto parsed = FilterParser(schema, filter, options).Parse();
+    EXPECT_TRUE(parsed.ok()) << parsed.status();
+    UnitTestSearchParameters params;
+    params.filter_parse_results = std::move(parsed.value());
+    vmsdk::ReaderMutexLock lock(&schema.GetTimeSlicedMutex());
+    query::QueryContext query_ctx(
+        schema,
+        indexes::scoring::GetScorer(indexes::scoring::ScorerType::kBm25Std));
+    indexes::scoring::ScoreExplanation explanation;
+    query::ExplainDocumentScore(
+        params, BorrowedInternedStringPtr(StringInternStore::Intern(key)),
+        query_ctx, nullptr, explanation);
+    return explanation;
+  }
+
   // Score `key` for `filter` through the IN-ITERATOR path
   // (TextIterator::GetScore), which is the path pure-text prefix/suffix/fuzzy
   // queries run on -- unlike Score() above, which uses the extra-step
@@ -3164,6 +3184,14 @@ class NaNScorer : public indexes::scoring::Scorer {
     return 1.0f;
   }
   float ComposeDocumentScore(float, float) const override { return MakeNaN(); }
+  std::string ExplainLeaf(std::string_view,
+                          const indexes::scoring::LeafScoreInput &,
+                          float) const override {
+    return "";
+  }
+  std::string ExplainGroup(float, float) const override { return ""; }
+  std::string ExplainNonScoringLeaf() const override { return ""; }
+  std::string ExplainDocument(float, float) const override { return ""; }
 };
 
 // A NaN must never reach Neighbor.score: SearchResult::TrimResults sorts on
@@ -3322,6 +3350,87 @@ TEST_F(ScoreTextQueryTestBase, StemRecomputePathMatchesExtraStep) {
   auto recomputed = Recompute(*schema, filter, "d1");
   ASSERT_TRUE(recomputed.has_value());
   EXPECT_FLOAT_EQ(*recomputed, *extra_step);
+}
+
+// EXPLAINSCORE names a stemmed term's parts as the reference does (word,
+// `+root` for its inflections, `root`) and puts $weight on the group, its
+// parts at weight 1.
+TEST_F(ScoreTextQueryTestBase, ExplainStemGroup) {
+  using ::testing::HasSubstr;
+  using ::testing::StartsWith;
+  auto schema = BuildTextTagSchema(
+      {{"d1", "running", ""}, {"d2", "runs", ""}, {"d3", "run", ""}},
+      /*no_stem=*/false);
+  auto d1 = Explain(*schema, "(@text:running) => { $weight: 2; }", "d1");
+  ASSERT_EQ(d1.children.size(), 1);
+  const auto &group = d1.children[0];
+  EXPECT_THAT(group.line, StartsWith("(Weight 2.00 * children BM25 "));
+  ASSERT_EQ(group.children.size(), 2);
+  EXPECT_THAT(group.children[0].line, StartsWith("running: ("));
+  EXPECT_THAT(group.children[1].line, StartsWith("+run: ("));
+  EXPECT_THAT(group.children[1].line, HasSubstr("= Weight 1.00 * IDF"));
+
+  auto d3 = Explain(*schema, "@text:running", "d3");
+  ASSERT_EQ(d3.children.size(), 1);
+  ASSERT_EQ(d3.children[0].children.size(), 1);
+  EXPECT_THAT(d3.children[0].children[0].line, StartsWith("run: ("));
+}
+
+// A document carrying several words of an expansion is explained with the word
+// its score used, which depends on the order documents were scored in:
+// scoring d0 first makes "help" the representative, so d1 scores "help"
+// although "hello" comes first in its own tree. Both the search's scoring and a
+// rescore, which explains in its one walk, must name it.
+TEST_F(ScoreTextQueryTestBase, ExplainNamesTheScoredExpansionWord) {
+  using ::testing::StartsWith;
+  auto schema =
+      BuildTextTagSchema({{"d0", "help", ""}, {"d1", "hello help", ""}});
+  TextParsingOptions options{};
+  auto parsed = FilterParser(*schema, "@text:hel*", options).Parse();
+  ASSERT_TRUE(parsed.ok()) << parsed.status();
+  UnitTestSearchParameters params;
+  params.filter_parse_results = std::move(parsed.value());
+  const auto *root = params.filter_parse_results.root_predicate.get();
+  const auto *scorer =
+      indexes::scoring::GetScorer(indexes::scoring::ScorerType::kBm25Std);
+  auto d0 = BorrowedInternedStringPtr(StringInternStore::Intern("d0"));
+  auto d1 = BorrowedInternedStringPtr(StringInternStore::Intern("d1"));
+  auto help = Score(*schema, "@text:help", "d1");
+  ASSERT_TRUE(help.has_value());
+  auto explained_word = [](const indexes::scoring::ScoreExplanation &e) {
+    EXPECT_EQ(e.children.size(), 1);
+    EXPECT_EQ(e.children[0].children.size(), 1);
+    return e.children[0].children[0].line;
+  };
+  indexes::scoring::ScoreExplanation explanation;
+
+  {  // The search scores, then the explain pass reads the record.
+    vmsdk::ReaderMutexLock lock(&schema->GetTimeSlicedMutex());
+    indexes::scoring::ExpansionWordRecorder words;
+    std::vector<indexes::BorrowedNeighbor> cands{{d0, 0.0f, 0.0f},
+                                                 {d1, 0.0f, 0.0f}};
+    query::QueryContext scoring_ctx(*schema, scorer);
+    scoring_ctx.SetExpansionWords(&words);
+    query::ScoreTextQuery(root, cands, scoring_ctx);
+    EXPECT_FLOAT_EQ(cands[1].score, *help);
+    query::QueryContext explain_ctx(*schema, scorer);
+    explain_ctx.SetExpansionWords(&words);
+    query::ExplainDocumentScore(params, d1, explain_ctx, nullptr, explanation);
+    EXPECT_THAT(explained_word(explanation), StartsWith("help: ("));
+  }
+
+  // A rescore in a shared context, as VerifyFilter runs it.
+  const RecordsMap records;
+  query::QueryContext rescore_ctx(*schema, scorer,
+                                  query::LockMode::kShortLocks);
+  indexes::scoring::ExpansionWordRecorder words;
+  rescore_ctx.SetExpansionWords(&words);
+  query::ExplainDocumentScore(params, d0, rescore_ctx, &records, explanation);
+  auto rescored = query::ExplainDocumentScore(params, d1, rescore_ctx, &records,
+                                              explanation);
+  ASSERT_TRUE(rescored.has_value());
+  EXPECT_FLOAT_EQ(*rescored, *help);
+  EXPECT_THAT(explained_word(explanation), StartsWith("help: ("));
 }
 
 // A stemmed term under an OR next to a numeric filter is checked one key at a

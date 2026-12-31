@@ -464,6 +464,7 @@ std::pair<std::unique_ptr<indexes::text::TextIterator>, size_t>
 BuildTextIterator(const Predicate *predicate, bool negate,
                   bool require_positions, bool is_vec_query,
                   const indexes::scoring::Scorer *scorer,
+                  indexes::scoring::ExpansionWordRecorder *expansion_words,
                   float or_weight_multiplier = 1.0f) {
   if (predicate->GetType() == PredicateType::kComposedAnd ||
       predicate->GetType() == PredicateType::kComposedOr) {
@@ -480,8 +481,9 @@ BuildTextIterator(const Predicate *predicate, bool negate,
           iterators;
       size_t min_size = SIZE_MAX;
       for (const auto &child : composed_predicate->GetChildren()) {
-        auto [iter, size] = BuildTextIterator(
-            child.get(), negate, child_require_positions, is_vec_query, scorer);
+        auto [iter, size] =
+            BuildTextIterator(child.get(), negate, child_require_positions,
+                              is_vec_query, scorer, expansion_words);
         if (iter) {
           iterators.push_back(std::move(iter));
           min_size = std::min(min_size, size);
@@ -505,8 +507,9 @@ BuildTextIterator(const Predicate *predicate, bool negate,
       size_t total_size = 0;
       bool has_non_text = false;
       for (const auto &child : composed_predicate->GetChildren()) {
-        auto [iter, size] = BuildTextIterator(
-            child.get(), negate, child_require_positions, is_vec_query, scorer);
+        auto [iter, size] =
+            BuildTextIterator(child.get(), negate, child_require_positions,
+                              is_vec_query, scorer, expansion_words);
         if (iter) {
           iterators.push_back(std::move(iter));
           total_size += size;
@@ -533,6 +536,7 @@ BuildTextIterator(const Predicate *predicate, bool negate,
     // Stamp the query-selected scorer so TermPredicate::BuildTextIterator can
     // build a scored TermIterator without a hardcoded scorer.
     text_predicate->SetScorer(scorer);
+    text_predicate->SetExpansionWords(expansion_words);
     auto result = text_predicate->BuildTextIterator(
         text_index, field_mask, require_positions, or_weight_multiplier);
     return {std::move(result), size};
@@ -578,7 +582,8 @@ size_t EvaluateFilterAsPrimary(
     if (predicate_type == PredicateType::kComposedAnd) {
       auto [text_iter, size] = BuildTextIterator(
           composed_predicate, negate, false, is_vec_query,
-          indexes::scoring::GetScorer(parameters.scorer), or_weight_multiplier);
+          indexes::scoring::GetScorer(parameters.scorer),
+          parameters.expansion_words.get(), or_weight_multiplier);
       if (text_iter) {
         entries_fetchers.push(
             std::make_unique<indexes::text::TextIteratorFetcher>(
@@ -715,6 +720,7 @@ size_t EvaluateFilterAsPrimary(
     // Stamp the query-selected scorer so the TermIterator built lazily in
     // EntriesFetcher::Begin() is scored (not the unscored stub).
     text_predicate->SetScorer(indexes::scoring::GetScorer(parameters.scorer));
+    text_predicate->SetExpansionWords(parameters.expansion_words.get());
     entries_fetchers.push(std::move(fetcher));
     return size;
   }
@@ -1407,22 +1413,117 @@ struct ScoreContext {
   }
 };
 
+using indexes::scoring::LeafScoreInput;
+using indexes::scoring::ScoreExplanation;
+
+void ExplainGroup(ScoreExplanation *out, const QueryContext &query_ctx,
+                  float weight, float children_sum) {
+  if (out) out->line = query_ctx.Scorer()->ExplainGroup(weight, children_sum);
+}
+
+// Explains the scored parts of one leaf predicate into `out`, when set. The
+// reference reports a leaf with several parts (a stemmed term, an expansion
+// of several indexed words, a tag union) as a group carrying the weight over
+// its parts at weight 1, and a leaf with one part as that part.
+struct LeafExplainer {
+  ScoreExplanation *out = nullptr;
+  bool grouped = false;
+  const QueryContext &query_ctx;
+  float unit_sum = 0.0f;
+
+  void Add(std::string_view term, LeafScoreInput input, float score) {
+    if (out == nullptr) return;
+    if (!grouped) {
+      out->line = query_ctx.ExplainLeaf(term, input, score);
+      return;
+    }
+    input.leaf_weight = 1.0f;
+    const float unit = query_ctx.ScoreLeaf(input);
+    out->children.push_back({query_ctx.ExplainLeaf(term, input, unit), {}});
+    unit_sum += unit;
+  }
+  // A group with no scored part keeps ScoreNode's non-scoring line.
+  void Finish(float weight) {
+    if (grouped && out != nullptr && !out->children.empty()) {
+      ExplainGroup(out, query_ctx, weight, unit_sum);
+    }
+  }
+};
+
+// The reference's name for a term group: the word, its root, or `+root` for
+// the root's inflections.
+std::string TermGroupLabel(const TermPredicate &predicate, const TermLeaf &leaf,
+                           TermGroup::Kind kind) {
+  if (kind == TermGroup::Kind::kWord) {
+    return std::string(predicate.GetTextString());
+  }
+  return kind == TermGroup::Kind::kRoot ? leaf.root
+                                        : absl::StrCat("+", leaf.root);
+}
+
 std::optional<float> ScoreNode(const Predicate *predicate,
                                BorrowedInternedStringPtr key,
-                               ScoreContext &score_ctx) {
+                               ScoreContext &score_ctx,
+                               ScoreExplanation *out = nullptr);
+
+// ScoreNode's EXPLAINSCORE walk of an expansion leaf: the word the scoring
+// walk recorded for the document, scored and explained into `out`. A rescore
+// explains in its scoring walk, so it scores the leaf first to record the word
+// exactly as a rescore without EXPLAINSCORE picks it.
+std::optional<float> ExplainExpansion(const Predicate *predicate,
+                                      ExpansionLeaf &expansion,
+                                      BorrowedInternedStringPtr key,
+                                      ScoreContext &score_ctx,
+                                      ScoreExplanation &out) {
+  const QueryContext &query_ctx = score_ctx.query_ctx;
+  const auto &expansion_pred =
+      *static_cast<const ExpansionPredicate *>(predicate);
+  if (query_ctx.RecordedExpansionWord(predicate, key) == nullptr &&
+      !ScoreNode(predicate, key, score_ctx)) {
+    return std::nullopt;
+  }
+  const auto *per_key_index = score_ctx.PerKeyTextIndex(key);
+  if (per_key_index == nullptr) return std::nullopt;
+  auto candidate = query_ctx.ExplainExpansionMatch(
+      expansion_pred, *per_key_index, score_ctx.per_key.key);
+  if (!candidate) return std::nullopt;
+  const LeafScoreInput input{
+      .idf = candidate->match.idf,
+      .term_frequency = candidate->match.entry.doc_stats.tf,
+      .doc_len = candidate->match.entry.doc_stats.doc_len,
+      .leaf_weight = predicate->GetWeight()};
+  const float score = query_ctx.ScoreLeaf(input);
+  LeafExplainer explainer{
+      &out, query_ctx.ExpansionMatchesSeveralWords(expansion, expansion_pred),
+      query_ctx};
+  explainer.Add(candidate->word, input, score);
+  explainer.Finish(predicate->GetWeight());
+  return score;
+}
+
+// Scores `predicate` for `key`. When `out` is set, also fills it with the
+// node's EXPLAINSCORE line and children; a leaf that does not score keeps the
+// non-scoring line set here.
+std::optional<float> ScoreNode(const Predicate *predicate,
+                               BorrowedInternedStringPtr key,
+                               ScoreContext &score_ctx, ScoreExplanation *out) {
   CHECK(predicate != nullptr);
+  if (out) out->line = score_ctx.query_ctx.Scorer()->ExplainNonScoringLeaf();
 
   switch (predicate->GetType()) {
     case PredicateType::kComposedAnd: {
       auto composed = static_cast<const ComposedPredicate *>(predicate);
       float sum = 0.0f;
       for (const auto &child : composed->GetChildren()) {
-        auto child_score = ScoreNode(child.get(), key, score_ctx);
+        auto child_score =
+            ScoreNode(child.get(), key, score_ctx,
+                      out ? &out->children.emplace_back() : nullptr);
         // AND: every child must match, otherwise the document does not match
         // this group and contributes nothing from it.
         if (!child_score) return std::nullopt;
         sum += *child_score;
       }
+      ExplainGroup(out, score_ctx.query_ctx, predicate->GetWeight(), sum);
       return predicate->GetWeight() * sum;
     }
     case PredicateType::kComposedOr: {
@@ -1430,15 +1531,20 @@ std::optional<float> ScoreNode(const Predicate *predicate,
       float sum = 0.0f;
       bool matched = false;
       for (const auto &child : composed->GetChildren()) {
-        auto child_score = ScoreNode(child.get(), key, score_ctx);
+        auto child_score =
+            ScoreNode(child.get(), key, score_ctx,
+                      out ? &out->children.emplace_back() : nullptr);
         // OR: any matching child contributes; non-matching children are
         // skipped.
         if (child_score) {
           matched = true;
           sum += *child_score;
+        } else if (out) {
+          out->children.pop_back();
         }
       }
       if (!matched) return std::nullopt;
+      ExplainGroup(out, score_ctx.query_ctx, predicate->GetWeight(), sum);
       return predicate->GetWeight() * sum;
     }
     case PredicateType::kText: {
@@ -1447,10 +1553,15 @@ std::optional<float> ScoreNode(const Predicate *predicate,
       // matters on both routes: without it a word the doc carries only in
       // another field would supply the idf and tf.
       if (auto *expansion = std::get_if<ExpansionLeaf>(&resolved)) {
+        if (out) {
+          return ExplainExpansion(predicate, *expansion, key, score_ctx, *out);
+        }
         if (expansion->representative) {
           if (auto entry =
                   score_ctx.query_ctx.Probe(expansion->representative->term,
                                             key, expansion->field_mask)) {
+            score_ctx.query_ctx.RecordRepresentativeWord(
+                predicate, key, *expansion->representative);
             return score_ctx.query_ctx.ScoreLeaf(
                 {.idf = expansion->representative->idf,
                  .term_frequency = entry->doc_stats.tf,
@@ -1466,6 +1577,7 @@ std::optional<float> ScoreNode(const Predicate *predicate,
             *expansion, *static_cast<const ExpansionPredicate *>(predicate),
             *per_key_index, score_ctx.per_key.key);
         if (!match) return std::nullopt;
+        score_ctx.query_ctx.RecordExpansionWord(predicate, key, match->word);
         return score_ctx.query_ctx.ScoreLeaf(
             {.idf = match->idf,
              .term_frequency = match->entry.doc_stats.tf,
@@ -1475,6 +1587,7 @@ std::optional<float> ScoreNode(const Predicate *predicate,
 
       const auto &leaf = std::get<TermLeaf>(resolved);
       if (leaf.groups.empty()) return std::nullopt;
+      LeafExplainer explainer{out, leaf.groups.size() > 1, score_ctx.query_ctx};
 
       // Term leaf: one BM25 term per group, summed. The document matches if
       // any group has it in a queried field. doc_len rides on the posting
@@ -1493,12 +1606,20 @@ std::optional<float> ScoreNode(const Predicate *predicate,
         }
         if (tf == 0) continue;
         matched = true;
-        total += score_ctx.query_ctx.ScoreLeaf(
-            {.idf = group.idf,
-             .term_frequency = tf,
-             .doc_len = doc_len,
-             .leaf_weight = predicate->GetWeight()});
+        const LeafScoreInput input{.idf = group.idf,
+                                   .term_frequency = tf,
+                                   .doc_len = doc_len,
+                                   .leaf_weight = predicate->GetWeight()};
+        const float score = score_ctx.query_ctx.ScoreLeaf(input);
+        total += score;
+        if (out) {
+          explainer.Add(
+              TermGroupLabel(*static_cast<const TermPredicate *>(predicate),
+                             leaf, group.kind),
+              input, score);
+        }
       }
+      explainer.Finish(predicate->GetWeight());
       return matched ? std::optional<float>(total) : std::nullopt;
     }
     // A numeric range match is a filter, never a ranker: it carries no IDF, no
@@ -1543,16 +1664,25 @@ std::optional<float> ScoreNode(const Predicate *predicate,
         return false;
       };
 
+      LeafExplainer explainer{
+          out, leaf.tag_values.size() + leaf.tag_prefixes.size() > 1,
+          score_ctx.query_ctx};
+      auto score_value = [&](absl::string_view term,
+                             const LeafScoreInput &input) {
+        const float score = score_ctx.query_ctx.ScoreLeaf(input);
+        explainer.Add(term, input, score);
+        return score;
+      };
       // Sum the BM25 term (F ≡ 1) for each resolved value the document carries.
       // An untracked key is in no bag and scores 0.
       float sum = 0.0f;
       for (const auto &value : leaf.tag_values) {
         if (!carries(value)) continue;
-        sum += score_ctx.query_ctx.ScoreLeaf(
-            {.idf = value.idf,
-             .term_frequency = 1,
-             .doc_len = doc_len,
-             .leaf_weight = predicate->GetWeight()});
+        sum +=
+            score_value(value.value, {.idf = value.idf,
+                                      .term_frequency = 1,
+                                      .doc_len = doc_len,
+                                      .leaf_weight = predicate->GetWeight()});
       }
       // Each prefix contributes ONE matched value (the doc's first), never the
       // sum; a union still sums.
@@ -1560,12 +1690,12 @@ std::optional<float> ScoreNode(const Predicate *predicate,
         const size_t dt =
             score_ctx.query_ctx.TagPrefixDocCount(*tag_index, prefix, key);
         if (dt == 0) continue;
-        sum += score_ctx.query_ctx.ScoreLeaf(
-            {.idf = score_ctx.query_ctx.Idf(dt),
-             .term_frequency = 1,
-             .doc_len = doc_len,
-             .leaf_weight = predicate->GetWeight()});
+        sum += score_value(prefix, {.idf = score_ctx.query_ctx.Idf(dt),
+                                    .term_frequency = 1,
+                                    .doc_len = doc_len,
+                                    .leaf_weight = predicate->GetWeight()});
       }
+      explainer.Finish(predicate->GetWeight());
       return sum;
     }
     // Vector range and negate are filters; they never affect text relevance.
@@ -1579,27 +1709,38 @@ std::optional<float> ScoreNode(const Predicate *predicate,
   return 0.0f;
 }
 
-// Scores one admitted document: the ScoreNode walk composed with the document
-// score, sanitized. nullopt when ScoreNode re-derives a non-match; callers
-// score 0 rather than drop the document.
+// The query tree's score for one admitted document, before the document score:
+// the ScoreNode walk, or for match-all (`*`) a single BM25 leaf with a constant
+// IDF (1.0) and term frequency (1), normalized by the document's text length,
+// as Redis scores the wildcard. On a text-less index avg_doc_len is 0 and
+// ScoreLeaf returns a well-defined 0. nullopt when ScoreNode re-derives a
+// non-match. `out` as for ScoreNode.
+std::optional<float> SumDocument(const Predicate *root_predicate,
+                                 BorrowedInternedStringPtr key,
+                                 ScoreContext &score_ctx,
+                                 ScoreExplanation *out = nullptr) {
+  QueryContext &query_ctx = score_ctx.query_ctx;
+  score_ctx.BeginDocument();
+  if (root_predicate != nullptr) {
+    return ScoreNode(root_predicate, key, score_ctx, out);
+  }
+  const LeafScoreInput input{.idf = 1.0f,
+                             .term_frequency = 1,
+                             .doc_len = query_ctx.DocLen(key),
+                             .leaf_weight = 1.0f};
+  const float sum = query_ctx.ScoreLeaf(input);
+  if (out) out->line = query_ctx.ExplainLeaf("*", input, sum);
+  return sum;
+}
+
+// Scores one admitted document: SumDocument composed with the document score,
+// sanitized. nullopt on a non-match; callers score 0 rather than drop the
+// document.
 std::optional<float> ScoreDocument(const Predicate *root_predicate,
                                    BorrowedInternedStringPtr key,
                                    ScoreContext &score_ctx) {
   QueryContext &query_ctx = score_ctx.query_ctx;
-  score_ctx.BeginDocument();
-  std::optional<float> sum;
-  if (root_predicate != nullptr) {
-    sum = ScoreNode(root_predicate, key, score_ctx);
-  } else {
-    // Match-all (`*`): Redis scores the wildcard as a single BM25 leaf with a
-    // constant IDF (1.0) and term frequency (1), normalized by the document's
-    // text length. On a text-less index avg_doc_len is 0 and ScoreLeaf
-    // returns a well-defined 0.
-    sum = query_ctx.ScoreLeaf({.idf = 1.0f,
-                               .term_frequency = 1,
-                               .doc_len = query_ctx.DocLen(key),
-                               .leaf_weight = 1.0f});
-  }
+  auto sum = SumDocument(root_predicate, key, score_ctx);
   if (!sum) return std::nullopt;
   return SanitizeScore(
       query_ctx.Scorer()->ComposeDocumentScore(*sum, query_ctx.DocScore(key)));
@@ -1689,6 +1830,61 @@ std::optional<float> RecomputeDocumentScore(const Predicate *root_predicate,
                        score_ctx);
 }
 
+std::optional<float> ExplainDocumentScore(const SearchParameters &parameters,
+                                          BorrowedInternedStringPtr key,
+                                          QueryContext &query_ctx,
+                                          const RecordsMap *records,
+                                          ScoreExplanation &explanation) {
+  if (options::IsScoringDisabled() || query_ctx.Stats().total_docs == 0) {
+    return std::nullopt;
+  }
+  const auto *scorer = query_ctx.Scorer();
+  const Predicate *root = parameters.filter_parse_results.root_predicate.get();
+  ScoreContext score_ctx{query_ctx, records};
+  ScoreExplanation top{scorer->ExplainNonScoringLeaf(), {}};
+  float sum = 0.0f;
+  if (root != nullptr || parameters.IsNonVectorQuery()) {
+    // A re-derived non-match scores 0, as in ScoreTextQuery.
+    if (auto node_sum = SumDocument(root, key, score_ctx, &top)) {
+      sum = *node_sum;
+    } else {
+      top = {scorer->ExplainNonScoringLeaf(), {}};
+    }
+  }
+  if (parameters.IsVectorQuery() && root != nullptr) {
+    // The reference intersects the KNN clause, which scores nothing, with the
+    // filter.
+    top = {scorer->ExplainGroup(1.0f, sum),
+           {{scorer->ExplainNonScoringLeaf(), {}}, std::move(top)}};
+  }
+  const float document_score = query_ctx.DocScore(key);
+  explanation = {scorer->ExplainDocument(sum, document_score),
+                 {std::move(top)}};
+  return SanitizeScore(scorer->ComposeDocumentScore(sum, document_score));
+}
+
+// EXPLAINSCORE for the results the search kept, after ranking and trimming, so
+// a query without it pays nothing.
+void ExplainScores(SearchParameters &parameters)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex()) {
+  auto &neighbors = parameters.search_result.neighbors;
+  if (!parameters.explain_score || neighbors.empty()) return;
+  QueryContext query_ctx(*parameters.index_schema,
+                         indexes::scoring::GetScorer(parameters.scorer));
+  query_ctx.SetExpansionWords(parameters.expansion_words.get());
+  for (auto &neighbor : neighbors) {
+    // Unbounded under SORTBY or INKEYS, which skip the trim.
+    if (parameters.cancellation_token.IsCancelled()) return;
+    auto explanation = std::make_unique<ScoreExplanation>();
+    if (!ExplainDocumentScore(parameters,
+                              BorrowedInternedStringPtr(neighbor.external_id),
+                              query_ctx, nullptr, *explanation)) {
+      return;
+    }
+    neighbor.score_explanation = std::move(explanation);
+  }
+}
+
 absl::StatusOr<std::vector<indexes::BorrowedNeighbor>> DoSearchNonVector(
     const SearchParameters &parameters)
     ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex()) {
@@ -1725,6 +1921,7 @@ absl::StatusOr<std::vector<indexes::BorrowedNeighbor>> DoSearchNonVector(
   std::optional<QueryContext> query_ctx;
   if (requires_prefilter_evaluation || !score_in_drain) {
     query_ctx.emplace(index_schema, scorer);
+    query_ctx->SetExpansionWords(parameters.expansion_words.get());
   }
 
   std::queue<std::unique_ptr<indexes::EntriesFetcherBase>> entries_fetchers;
@@ -1869,6 +2066,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
 
   QueryContext query_ctx(*parameters.index_schema,
                          indexes::scoring::GetScorer(parameters.scorer));
+  query_ctx.SetExpansionWords(parameters.expansion_words.get());
   const bool has_filter =
       parameters.filter_parse_results.root_predicate != nullptr;
   if (!has_filter && !parameters.inkeys.has_value()) {
@@ -2104,6 +2302,10 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
         SearchResult(0, std::vector<indexes::Neighbor>{}, parameters);
     return absl::OkStatus();
   }
+  if (parameters.explain_score && !parameters.expansion_words) {
+    parameters.expansion_words =
+        std::make_unique<indexes::scoring::ExpansionWordRecorder>();
+  }
   vmsdk::ReaderMutexLock lock(&parameters.index_schema->GetTimeSlicedMutex());
   ++Metrics::GetStats().time_slice_queries;
   // Handle OOM for search requests, defends against request
@@ -2123,6 +2325,7 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
       // DoSearchNonVector.
       QueryContext query_ctx(*parameters.index_schema,
                              indexes::scoring::GetScorer(parameters.scorer));
+      query_ctx.SetExpansionWords(parameters.expansion_words.get());
       VMSDK_ASSIGN_OR_RETURN(auto neighbors,
                              SearchVectorRangeQuery(parameters, query_ctx));
       // The VR leaf scores 0 (ScoreNode), a plain VR query scores 0, a
@@ -2146,6 +2349,7 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
     parameters.search_result =
         SearchResult(total_count, std::move(result), parameters);
   }
+  ExplainScores(parameters);
   parameters.index_schema->PopulateIndexMutationSequenceNumbers(
       parameters.search_result.neighbors);
   return absl::OkStatus();

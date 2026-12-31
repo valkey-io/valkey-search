@@ -397,6 +397,7 @@ absl::Status GRPCSearchRequestToParameters(
   }
   parameters->scorer = ScorerFromGRPC(request.scorer());
   parameters->vector_score_only = request.vector_score_only();
+  parameters->explain_score = request.explain_score();
   if (request.has_inkeys()) {
     auto& dest = parameters->inkeys.emplace();
     dest.reserve(request.inkeys().keys().size());
@@ -633,6 +634,7 @@ std::unique_ptr<SearchIndexPartitionRequest> ParametersToGRPCSearchRequest(
   SortByToGRPC(parameters.sortby_parameter, request.get());
   request->set_scorer(ScorerToGRPC(parameters.scorer));
   request->set_vector_score_only(parameters.vector_score_only);
+  request->set_explain_score(parameters.explain_score);
   if (parameters.inkeys.has_value()) {
     auto* inkeys_filter = request->mutable_inkeys();
     for (const auto& key : *parameters.inkeys) {
@@ -641,6 +643,24 @@ std::unique_ptr<SearchIndexPartitionRequest> ParametersToGRPCSearchRequest(
   }
   request->set_hybrid_policy(HybridPolicyToGRPC(parameters.hybrid_policy));
   return request;
+}
+
+void ScoreExplanationToGRPC(const indexes::scoring::ScoreExplanation& from,
+                            ScoreExplanation* to) {
+  to->set_line(from.line);
+  for (const auto& child : from.children) {
+    ScoreExplanationToGRPC(child, to->add_children());
+  }
+}
+
+indexes::scoring::ScoreExplanation ScoreExplanationFromGRPC(
+    const ScoreExplanation& from) {
+  indexes::scoring::ScoreExplanation to{from.line(), {}};
+  to.children.reserve(from.children_size());
+  for (const auto& child : from.children()) {
+    to.children.push_back(ScoreExplanationFromGRPC(child));
+  }
+  return to;
 }
 
 }  // namespace valkey_search::coordinator

@@ -153,27 +153,22 @@ The query `jacket` matches `p:1` with a score of 0.374, and `p:2` and `p:3` with
 
 ## Find Out Why a Key Has Its Score
 
-Valkey Search does not return a breakdown of a score.
-To find the contribution of each clause, run each clause as a separate query with `WITHSCORES`.
-The scores of the clauses of an AND add up to the score of the full query.
-
-For example, `jacket @color:{red}` gives `p:1` a score of 1.100.
-`jacket` alone gives 0.374, and `@color:{red}` alone gives 0.726:
+Add `EXPLAINSCORE` to a query with `WITHSCORES` to see how each clause contributes to the score.
+For example, `jacket @color:{red}` gives `p:1` a score of 1.100: 0.37 from `jacket` and 0.73 from `@color:{red}`:
 
 ```
-> FT.SEARCH p "jacket @color:{red}" WITHSCORES NOCONTENT
+> FT.SEARCH p "jacket @color:{red}" WITHSCORES EXPLAINSCORE NOCONTENT LIMIT 0 1
 1) (integer) 2
 2) "p:1"
-3) "1.09981369972"
-4) "p:3"
-5) "1.00417780876"
-> FT.SEARCH p "@color:{red}" WITHSCORES NOCONTENT
-1) (integer) 2
-2) "p:1"
-3) "0.726154208183"
-4) "p:3"
-5) "0.663010418415"
+3) 1) "1.09981369972"
+   2) 1) Final BM25 : words BM25 1.10 * document score 1.00
+      2) 1) 1) (Weight 1.00 * children BM25 1.10)
+            2) 1) jacket: (0.37 = Weight 1.00 * IDF 0.36 * (F 1.00 * (k1 1.2 + 1)) / (F 1.00 + k1 1.2 * (1 - b 0.75 + b 0.75 * Doc Len 4 / Average Doc Len 4.50)))
+               2) red: (0.73 = Weight 1.00 * IDF 0.69 * (F 1.00 * (k1 1.2 + 1)) / (F 1.00 + k1 1.2 * (1 - b 0.75 + b 0.75 * Doc Len 4 / Average Doc Len 4.50)))
 ```
+
+Each line shows the inputs of one clause: its weight, IDF, term frequency `F`, and the document and average document lengths.
+See [EXPLAINSCORE](../commands/ft.search.md#explainscore-was-specified) for the format.
 
 ## Make Matches in One Field Count More
 

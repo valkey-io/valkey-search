@@ -241,6 +241,12 @@
         "token": "WITHSCORES"
       },
       {
+        "name": "EXPLAINSCORE",
+        "type": "pure-token",
+        "optional": true,
+        "token": "EXPLAINSCORE"
+      },
+      {
         "name": "WITHSORTKEYS",
         "type": "pure-token",
         "optional": true,

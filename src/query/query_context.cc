@@ -115,6 +115,13 @@ float QueryContext::ScoreLeaf(indexes::scoring::LeafScoreInput input) const {
   return scorer_->ScoreLeaf(input);
 }
 
+std::string QueryContext::ExplainLeaf(std::string_view term,
+                                      indexes::scoring::LeafScoreInput input,
+                                      float score) const {
+  input.avg_doc_len = avg_doc_len_;
+  return scorer_->ExplainLeaf(term, input, score);
+}
+
 float QueryContext::Idf(size_t dt) const {
   return scorer_->PrecomputeIDF(
       {stats_.total_docs,
@@ -156,12 +163,15 @@ ResolvedLeaf QueryContext::Resolve(const Predicate *predicate) const {
   }
 }
 
-std::optional<ExpansionMatch> QueryContext::FindExpansionMatch(
-    ExpansionLeaf &leaf, const ExpansionPredicate &predicate,
-    const indexes::text::TextIndex &per_key_index,
-    const InternedStringPtr &key) const {
+void QueryContext::ForEachExpansionMatch(
+    const ExpansionPredicate &predicate,
+    const indexes::text::TextIndex &per_key_index, const InternedStringPtr &key,
+    absl::FunctionRef<bool(
+        absl::string_view word,
+        const indexes::text::InvasivePtr<indexes::text::Postings> &postings,
+        const ExpansionMatch &match, size_t df)>
+        sink) const {
   const uint64_t field_mask = predicate.GetFieldMask();
-  std::optional<ExpansionMatch> found;
   predicate.ForEachMatch(
       per_key_index,
       [&](absl::string_view word,
@@ -175,15 +185,90 @@ std::optional<ExpansionMatch> QueryContext::FindExpansionMatch(
         auto [entry, df] =
             ShortLocks() ? text_index_schema_->WithWordLock(word, get) : get();
         if (!entry) return true;
-        const float idf = Idf(df);
+        return sink(word, postings, ExpansionMatch{Idf(df), *entry, &*postings},
+                    df);
+      });
+}
+
+std::optional<ExpansionMatch> QueryContext::FindExpansionMatch(
+    ExpansionLeaf &leaf, const ExpansionPredicate &predicate,
+    const indexes::text::TextIndex &per_key_index,
+    const InternedStringPtr &key) const {
+  std::optional<ExpansionMatch> found;
+  ForEachExpansionMatch(
+      predicate, per_key_index, key,
+      [&](absl::string_view word,
+          const indexes::text::InvasivePtr<indexes::text::Postings> &postings,
+          const ExpansionMatch &match, size_t df) {
         if (!leaf.representative || leaf.representative->df < df) {
-          leaf.representative.emplace(
-              ExpansionLeaf::Term{{LockWord(word), postings}, df, idf});
+          leaf.representative.emplace(ExpansionLeaf::Term{
+              {LockWord(word), postings},
+              df,
+              match.idf,
+              expansion_words_ ? std::string(word) : std::string()});
         }
-        found.emplace(ExpansionMatch{idf, *entry});
+        found.emplace(match);
         return false;
       });
   return found;
+}
+
+std::optional<ExpansionCandidate> QueryContext::ExplainExpansionMatch(
+    const ExpansionPredicate &predicate,
+    const indexes::text::TextIndex &per_key_index,
+    const InternedStringPtr &key) const {
+  const indexes::text::Postings *preferred =
+      RecordedExpansionWord(&predicate, BorrowedInternedStringPtr(key));
+  // Probed as the score did, with the idf it used.
+  if (const auto *representative =
+          preferred
+              ? expansion_words_->FindRepresentative(&predicate, preferred)
+              : nullptr) {
+    auto get = [&] {
+      return preferred->GetPostingValue(BorrowedInternedStringPtr(key),
+                                        predicate.GetFieldMask());
+    };
+    auto entry = ShortLocks() ? text_index_schema_->WithWordLock(
+                                    representative->word, get)
+                              : get();
+    if (entry) {
+      return ExpansionCandidate{
+          representative->word,
+          ExpansionMatch{representative->idf, *entry, preferred}};
+    }
+  }
+  std::optional<ExpansionCandidate> found;
+  ForEachExpansionMatch(
+      predicate, per_key_index, key,
+      [&](absl::string_view word,
+          const indexes::text::InvasivePtr<indexes::text::Postings> &,
+          const ExpansionMatch &match, size_t) {
+        if (!found || match.word == preferred) {
+          found.emplace(ExpansionCandidate{std::string(word), match});
+        }
+        return preferred != nullptr && match.word != preferred;
+      });
+  return found;
+}
+
+bool QueryContext::ExpansionMatchesSeveralWords(
+    ExpansionLeaf &leaf, const ExpansionPredicate &predicate) const {
+  if (!leaf.several_words) {
+    auto count = [&](const indexes::text::TextIndex &index) {
+      size_t words = 0;
+      predicate.ForEachMatch(
+          index,
+          [&](absl::string_view,
+              const indexes::text::InvasivePtr<indexes::text::Postings> &) {
+            return ++words < 2;
+          });
+      return words;
+    };
+    leaf.several_words =
+        (ShortLocks() ? text_index_schema_->WithTextIndexLock(count)
+                      : count(*text_index_schema_->GetTextIndex())) > 1;
+  }
+  return *leaf.several_words;
 }
 
 ResolvedLeaf QueryContext::ResolveText(const TextPredicate *predicate) const {
@@ -201,12 +286,14 @@ ResolvedLeaf QueryContext::ResolveText(const TextPredicate *predicate) const {
   TermLeaf leaf;
 
   // A single-word group; an absent word adds none.
-  auto add_word_group = [&](absl::string_view word, uint64_t field_mask) {
+  auto add_word_group = [&](absl::string_view word, uint64_t field_mask,
+                            TermGroup::Kind kind) {
     WordPostings found = Lookup(word);
     if (!found.postings) return;
     TermGroup group;
     group.idf = Idf(KeyCount(found));
     group.field_mask = field_mask;
+    group.kind = kind;
     group.words.push_back(std::move(found));
     leaf.groups.push_back(std::move(group));
   };
@@ -216,17 +303,20 @@ ResolvedLeaf QueryContext::ResolveText(const TextPredicate *predicate) const {
   const absl::string_view word = term_pred->GetTextString();
   // Group 1: the exact word.
   add_word_group(word,
-                 ScoringFieldMask(term_pred->GetFieldMask(), num_text_fields));
+                 ScoringFieldMask(term_pred->GetFieldMask(), num_text_fields),
+                 TermGroup::Kind::kWord);
 
   const uint64_t stem_field_mask =
       term_pred->GetFieldMask() & text_index_schema_->GetStemTextFieldMask();
   if (!term_pred->IsExact() && stem_field_mask != 0) {
-    const std::string stemmed = text_index_schema_->StemWord(word);
+    leaf.root = text_index_schema_->StemWord(word);
+    const std::string &stemmed = leaf.root;
     auto add_stem_groups = [&](const indexes::text::Rax &stem_tree) {
       // Group 2: the root, when it differs from the word.
       if (stemmed != word) {
         add_word_group(stemmed,
-                       ScoringFieldMask(stem_field_mask, num_text_fields));
+                       ScoringFieldMask(stem_field_mask, num_text_fields),
+                       TermGroup::Kind::kRoot);
       }
       // Group 3: the root's inflections, with dt the distinct-doc count kept
       // at ingestion (summing the words' dfs would double-count).
@@ -244,6 +334,7 @@ ResolvedLeaf QueryContext::ResolveText(const TextPredicate *predicate) const {
         // The whole group's df, even when max expansions truncates the words.
         stem.idf = Idf(root->distinct_docs);
         stem.field_mask = ScoringFieldMask(stem_field_mask, num_text_fields);
+        stem.kind = TermGroup::Kind::kInflections;
         leaf.groups.push_back(std::move(stem));
       }
     };

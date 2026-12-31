@@ -10,13 +10,20 @@
 
 #include <bit>
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "vmsdk/src/type_conversions.h"
+
+namespace valkey_search::indexes::text {
+class Postings;
+}  // namespace valkey_search::indexes::text
 
 namespace valkey_search::indexes::scoring {
 
@@ -131,6 +138,72 @@ class Scorer {
 
   virtual float ComposeDocumentScore(float sum_of_terms,
                                      float document_score) const = 0;
+
+  // EXPLAINSCORE lines, in the reference's wording. Debugging output, not a
+  // stable format.
+  //
+  // A leaf scored by ScoreLeaf: `term` names it, `score` is its result.
+  virtual std::string ExplainLeaf(std::string_view term,
+                                  const LeafScoreInput& input,
+                                  float score) const = 0;
+  // An AND/OR or expansion group, whose score is `weight * children_sum`.
+  virtual std::string ExplainGroup(float weight, float children_sum) const = 0;
+  // A leaf that never contributes (numeric, negate, vector).
+  virtual std::string ExplainNonScoringLeaf() const = 0;
+  // The root, matching ComposeDocumentScore's inputs.
+  virtual std::string ExplainDocument(float sum_of_terms,
+                                      float document_score) const = 0;
+};
+
+// One EXPLAINSCORE node: its line, then the lines it sums.
+struct ScoreExplanation {
+  std::string line;
+  std::vector<ScoreExplanation> children;
+  bool operator==(const ScoreExplanation&) const = default;
+};
+
+// EXPLAINSCORE: the word each expansion leaf (prefix, suffix, fuzzy) scored
+// each document with, so the explanation names the word the score used. The
+// scoring paths pick it by walk order, which cannot be re-derived later. A word
+// is named by its Postings, which every tree shares; a key by its interned
+// data pointer. One search task writes it at a time.
+class ExpansionWordRecorder {
+ public:
+  void Record(const void* leaf, const char* key, const text::Postings* word) {
+    words_[{leaf, key}] = word;
+  }
+  const text::Postings* Find(const void* leaf, const char* key) const {
+    auto it = words_.find({leaf, key});
+    return it == words_.end() ? nullptr : it->second;
+  }
+
+  // A leaf's representative is scored by a direct probe, so a document's own
+  // capped walk may not reach it: its text and idf are kept for the explain.
+  struct Representative {
+    std::string word;
+    float idf = 0.0f;
+  };
+  // Keyed by leaf too: leaves sharing a word may have cached different idfs.
+  void RecordRepresentative(const void* leaf, const text::Postings* postings,
+                            std::string_view word, float idf) {
+    if (!representatives_.contains({leaf, postings})) {
+      representatives_.emplace(std::pair{leaf, postings},
+                               Representative{std::string(word), idf});
+    }
+  }
+  const Representative* FindRepresentative(
+      const void* leaf, const text::Postings* postings) const {
+    auto it = representatives_.find({leaf, postings});
+    return it == representatives_.end() ? nullptr : &it->second;
+  }
+
+ private:
+  absl::flat_hash_map<std::pair<const void*, const char*>,
+                      const text::Postings*>
+      words_;
+  absl::flat_hash_map<std::pair<const void*, const text::Postings*>,
+                      Representative>
+      representatives_;
 };
 
 const Scorer* GetScorer(ScorerType type);

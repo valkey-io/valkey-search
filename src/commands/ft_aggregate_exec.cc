@@ -684,11 +684,8 @@ class Avg : public GroupBy::ReducerInstance {
   }
 };
 
-// Welford's update: a running mean and the sum of squared deviations from it.
-// A plain sum of squares cancels when the values share a large offset:
-// {1e9, 1e9 + 1} gave 0.
 class Stddev : public GroupBy::ReducerInstance {
-  double mean_{0}, m2_{0};
+  double sum_{0}, sq_sum_{0};
   size_t count_{0};
   void Accumulate(const expr::Value &value) {
     // Redisearch spreads an array across the sample, unlike SUM and AVG, which
@@ -701,10 +698,9 @@ class Stddev : public GroupBy::ReducerInstance {
     }
     auto val = value.AsDouble();
     if (val) {
+      sum_ += *val;
+      sq_sum_ += (*val) * (*val);
       count_++;
-      double delta = *val - mean_;
-      mean_ += delta / count_;
-      m2_ += delta * (*val - mean_);
     }
   }
   void ProcessRecord(const ArgVector &values) override {
@@ -714,7 +710,8 @@ class Stddev : public GroupBy::ReducerInstance {
     if (count_ <= 1) {
       return expr::Value(0.0);
     } else {
-      return expr::Value(std::sqrt(m2_ / (count_ - 1)));
+      double variance = (sq_sum_ - (sum_ * sum_) / count_) / (count_ - 1);
+      return expr::Value(std::sqrt(variance));
     }
   }
 };

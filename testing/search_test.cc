@@ -2031,9 +2031,23 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   VMSDK_EXPECT_OK(late_tag_index->AddRecord(
       tag_only, AttributeData(vmsdk::MakeUniqueValkeyString("special"))));
 
+  class CancelAfterPolls : public cancel::Base {
+   public:
+    explicit CancelAfterPolls(int grace) : grace_(grace) {}
+    bool IsCancelled() override { return ++polls_ > grace_; }
+    void Cancel() override { grace_ = 0; }
+    int polls() const { return polls_; }
+
+   private:
+    int grace_;
+    int polls_{0};
+  };
+
   auto search = [&](absl::string_view filter, cancel::Token token) {
     UnitTestSearchParameters params;
-    params.cancellation_token = std::move(token);
+    if (token != nullptr) {
+      params.cancellation_token = std::move(token);
+    }
     params.index_schema = schema;
     params.dialect = kDialect;
     TextParsingOptions parsing_options{};
@@ -2091,8 +2105,8 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   constexpr absl::string_view kThreeFetchers =
       "@vector:[VECTOR_RANGE 1 $q] | @tag:{duplicates} | @late_tag:{special}";
   auto never =
-      std::make_shared<PollCountingToken>(std::numeric_limits<int>::max());
-  const auto complete = search(kThreeFetchers, never->token());
+      std::make_shared<CancelAfterPolls>(std::numeric_limits<int>::max());
+  const auto complete = search(kThreeFetchers, never);
   ASSERT_EQ(complete.size(), 7u);
   ASSERT_TRUE(complete.contains("a-special"));
   const int all_polls = never->polls();
@@ -2104,8 +2118,8 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   for (const int grace : {all_polls - 1, 12}) {
     SCOPED_TRACE(absl::StrCat("grace ", grace, " of ", all_polls, " polls"));
     ASSERT_LT(grace, all_polls);
-    auto token = std::make_shared<PollCountingToken>(grace);
-    const auto partial = search(kThreeFetchers, token->token());
+    auto token = std::make_shared<CancelAfterPolls>(grace);
+    const auto partial = search(kThreeFetchers, token);
     EXPECT_EQ(token->polls(), grace + 1);
     for (const auto &[key, has_vr_distance] : partial) {
       EXPECT_TRUE(complete.contains(key)) << key;
@@ -2189,16 +2203,25 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
     }
     const std::vector<float> zero(kVectorDimensions, 0.0f);
 
+    class CountingToken : public cancel::Base {
+     public:
+      bool IsCancelled() override {
+        ++polls;
+        return false;
+      }
+      void Cancel() override {}
+      int polls{0};
+    };
     auto search = [&](absl::string_view filter,
                       absl::flat_hash_set<std::string> inkeys,
                       int *polls = nullptr) {
-      auto counting = std::make_shared<PollCountingToken>();
+      auto counting = std::make_shared<CountingToken>();
       UnitTestSearchParameters params;
       params.index_schema_name = schema_name;
       params.index_schema = schema;
       params.dialect = kDialect;
       params.inkeys = std::move(inkeys);
-      params.cancellation_token = counting->token();
+      params.cancellation_token = counting;
       TextParsingOptions parsing_options{};
       params.filter_parse_results = std::move(
           FilterParser(*schema, filter, parsing_options).Parse().value());
@@ -2220,7 +2243,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
         keys.emplace_back(neighbor.external_id->Str());
       }
       if (polls != nullptr) {
-        *polls = counting->polls();
+        *polls = counting->polls;
       }
       return keys;
     };
@@ -2303,7 +2326,9 @@ size_t CountVectorRangeMatches(
     const std::vector<float> &query, cancel::Token token = cancel::Token{},
     std::vector<std::string> *matched_keys = nullptr) {
   UnitTestSearchParameters params;
-  params.cancellation_token = std::move(token);
+  if (token != nullptr) {
+    params.cancellation_token = std::move(token);
+  }
   params.index_schema = schema;
   params.dialect = kDialect;
   TextParsingOptions parsing_options{};
@@ -2347,6 +2372,15 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   VMSDK_EXPECT_OK(tag_index->ModifyRecord(
       rare, AttributeData(vmsdk::MakeUniqueValkeyString("keep,rare"))));
 
+  class CountingToken : public cancel::Base {
+   public:
+    bool IsCancelled() override {
+      ++polls;
+      return false;
+    }
+    void Cancel() override {}
+    int polls{0};
+  };
   const std::vector<float> query(kVectorDimensions, 0.0f);
   for (absl::string_view filter :
        {"@tag:{rare} @vector:[VECTOR_RANGE 1e30 $q]",
@@ -2356,13 +2390,13 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
         "@tag:{rare} (@vector:[VECTOR_RANGE 1e30 $q] | @tag:{none})",
         "(@vector:[VECTOR_RANGE 1e30 $q] | @tag:{none}) @tag:{rare}"}) {
     SCOPED_TRACE(filter);
-    auto counting = std::make_shared<PollCountingToken>();
+    auto counting = std::make_shared<CountingToken>();
     std::vector<std::string> matched_keys;
-    EXPECT_EQ(CountVectorRangeMatches(schema, filter, query, counting->token(),
-                                      &matched_keys),
-              1u);
+    EXPECT_EQ(
+        CountVectorRangeMatches(schema, filter, query, counting, &matched_keys),
+        1u);
     EXPECT_THAT(matched_keys, ::testing::ElementsAre("v7"));
-    EXPECT_LT(counting->polls(), kKeys / 10)
+    EXPECT_LT(counting->polls, kKeys / 10)
         << "the AND planner scanned VECTOR_RANGE while the tag selects one "
            "key";
   }
@@ -2370,12 +2404,12 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   // visit every vector, so the planner must still check the one tagged key.
   std::vector<float> far(kVectorDimensions, 0.0f);
   far[0] = 1000.0f;
-  auto counting = std::make_shared<PollCountingToken>();
+  auto counting = std::make_shared<CountingToken>();
   EXPECT_EQ(
       CountVectorRangeMatches(schema, "@tag:{rare} @vector:[VECTOR_RANGE 1 $q]",
-                              far, counting->token()),
+                              far, counting),
       0u);
-  EXPECT_LT(counting->polls(), kKeys / 10)
+  EXPECT_LT(counting->polls, kKeys / 10)
       << "the AND planner scanned FLAT for a sparse radius";
 }
 
@@ -2711,16 +2745,25 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
     VMSDK_EXPECT_OK(tag_index->AddRecord(
         key, AttributeData(vmsdk::MakeUniqueValkeyString("keep"))));
   }
-  auto counting = std::make_shared<PollCountingToken>();
+  class CountingToken : public cancel::Base {
+   public:
+    bool IsCancelled() override {
+      ++polls;
+      return false;
+    }
+    void Cancel() override {}
+    int polls{0};
+  };
+  auto counting = std::make_shared<CountingToken>();
   const int64_t before = query::GetVectorRangeResultsFetchedLimitedCount();
   EXPECT_EQ(CountVectorRangeMatches(
                 schema, "@vector:[VECTOR_RANGE 1 $q] | @tag:{keep}",
-                std::vector<float>(kVectorDimensions, 0.0f), counting->token()),
+                std::vector<float>(kVectorDimensions, 0.0f), counting),
             static_cast<size_t>(kCap));
   EXPECT_EQ(query::GetVectorRangeResultsFetchedLimitedCount(), before + 1);
   // The FLAT scan polls once per stored vector, the drain once per key it
   // advances past.
-  EXPECT_LE(counting->polls(), 2 + kCap + 1);
+  EXPECT_LE(counting->polls, 2 + kCap + 1);
 }
 
 class ScoreTextQueryTestBase : public ValkeySearchTest {

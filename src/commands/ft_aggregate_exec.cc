@@ -70,12 +70,19 @@ expr::Expression::EvalContext ctx;
 
 TEST_COUNTER(ForceTimeoutAggregateCancels);
 
-// Stages poll the cancellation token once per record, so a timeout takes
-// effect inside a stage, not only between stages. FT.HYBRID needs that most:
-// its arms run uncapped pre-fusion, so the pipeline can be handed far more
-// records than a LIMITed FT.AGGREGATE would produce. A poll is an inline
-// counter check; the token reads the clock only once every
-// TimeoutPollFrequency + 1 polls.
+// Records a stage evaluates between cancellation-token polls.
+//
+// The token used to be consulted only between stages, so a timeout could not
+// take effect until the stage in flight had drained the whole record set.
+// FT.HYBRID feels that most: its arms run uncapped pre-fusion, so the pipeline
+// can be handed far more records than a LIMITed FT.AGGREGATE would produce.
+//
+// Polling per record would put a virtual call -- and, for the timeout token, a
+// clock read -- beside every expression evaluation on the hot path. 1024
+// amortises that to a thousandth of the per-record cost while bounding the
+// overrun to 1024 records, which is well under a millisecond of work for any
+// expression these stages evaluate.
+inline constexpr size_t kCancellationPollInterval = 1024;
 
 inline constexpr absl::string_view kCancelledMessage =
     "Aggregate operation cancelled due to timeout";
@@ -84,8 +91,8 @@ inline constexpr absl::string_view kCancelledMessage =
 //
 // Stages reach the token through the RecordSet's parameters rather than a
 // wider Stage::Execute() signature. A record set built without parameters (the
-// unit tests) is not cancellable, and parameters built without a timeout hold
-// a default token, which never cancels.
+// unit tests) or parameters built without a timeout carry no token; both mean
+// "not cancellable".
 //
 // The ForceTimeoutAggregate debug hook is deliberately not re-tested here: it
 // is set before the query runs, so the between-stage check in
@@ -96,7 +103,8 @@ inline constexpr absl::string_view kCancelledMessage =
 // incremented, so a cancellation is counted once wherever it is observed.
 inline absl::Status CheckCancelled(const RecordSet &records) {
   if (records.agg_params_ == nullptr ||
-      !records.agg_params_->cancellation_token.IsCancelled()) {
+      records.agg_params_->cancellation_token == nullptr ||
+      !records.agg_params_->cancellation_token->IsCancelled()) {
     return absl::OkStatus();
   }
   ForceTimeoutAggregateCancels.Increment(1);
@@ -176,8 +184,11 @@ absl::Status Apply::Execute(RecordSet &records) const {
   // *missing* value does this: an expression that ran and produced nothing --
   // abs() of a string, say -- keeps the record and replies nan or nil.
   RecordSet kept(records.agg_params_);
+  size_t polled = 0;
   while (!records.empty()) {
-    VMSDK_RETURN_IF_ERROR(CheckCancelled(records));
+    if (++polled % kCancellationPollInterval == 0) {
+      VMSDK_RETURN_IF_ERROR(CheckCancelled(records));
+    }
     auto r = records.pop_front();
     auto value = expr_->Evaluate(ctx, *r);
     // Redisearch fails the whole query on an evaluation error.
@@ -199,8 +210,11 @@ absl::Status Filter::Execute(RecordSet &records) const {
   agg_filter_stages.Increment();
   agg_filter_input_records.Increment(records.size());
   RecordSet filtered(records.agg_params_);
+  size_t polled = 0;
   while (!records.empty()) {
-    VMSDK_RETURN_IF_ERROR(CheckCancelled(records));
+    if (++polled % kCancellationPollInterval == 0) {
+      VMSDK_RETURN_IF_ERROR(CheckCancelled(records));
+    }
     auto r = records.pop_front();
     auto result = expr_->Evaluate(ctx, *r);
     if (result.IsError()) {
@@ -311,6 +325,7 @@ absl::Status SortBy::Execute(RecordSet &records) const {
     std::priority_queue<Keyed, std::vector<Keyed>, SortFunctor<Record *>> heap(
         sorter);
     absl::Status status = absl::OkStatus();
+    size_t polled = 0;
     // Evaluates the front record's keys and pushes it onto the heap. On an
     // error the record stays in `records`, where the caller discards it.
     auto push_front = [&]() {
@@ -322,15 +337,19 @@ absl::Status SortBy::Execute(RecordSet &records) const {
       heap.push(Keyed{records.pop_front().release(), *std::move(keys)});
     };
     for (auto i = 0; i < max_ && status.ok(); ++i) {
-      status = CheckCancelled(records);
+      if (++polled % kCancellationPollInterval == 0) {
+        status = CheckCancelled(records);
+      }
       if (status.ok()) {
         push_front();
       }
     }
     while (status.ok() && !records.empty()) {
-      status = CheckCancelled(records);
-      if (!status.ok()) {
-        break;
+      if (++polled % kCancellationPollInterval == 0) {
+        status = CheckCancelled(records);
+        if (!status.ok()) {
+          break;
+        }
       }
       push_front();
       if (!status.ok()) {
@@ -423,8 +442,11 @@ absl::Status GroupBy::Execute(RecordSet &records) const {
   size_t record_field_count = 0;
   agg_group_by_stages.Increment();
   agg_group_by_input_records.Increment(records.size());
+  size_t polled = 0;
   while (!records.empty()) {
-    VMSDK_RETURN_IF_ERROR(CheckCancelled(records));
+    if (++polled % kCancellationPollInterval == 0) {
+      VMSDK_RETURN_IF_ERROR(CheckCancelled(records));
+    }
     auto record = records.pop_front();
     if (record_field_count == 0) {
       record_field_count = record->fields_.size();
@@ -476,7 +498,9 @@ absl::Status GroupBy::Execute(RecordSet &records) const {
   for (auto &group : groups) {
     // The output loop is unbounded too: GROUPBY over a high-cardinality key
     // emits as many records as it consumed.
-    VMSDK_RETURN_IF_ERROR(CheckCancelled(records));
+    if (++polled % kCancellationPollInterval == 0) {
+      VMSDK_RETURN_IF_ERROR(CheckCancelled(records));
+    }
     DBG << "Making record for group " << group.first << "\n";
     RecordPtr record = std::make_unique<Record>(record_field_count);
     CHECK(groups_.size() == group.first.keys_.size());
@@ -1616,7 +1640,7 @@ absl::Status ExecuteAggregationStages(AggregateParameters &parameters,
                                       RecordSet &records) {
   agg_input_records.Increment(records.size());
   for (auto &stage : parameters.stages_) {
-    if (parameters.cancellation_token.IsCancelled() ||
+    if (parameters.cancellation_token->IsCancelled() ||
         ForceTimeoutAggregate.GetValue()) {
       ForceTimeoutAggregateCancels.Increment(1);
       return absl::CancelledError(kCancelledMessage);

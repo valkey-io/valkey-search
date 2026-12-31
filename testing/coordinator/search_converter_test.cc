@@ -320,7 +320,12 @@ TEST_F(FilterInputTest, ParsesWithTheShardsConfiguration) {
     return shard.filter_parse_results.query_operations &
            QueryOperations::kContainsProximity;
   };
+  // The coordinator counted the old rule, so the shard does not.
+  const auto usage =
+      options::RegisterCompatibilityUsage("ft_search_apostrophe_phrase");
+  const auto before = usage->second.load();
   EXPECT_FALSE(is_phrase());
+  EXPECT_EQ(usage->second.load(), before);
   // An apostrophe opens a phrase from 1.3.0 on.
   options::ScopedMinimumRelease minimum(vmsdk::ValkeyVersion(1, 3, 0));
   EXPECT_TRUE(is_phrase());

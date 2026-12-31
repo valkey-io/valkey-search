@@ -22,6 +22,7 @@
 #include <variant>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -2779,6 +2780,12 @@ absl::Status query::SearchParameters::ParseFilterInput(
     parse_vars.params.emplace(
         param.name(), std::make_pair(0, absl::string_view(param.value())));
   }
+  // The coordinator's own parse already counted this filter text.
+  const bool was_suppressed =
+      std::exchange(options::compat_counters_suppressed, true);
+  absl::Cleanup restore = [was_suppressed] {
+    options::compat_counters_suppressed = was_suppressed;
+  };
   VMSDK_RETURN_IF_ERROR(ParseFilter());
   VMSDK_RETURN_IF_ERROR(PostParseVectorRangeParameters(*this));
   parse_vars.ClearAtEndOfParse();

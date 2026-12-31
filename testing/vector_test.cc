@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -759,6 +760,17 @@ TEST_F(VectorIndexTest, LoadValidatesSingleVector) {
   VMSDK_EXPECT_OK(LoadGolden(golden, kGoldenMax, /*validate=*/true));
 }
 
+// Regression: a small index may legitimately have a max_level greater than its
+// element count, because HNSW draws each node's level from an independent
+// random distribution. A single element forced to level 2 (max_level == 2,
+// curr_element_count == 1) must load successfully. This previously failed the
+// (incorrect) "max_level exceeds the element count" validation, which crashed
+// the server on RDB restore of e.g. a single zero-length-key HNSW index.
+TEST_F(VectorIndexTest, LoadValidatesSingleVectorWithHighLevel) {
+  auto golden = BuildGoldenChunks({2}, kGoldenMax);
+  VMSDK_EXPECT_OK(LoadGolden(golden, kGoldenMax, /*validate=*/true));
+}
+
 TEST_F(VectorIndexTest, LoadValidatesMultiLayerRoundTripIdentity) {
   auto golden = MultiLayerGolden();
   hnswlib::L2Space space{kDimensions};
@@ -807,7 +819,17 @@ TEST_F(VectorIndexTest, RejectHeaderMaxLevelTooLarge) {
   auto h = GetHeader(golden);
   h.set_max_level(1000);
   SetHeader(&golden, h);
-  ExpectReject(std::move(golden), "max_level exceeds the element count");
+  ExpectReject(std::move(golden), "max level above expected range");
+}
+
+TEST_F(VectorIndexTest, RejectHeaderMaxLevelEntryPointMismatch) {
+  auto golden = MultiLayerGolden();
+  auto h = GetHeader(golden);
+  h.set_max_level(100);
+  SetHeader(&golden, h);
+  // A max_level inconsistent with the actual per-element levels is caught by
+  // the global entry-point invariant (the entry point must be a tallest node).
+  ExpectReject(std::move(golden), "enterpoint node is not at max_level");
 }
 
 TEST_F(VectorIndexTest, RejectHeaderSerializeSizeMismatch) {
@@ -944,6 +966,44 @@ TEST_F(VectorIndexTest, ValidationDisabledBypassesChecks) {
   // Enabled: rejected. Disabled: loads (the self-loop is not memory-unsafe).
   EXPECT_FALSE(LoadGolden(golden, kGoldenMax, /*validate=*/true).ok());
   VMSDK_EXPECT_OK(LoadGolden(golden, kGoldenMax, /*validate=*/false));
+}
+
+// verify reclaimable_memory is correctly synchronized and writes are not lost
+// lost writes can lead to negative integer underflow issue
+TEST_F(VectorIndexTest, ReclaimableMemoryRaceReturnsToBaseline)
+ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  constexpr int kThreads = 8;
+  constexpr int kIters = 50000;
+  hnswlib::L2Space l2_space{kDimensions};
+  hnswlib::HierarchicalNSW<float> algo(&l2_space, /*max_elements=*/kThreads, kM,
+                                       kEFConstruction, /*random_seed=*/100,
+                                       /*allow_replace_deleted=*/false);
+  std::vector<float> v(kDimensions, 1.0f);
+  for (int t = 0; t < kThreads; ++t) {
+    algo.addPoint(v.data(), t);  // one element owned per thread
+  }
+
+  // baseline is unsigned 64-bit integer, if goes to negative it underflows to a
+  // large positive integer
+  const uint64_t baseline = Metrics::GetStats().reclaimable_memory;
+
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&algo, t]() {
+      for (int i = 0; i < kIters; ++i) {
+        algo.markDelete(t);    // += vector_size_
+        algo.unmarkDelete(t);  // -= vector_size_  (net per cycle: 0)
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+
+  // With atomic RMW ops, perfectly balanced mark/unmark cycles must net to
+  // zero, so the counter must return to its pre-test baseline.
+  EXPECT_EQ(Metrics::GetStats().reclaimable_memory, baseline);
 }
 
 }  // namespace

@@ -77,6 +77,9 @@ TEST_P(ResponseGeneratorTest, ProcessNeighborsForReply) {
   auto &params = GetParam();
   ValkeyModuleCtx fake_ctx;
 
+  EXPECT_CALL(*kMockValkeyModule, GetExpire(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_NO_EXPIRE));
+
   std::deque<indexes::Neighbor> expected_neighbors;
   for (const auto &external_id : params.external_id_neighbors) {
     auto string_interned_external_id = StringInternStore::Intern(external_id);
@@ -153,6 +156,9 @@ TEST_P(ResponseGeneratorTest, ProcessNeighborsForReply) {
 
 TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyContentLimits) {
   ValkeyModuleCtx fake_ctx;
+
+  EXPECT_CALL(*kMockValkeyModule, GetExpire(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_NO_EXPIRE));
 
   // Set up a small content size limit for testing
   const size_t test_size_limit = 100;

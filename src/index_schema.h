@@ -355,13 +355,42 @@ class IndexSchema : public KeyspaceEventSubscription,
 
   static absl::Status TextInfoCmd(ValkeyModuleCtx *ctx,
                                   vmsdk::ArgsIterator &itr);
+  // Tracks what one key contributes to the per-attribute byte totals, which are
+  // indexed by attribute position.
   struct DbKeyInfo {
     MutationSequenceNumber mutation_sequence_number_{0};
-    std::vector<AttributeInfo> attr_info_vec_;
 
-    inline std::vector<AttributeInfo> &GetAttributeInfoVec() {
-      return attr_info_vec_;
+    // Subtracts this key's recorded contributions from `totals` and forgets
+    // them.
+    void RemoveContributions(std::vector<uint64_t> &totals) {
+      for (const auto &attr_info : attr_info_vec_) {
+        CHECK(attr_info.GetPosition() < totals.size());
+        totals[attr_info.GetPosition()] -= attr_info.GetSize();
+      }
+      attr_info_vec_.clear();
     }
+
+    // Adds the lengths of `mutated_attributes` to `totals` and records them as
+    // this key's contributions. `resolve_position` maps an attribute name to
+    // its position. Previous contributions must have been removed.
+    template <typename ResolvePosition>
+    void RecordContributions(const MutatedAttributes &mutated_attributes,
+                             ResolvePosition &&resolve_position,
+                             std::vector<uint64_t> &totals) {
+      for (const auto &[name, data] : mutated_attributes) {
+        const uint16_t position = resolve_position(name);
+        CHECK(position < totals.size()) << "Invalid attribute position found";
+        const size_t data_len = data.GetLength();
+        if (!data.IsNull()) {
+          attr_info_vec_.emplace_back(position, data_len);
+        }
+        totals[position] += data_len;
+      }
+      attr_info_vec_.shrink_to_fit();
+    }
+
+   private:
+    std::vector<AttributeInfo> attr_info_vec_;
   };
 
   // REQUIRES: time_sliced_mutex_ held in read phase

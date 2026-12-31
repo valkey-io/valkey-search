@@ -5,6 +5,7 @@ from valkey import ResponseError
 from valkey.client import Valkey
 from valkey_search_test_case import ValkeySearchClusterTestCase, ValkeySearchTestCaseBase, ValkeySearchTestCaseDebugMode
 from indexes import *
+from ft_info_parser import FTInfoParser
 from valkeytestframework.conftest import resource_port_tracker
 import pytest
 import os
@@ -102,6 +103,43 @@ class TestVSSBasic(ValkeySearchTestCaseBase):
         ]:
             assert field in info_data, f"{field} missing from INFO SEARCH"
             assert int(info_data[field]) == 0
+
+    def test_user_indexed_memory_tracks_each_key(self):
+        client: Valkey = self.server.get_new_client()
+        index = Index("idx", [Tag("color"), Tag("size")], prefixes=["doc:"])
+        # Backfill re-reads live keys, so finish it before mutating them.
+        index.create(client, wait_for_backfill=True)
+
+        def check(num_docs: int, color: int, size: int):
+            info = FTInfoParser(client.execute_command("FT.INFO", "idx", "LOCAL"))
+            assert info.num_docs == num_docs
+            assert {
+                a["attribute"]: a["user_indexed_memory"] for a in info.attributes
+            } == {"color": color, "size": size}
+
+        # The totals count the bytes of the stored field values. All lengths
+        # differ, so a contribution charged to the wrong key or field shows up.
+        check(0, color=0, size=0)
+        client.hset("doc:1", mapping={"color": "red", "size": "small"})
+        check(1, color=3, size=5)
+        client.hset("doc:2", mapping={"color": "magenta", "size": "extra-large"})
+        check(2, color=3 + 7, size=5 + 11)
+
+        # Replace a value with a longer one, then with a shorter one.
+        client.hset("doc:1", "color", "dark-green")
+        check(2, color=10 + 7, size=5 + 11)
+        client.hset("doc:1", "color", "blue")
+        check(2, color=4 + 7, size=5 + 11)
+
+        # Remove a field. doc:1 stays indexed through its other field.
+        client.hdel("doc:1", "color")
+        check(2, color=7, size=5 + 11)
+
+        # Delete a key.
+        client.delete("doc:2")
+        check(1, color=0, size=5)
+        client.delete("doc:1")
+        check(0, color=0, size=0)
 
 
 class TestDeprecatedVectorExterningHidden(ValkeySearchTestCaseDebugMode):

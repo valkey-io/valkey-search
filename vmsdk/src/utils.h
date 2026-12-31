@@ -117,6 +117,9 @@ std::optional<absl::string_view> ParseHashTag(absl::string_view);
 std::optional<uint32_t> ParseDbTag(absl::string_view name);
 
 bool IsRealUserClient(ValkeyModuleCtx *ctx);
+// Returns whether the issuing client enabled cluster READONLY mode. This is a
+// client property, distinct from the server's read-only context flag.
+bool IsReadOnly(ValkeyModuleCtx *ctx);
 bool MultiOrLua(ValkeyModuleCtx *ctx);
 
 // Returns true if the node is currently a replica (the context's SLAVE flag is

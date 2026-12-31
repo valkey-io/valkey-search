@@ -29,10 +29,12 @@ TEST_F(ValkeySearchTest, InkeysProtoSerializationRoundTrip) {
       {"k1", "k2", "k3"},
   };
 
+  auto index_schema = CreateIndexSchema("index").value();
   for (const auto &original_inkeys : key_sets) {
     SCOPED_TRACE("inkeys size: " + std::to_string(original_inkeys.size()));
 
     UnitTestSearchParameters params;
+    params.index_schema = index_schema;
     params.inkeys = original_inkeys;
 
     auto request = coordinator::ParametersToGRPCSearchRequest(params);
@@ -53,9 +55,11 @@ TEST_F(ValkeySearchTest, InkeysProtoSerializationRoundTrip) {
 // Engaged empty inkeys (INKEYS 0) is distinguishable from unset on the wire.
 // This ensures the shard can correctly apply the empty-set filter.
 TEST_F(ValkeySearchTest, InkeysEmptySetPresenceRoundTrip) {
+  auto index_schema = CreateIndexSchema("index").value();
   // Engaged empty set — has_inkeys() must be true, keys empty.
   {
     UnitTestSearchParameters params;
+    params.index_schema = index_schema;
     params.inkeys.emplace();  // engaged, empty
 
     auto request = coordinator::ParametersToGRPCSearchRequest(params);
@@ -73,6 +77,7 @@ TEST_F(ValkeySearchTest, InkeysEmptySetPresenceRoundTrip) {
   // Disengaged (no INKEYS clause) — has_inkeys() must be false.
   {
     UnitTestSearchParameters params;
+    params.index_schema = index_schema;
     // params.inkeys left as std::nullopt
 
     auto request = coordinator::ParametersToGRPCSearchRequest(params);
@@ -90,6 +95,7 @@ TEST_F(ValkeySearchTest, InkeysEmptySetPresenceRoundTrip) {
 // content_limit (bounded content fan-out) crosses the wire only when set, so
 // an unbounded request is unchanged and a shard can tell the two apart.
 TEST_F(ValkeySearchTest, ContentLimitPresenceRoundTrip) {
+  auto index_schema = CreateIndexSchema("index").value();
   for (const std::optional<uint64_t> &content_limit :
        {std::optional<uint64_t>(), std::optional<uint64_t>(0),
         std::optional<uint64_t>(7)}) {
@@ -97,6 +103,7 @@ TEST_F(ValkeySearchTest, ContentLimitPresenceRoundTrip) {
                      ? "content_limit " + std::to_string(*content_limit)
                      : std::string("content_limit unset"));
     UnitTestSearchParameters params;
+    params.index_schema = index_schema;
     params.content_limit = content_limit;
 
     auto request = coordinator::ParametersToGRPCSearchRequest(params);

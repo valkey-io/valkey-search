@@ -101,7 +101,9 @@ target_link_libraries(multi_search PUBLIC expr)
 # src/commands/ft_aggregate_parser.h.
 target_link_libraries(multi_search PUBLIC vmsdklib)
 
-set(SRCS_FANOUT ${CMAKE_CURRENT_LIST_DIR}/fanout.cc
+set(SRCS_FANOUT ${CMAKE_CURRENT_LIST_DIR}/alias_version_gate_fanout_operation.cc
+                ${CMAKE_CURRENT_LIST_DIR}/alias_version_gate_fanout_operation.h
+                ${CMAKE_CURRENT_LIST_DIR}/fanout.cc
                 ${CMAKE_CURRENT_LIST_DIR}/fanout.h
                 ${CMAKE_CURRENT_LIST_DIR}/fanout_content_bounding.cc
                 ${CMAKE_CURRENT_LIST_DIR}/fanout_content_bounding.h

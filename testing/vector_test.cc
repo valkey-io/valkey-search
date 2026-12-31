@@ -661,6 +661,8 @@ TEST_F(VectorIndexTest, ResizeHNSW) ABSL_NO_THREAD_SAFETY_ANALYSIS {
       VERIFY_ADD(index->get(), vectors, i, ExpectedResults::kSuccess);
     }
     EXPECT_EQ(index.value()->GetCapacity(), initial_cap + 2 * block_size);
+    EXPECT_EQ(index.value()->ToProto()->vector_index().initial_cap(),
+              initial_cap);
   }
 }
 
@@ -679,6 +681,8 @@ TEST_F(VectorIndexTest, ResizeFlat) ABSL_NO_THREAD_SAFETY_ANALYSIS {
       VERIFY_ADD(index->get(), vectors, i, ExpectedResults::kSuccess);
     }
     EXPECT_EQ(index.value()->GetCapacity(), initial_cap + 2 * kBlockSize);
+    EXPECT_EQ(index.value()->ToProto()->vector_index().initial_cap(),
+              initial_cap);
     for (size_t i = 0; i < vectors.size(); ++i) {
       VMSDK_EXPECT_OK(
           index.value()->RemoveRecord(IndexToKey(i), DeletionType::kNone));
@@ -2501,6 +2505,7 @@ TEST_F(VectorIndexTest, SaveAndLoadHnsw) {
       VMSDK_EXPECT_OK(
           (*loaded_index_hnsw)->SaveTrackedKeys(RDBChunkOutputStream(&rdb)));
       hnsw_proto = (*loaded_index_hnsw)->ToProto()->vector_index();
+      EXPECT_EQ(hnsw_proto.initial_cap(), initial_cap);
     }
 
     // Load the HNSW index, run search queries and validate recall
@@ -2634,6 +2639,7 @@ TEST_F(VectorIndexTest, SaveAndLoadFlat) {
       VMSDK_EXPECT_OK(index->SaveIndex(RDBChunkOutputStream(&rdb)));
       VMSDK_EXPECT_OK(index->SaveTrackedKeys(RDBChunkOutputStream(&rdb)));
       flat_proto = index->ToProto()->vector_index();
+      EXPECT_EQ(flat_proto.initial_cap(), initial_cap);
     }
 
     // Load the index, run search queries and validate that the search results
@@ -2692,6 +2698,100 @@ TEST_F(VectorIndexTest, SaveAndLoadFlat) {
       delete records[i];
     }
   }
+}
+
+// The proto saved with the index carries the configured initial_cap, which
+// is below the number of saved vectors once the index has grown. Loading must
+// still restore every vector, and the index must keep growing afterwards.
+template <typename Index>
+void SaveAndLoadGrownIndex(ValkeyModuleCtx *ctx,
+                           const AttributeDataType *data_type,
+                           data_model::VectorIndex proto,
+                           data_model::AttributeDataType attribute_data_type) {
+  const size_t count = proto.initial_cap() + 2 * kBlockSize + 100;
+  const uint64_t k = 10;
+  auto vectors = DeterministicallyGenerateVectors(count + 1, kDimensions, 2.2);
+  auto search_vectors = DeterministicallyGenerateVectors(20, kDimensions, 1.5);
+  ValkeyModuleString *records[vectors.size()];
+  for (size_t i = 0; i < vectors.size(); ++i) {
+    records[i] = new ValkeyModuleString{
+        std::string((char *)&vectors[i][0], kDimensions * sizeof(float))};
+  }
+  EXPECT_CALL(*kMockValkeyModule, OpenKey(testing::_, testing::_, testing::_))
+      .WillRepeatedly(TestValkeyModule_OpenKeyDefaultImpl);
+  EXPECT_CALL(*kMockValkeyModule,
+              HashGet(testing::_, VALKEYMODULE_HASH_CFIELDS, testing::_,
+                      testing::An<ValkeyModuleString **>(),
+                      testing::TypedEq<void *>(nullptr)))
+      .WillRepeatedly([&records](ValkeyModuleKey *key, int, const char *,
+                                 ValkeyModuleString **value_out, void *) {
+        auto key_str = absl::string_view(key->key);
+        CHECK(absl::ConsumeSuffix(&key_str, "_key"));
+        int index;
+        CHECK(absl::SimpleAtoi(key_str, &index));
+        *value_out = records[index];
+        ValkeyModule_RetainString(nullptr, records[index]);
+        return VALKEYMODULE_OK;
+      });
+
+  FakeSafeRDB rdb;
+  std::vector<std::vector<Neighbor>> expected_results;
+  const uint32_t initial_cap = proto.initial_cap();
+  {
+    auto index = Index::Create(proto, "grown", attribute_data_type, 0);
+    ASSERT_TRUE((index).ok());
+    for (size_t i = 0; i < count; ++i) {
+      VERIFY_ADD(index->get(), vectors, i, ExpectedResults::kSuccess);
+    }
+    ASSERT_GT((*index)->GetCapacity(), initial_cap);
+    for (const auto &search_vector : search_vectors) {
+      auto res = (*index)->Search(VectorToStr(search_vector), k, CancelNever());
+      ASSERT_TRUE((res).ok());
+      expected_results.push_back(std::move(*res));
+    }
+    VMSDK_EXPECT_OK((*index)->SaveIndex(RDBChunkOutputStream(&rdb)));
+    VMSDK_EXPECT_OK((*index)->SaveTrackedKeys(RDBChunkOutputStream(&rdb)));
+    proto = (*index)->ToProto()->vector_index();
+    ASSERT_EQ(proto.initial_cap(), initial_cap);
+  }
+
+  auto loaded = Index::LoadFromRDB(ctx, data_type, proto, "grown_loaded",
+                                   SupplementalContentChunkIter(&rdb), 0);
+  ASSERT_TRUE((loaded).ok());
+  ASSERT_TRUE(((*loaded)->LoadTrackedKeys(ctx, data_type,
+                                          SupplementalContentChunkIter(&rdb)))
+                  .ok());
+  EXPECT_GE((*loaded)->GetCapacity(), count);
+  for (size_t i = 0; i < count; ++i) {
+    EXPECT_TRUE((*loaded)->IsTracked(IndexToKey(i))) << i;
+  }
+  for (size_t i = 0; i < search_vectors.size(); ++i) {
+    auto res =
+        (*loaded)->Search(VectorToStr(search_vectors[i]), k, CancelNever());
+    ASSERT_TRUE((res).ok());
+    ExpectNeighborsNear(ToVectorNeighborTest(*res),
+                        ToVectorNeighborTest(expected_results[i]));
+  }
+  VERIFY_ADD(loaded->get(), vectors, count, ExpectedResults::kSuccess);
+  for (size_t i = 0; i < vectors.size(); ++i) {
+    delete records[i];
+  }
+}
+
+TEST_F(VectorIndexTest, SaveAndLoadGrownHnsw) {
+  SaveAndLoadGrownIndex<VectorHNSW<float>>(
+      &fake_ctx_, &hash_attribute_data_type_,
+      CreateHNSWVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                 10, kM, kEFConstruction, kEFRuntime),
+      attribute_data_type);
+}
+
+TEST_F(VectorIndexTest, SaveAndLoadGrownFlat) {
+  SaveAndLoadGrownIndex<VectorFlat<float>>(
+      &fake_ctx_, &hash_attribute_data_type_,
+      CreateFlatVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                 10, kBlockSize),
+      attribute_data_type);
 }
 
 // A key added after an RDB load must get a label that no loaded key holds.

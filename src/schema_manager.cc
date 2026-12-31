@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -49,12 +50,14 @@
 #include "src/utils/proto_validation.h"
 #include "src/valkey_search.h"
 #include "src/valkey_search_options.h"
+#include "vmsdk/src/debug.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/module_config.h"
 #include "vmsdk/src/status/status_macros.h"
 #include "vmsdk/src/thread_pool.h"
+#include "vmsdk/src/utils.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search {
@@ -66,6 +69,11 @@ constexpr uint32_t kMaxIndexesDefault{1000};
 constexpr absl::string_view kIndexSchemaBackfillBatchSizeConfig(
     "backfill-batch-size");
 constexpr uint32_t kIndexSchemaBackfillBatchSize{10240};
+
+// Test-only: let ForceAliasMetadataWriteSkip alias metadata writes through,
+// then fail the next ForceAliasMetadataWriteFailCount of them.
+CONTROLLED_SIZE_T(ForceAliasMetadataWriteSkip, 0);
+CONTROLLED_SIZE_T(ForceAliasMetadataWriteFailCount, 0);
 
 namespace options {
 
@@ -150,7 +158,37 @@ SchemaManager::SchemaManager(
           return this->OnMetadataCallback(obj_name, metadata, fingerprint,
                                           version);
         },
-        [this](auto) { return this->GetMinVersion(); }, ValidateMetadata);
+        [this](auto) { return this->GetMinVersion(); }, ValidateMetadata,
+        kModuleVersion, /*version_above_top_level=*/false,
+        /*rebuild_callback=*/nullptr,
+        /*floor_raising_entries_present=*/nullptr,
+        /*min_version_ignores_content=*/true);
+    coordinator::MetadataManager::Instance().RegisterType(
+        kAliasMetadataTypeName, ComputeAliasFingerprint,
+        [this](const coordinator::ObjName &obj_name,
+               const google::protobuf::Any *metadata, uint64_t fingerprint,
+               uint32_t version) -> absl::Status {
+          return this->OnAliasMetadataCallback(obj_name, metadata, fingerprint,
+                                               version);
+        },
+        // A tombstone has no content and needs nothing.
+        [](const google::protobuf::Any &content)
+            -> absl::StatusOr<vmsdk::ValkeyVersion> {
+          return content.type_url().empty() ? vmsdk::ValkeyVersion(0)
+                                            : kRelease14;
+        },
+        ValidateAliasMetadata, kModuleVersion,
+        /*version_above_top_level=*/true,
+        [this](const coordinator::GlobalMetadataEntryMap &entries) {
+          RebuildAliasesFromMetadata(entries);
+        },
+        // Dead aliases hold the floor too.
+        [this] {
+          absl::MutexLock lock(&db_to_index_schemas_mutex_);
+          return absl::c_any_of(db_to_aliases_, [](const auto &db) {
+            return !db.second.empty();
+          });
+        });
   }
 }
 
@@ -202,6 +240,18 @@ absl::Status SchemaManager::ImportIndexSchema(
 }
 
 namespace {
+
+absl::Status MaybeForceMetadataWriteFailure() {
+  if (ForceAliasMetadataWriteFailCount.GetValue() == 0) {
+    return absl::OkStatus();
+  }
+  if (ForceAliasMetadataWriteSkip.GetValue() > 0) {
+    ForceAliasMetadataWriteSkip.Decrement();
+    return absl::OkStatus();
+  }
+  ForceAliasMetadataWriteFailCount.Decrement();
+  return absl::InternalError("Forced index metadata write failure");
+}
 
 // Two prefix lists can match a common key iff some prefix of one is a prefix
 // of the other. The empty prefix matches every key, so a list containing it
@@ -328,12 +378,22 @@ absl::Status ValidateNoConflictingVectorFieldTypes(
 }  // namespace
 
 absl::Status SchemaManager::CreateIndexSchemaInternal(
-    ValkeyModuleCtx *ctx, const data_model::IndexSchema &index_schema_proto) {
+    ValkeyModuleCtx *ctx, const data_model::IndexSchema &index_schema_proto,
+    const coordinator::IndexFingerprintVersion *stamp) {
   int db_num = static_cast<int>(index_schema_proto.db_num());
   const std::string &name = index_schema_proto.name();
   auto existing_entry = LookupInternal(db_num, name);
   if (existing_entry.ok()) {
     return GenerateIndexAlreadyExistsError(db_num, index_schema_proto.name());
+  }
+
+  // A real index wins over an alias of the same name: the alias is shadowed
+  // until this index is dropped.
+  if (FindLiveAliasInternal(db_num, name) != nullptr) {
+    VMSDK_LOG(WARNING, detached_ctx_.get())
+        << "Index '" << name
+        << "' shadows an existing alias of the same name in db " << db_num
+        << "; the alias is unreachable until this index is dropped";
   }
 
   // Run unconditionally: the schema is also checked against itself, and a
@@ -351,6 +411,10 @@ absl::Status SchemaManager::CreateIndexSchemaInternal(
       auto index_schema,
       IndexSchema::Create(ctx, index_schema_proto, mutations_thread_pool_,
                           false, false));
+  if (stamp != nullptr) {
+    index_schema->SetFingerprint(stamp->fingerprint());
+    index_schema->SetVersion(stamp->version());
+  }
 
   db_to_index_schemas_[db_num][name] = std::move(index_schema);
 
@@ -384,6 +448,7 @@ SchemaManager::CreateIndexSchema(
           static_cast<int>(index_schema_proto.db_num()),
           index_schema_proto.name());
     }
+
     auto any_proto = std::make_unique<google::protobuf::Any>();
     any_proto->PackFrom(index_schema_proto);
     return coordinator::MetadataManager::Instance().CreateEntry(
@@ -407,10 +472,13 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> SchemaManager::GetIndexSchema(
     int db_num, absl::string_view name) const {
   absl::MutexLock lock(&db_to_index_schemas_mutex_);
   auto existing_entry = LookupInternal(db_num, name);
-  if (!existing_entry.ok()) {
-    return GenerateIndexNotFoundError(db_num, name);
+  if (existing_entry.ok()) {
+    return existing_entry.value();
   }
-  return existing_entry.value();
+  if (const auto *target = FindLiveAliasInternal(db_num, name)) {
+    return LookupInternal(db_num, target->index_name);
+  }
+  return GenerateIndexNotFoundError(db_num, name);
 }
 
 absl::StatusOr<std::shared_ptr<IndexSchema>>
@@ -424,6 +492,7 @@ SchemaManager::RemoveIndexSchemaInternal(int db_num, absl::string_view name) {
   if (db_to_index_schemas_[db_num].empty()) {
     db_to_index_schemas_.erase(db_num);
   }
+  EraseAliasesForIndex(db_num, name);
   // Mark the index schema as lame duck. Otherwise, if there is a large
   // backlog of mutations, they can keep the index schema alive and cause
   // unnecessary CPU and memory usage.
@@ -497,6 +566,30 @@ absl::Status VerifySavedPrefix(
                         : VerifyPrefixHashTag(prefix, index_hash_tag);
 }
 
+// An alias of an index with a {hashtag} in its name must carry the same
+// hashtag, so that cluster slot routing is consistent.
+absl::Status VerifyAliasHashTag(absl::string_view alias,
+                                absl::string_view index_name) {
+  auto index_tag = vmsdk::ParseHashTag(index_name);
+  if (index_tag.has_value()) {
+    auto alias_tag = vmsdk::ParseHashTag(alias);
+    if (!alias_tag.has_value() || *alias_tag != *index_tag) {
+      return absl::InvalidArgumentError(
+          "Alias hashtag does not match index hashtag");
+    }
+  }
+  return absl::OkStatus();
+}
+
+// An alias saved with its index, as FT.ALIASADD and FT.ALIASUPDATE accept it.
+absl::Status VerifySavedAlias(absl::string_view alias,
+                              absl::string_view index_name) {
+  if (alias.empty()) {
+    return absl::InvalidArgumentError("Alias name cannot be empty");
+  }
+  return VerifyAliasHashTag(alias, index_name);
+}
+
 absl::Status ValidateVectorIndex(const data_model::Attribute &attribute) {
   VMSDK_RETURN_IF_ERROR(indexes::VectorBase::ValidateProto(attribute));
   const auto &vector = attribute.index().vector_index();
@@ -559,6 +652,10 @@ absl::Status SchemaManager::ValidateIndexSchema(
                           options::GetEffectiveMaxAttributes());
   PROTOBUF_VALIDATE_FIELD(ValidateUnique, schema, attributes,
                           &data_model::Attribute::alias, "alias");
+  PROTOBUF_VALIDATE_FIELD(ValidateUnique, schema, aliases, std::identity(),
+                          "alias");
+  PROTOBUF_VALIDATE_FIELD(ValidateEach, schema, aliases, VerifySavedAlias,
+                          schema.name());
   for (const auto &attribute : schema.attributes()) {
     // Name lengths are checked the same way for every index type.
     PROTOBUF_VALIDATE_FIELD(ValidateWith, attribute, identifier,
@@ -598,6 +695,49 @@ absl::Status SchemaManager::ValidateMetadata(
   return ValidateIndexSchema(schema);
 }
 
+absl::Status SchemaManager::ValidateAliasMetadata(
+    absl::string_view encoded_id, const google::protobuf::Any &metadata) {
+  data_model::AliasEntry entry;
+  if (!metadata.UnpackTo(&entry)) {
+    return Invalid({entry, ""}, "unable to unpack");
+  }
+  if (entry.index_name().empty()) {
+    return Invalid({entry, "index_name"}, "empty");
+  }
+  if (options::GetSkipIndexSchemaValidation().GetValue()) {
+    VMSDK_LOG(WARNING, nullptr)
+        << "Alias validation bypassed by skip-index-schema-validation";
+    return absl::OkStatus();
+  }
+  PROTOBUF_VALIDATE_FIELD(ValidateWith, entry, index_name, VerifyNameLength,
+                          "An index name");
+  // The alias is named by the entry id.
+  const auto alias = coordinator::ObjName::Decode(encoded_id).GetName();
+  PROTOBUF_VALIDATE_FIELD(ValidateWith, entry, index_name,
+                          [&alias](absl::string_view index_name) {
+                            return VerifyAliasHashTag(alias, index_name);
+                          });
+  return absl::OkStatus();
+}
+
+// Hashes only the alias's content: the entry's version is not part of it.
+absl::StatusOr<uint64_t> SchemaManager::ComputeAliasFingerprint(
+    const google::protobuf::Any &metadata) {
+  data_model::AliasEntry entry;
+  if (!metadata.UnpackTo(&entry)) {
+    return absl::InternalError("Unable to unpack alias entry for fingerprint");
+  }
+  std::string serialized;
+  if (!entry.SerializeToString(&serialized)) {
+    return absl::InternalError("Unable to serialize alias entry");
+  }
+  uint64_t fingerprint;
+  highwayhash::HHStateT<HH_TARGET> state(kHashKey);
+  highwayhash::HighwayHashT(&state, serialized.data(), serialized.size(),
+                            &fingerprint);
+  return fingerprint;
+}
+
 absl::StatusOr<uint64_t> SchemaManager::ComputeFingerprint(
     const google::protobuf::Any &metadata) {
   auto unpacked = std::make_unique<data_model::IndexSchema>();
@@ -613,6 +753,7 @@ absl::StatusOr<uint64_t> SchemaManager::ComputeFingerprint(
   // the module is deployed fleet wide. When different versions are
   // deployed, metadata with the latest encoding version is guaranteed to be
   // prioritized by the metadata manager
+
   std::string serialized_entry;
   if (!unpacked->SerializeToString(&serialized_entry)) {
     return absl::InternalError(
@@ -624,6 +765,116 @@ absl::StatusOr<uint64_t> SchemaManager::ComputeFingerprint(
   highwayhash::HighwayHashT(&state, serialized_entry.data(),
                             serialized_entry.size(), &entry_fingerprint);
   return entry_fingerprint;
+}
+
+// Without the coordinator an alias lives and dies with its index, so the
+// index's aliases go when it does. With the coordinator they die by version
+// (IsAliasLiveInternal) and stay until deleted or reused.
+void SchemaManager::EraseAliasesForIndex(uint32_t db_num,
+                                         absl::string_view index_name) {
+  if (coordinator_enabled_) {
+    return;
+  }
+  auto db_alias_it = db_to_aliases_.find(db_num);
+  if (db_alias_it == db_to_aliases_.end()) {
+    return;
+  }
+  absl::erase_if(db_alias_it->second, [&](const auto &entry) {
+    return entry.second.index_name == index_name;
+  });
+  if (db_alias_it->second.empty()) {
+    db_to_aliases_.erase(db_alias_it);
+  }
+}
+
+bool SchemaManager::IsAliasLiveInternal(uint32_t db_num,
+                                        const AliasTarget &target) const {
+  auto schema = LookupInternal(db_num, target.index_name);
+  if (!schema.ok()) {
+    return false;
+  }
+  return !coordinator_enabled_ ||
+         ((*schema)->IsVersionStamped() &&
+          (*schema)->GetVersion() == target.index_version &&
+          (*schema)->GetFingerprint() == target.index_fingerprint);
+}
+
+const AliasTarget *SchemaManager::FindLiveAliasInternal(
+    uint32_t db_num, absl::string_view alias) const {
+  auto db_alias_it = db_to_aliases_.find(db_num);
+  if (db_alias_it == db_to_aliases_.end()) {
+    return nullptr;
+  }
+  auto alias_it = db_alias_it->second.find(alias);
+  if (alias_it == db_alias_it->second.end() ||
+      !IsAliasLiveInternal(db_num, alias_it->second)) {
+    return nullptr;
+  }
+  return &alias_it->second;
+}
+
+std::vector<std::string> SchemaManager::GetAliasesForIndexInternal(
+    uint32_t db_num, absl::string_view index_name) const {
+  std::vector<std::string> aliases;
+  auto db_alias_it = db_to_aliases_.find(db_num);
+  if (db_alias_it == db_to_aliases_.end()) {
+    return aliases;
+  }
+  for (const auto &[alias, target] : db_alias_it->second) {
+    if (target.index_name == index_name &&
+        IsAliasLiveInternal(db_num, target)) {
+      aliases.push_back(alias);
+    }
+  }
+  std::sort(aliases.begin(), aliases.end());
+  return aliases;
+}
+
+std::vector<std::string> SchemaManager::StoredAliasesInternal(
+    uint32_t db_num, absl::string_view index_name) const {
+  return coordinator_enabled_ ? std::vector<std::string>()
+                              : GetAliasesForIndexInternal(db_num, index_name);
+}
+
+absl::Status SchemaManager::OnAliasMetadataCallback(
+    const coordinator::ObjName &obj_name, const google::protobuf::Any *metadata,
+    [[maybe_unused]] uint64_t fingerprint, [[maybe_unused]] uint32_t version) {
+  vmsdk::VerifyMainThread();
+  data_model::AliasEntry entry;
+  if (metadata != nullptr && !metadata->UnpackTo(&entry)) {
+    return absl::InternalError(
+        absl::StrCat("Unable to unpack metadata for alias ", obj_name));
+  }
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  if (metadata == nullptr) {
+    auto db_alias_it = db_to_aliases_.find(obj_name.GetDbNum());
+    if (db_alias_it != db_to_aliases_.end()) {
+      db_alias_it->second.erase(obj_name.GetName());
+      if (db_alias_it->second.empty()) {
+        db_to_aliases_.erase(db_alias_it);
+      }
+    }
+    return absl::OkStatus();
+  }
+  db_to_aliases_[obj_name.GetDbNum()][obj_name.GetName()] = {
+      entry.index_name(), entry.index_version(), entry.index_fingerprint()};
+  return absl::OkStatus();
+}
+
+void SchemaManager::RebuildAliasesFromMetadata(
+    const coordinator::GlobalMetadataEntryMap &entries) {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  db_to_aliases_.clear();
+  for (const auto &[id, entry] : entries.entries()) {
+    data_model::AliasEntry alias_entry;
+    if (!entry.has_content() || !entry.content().UnpackTo(&alias_entry)) {
+      continue;
+    }
+    auto obj_name = coordinator::ObjName::Decode(id);
+    db_to_aliases_[obj_name.GetDbNum()][obj_name.GetName()] = {
+        alias_entry.index_name(), alias_entry.index_version(),
+        alias_entry.index_fingerprint()};
+  }
 }
 
 absl::Status SchemaManager::OnMetadataCallback(
@@ -644,17 +895,11 @@ absl::Status SchemaManager::OnMetadataCallback(
       result = absl::InternalError(absl::StrCat(
           "Unable to unpack metadata for index schema ", obj_name));
     } else {
-      auto create_status =
-          CreateIndexSchemaInternal(detached_ctx_.get(), *proposed_schema);
-      if (!create_status.ok()) {
-        result = create_status;
-      } else {
-        auto created_schema =
-            LookupInternal(obj_name.GetDbNum(), obj_name.GetName()).value();
-        CHECK(created_schema != nullptr);
-        created_schema->SetFingerprint(fingerprint);
-        created_schema->SetVersion(version);
-      }
+      coordinator::IndexFingerprintVersion stamp;
+      stamp.set_fingerprint(fingerprint);
+      stamp.set_version(version);
+      result = CreateIndexSchemaInternal(detached_ctx_.get(), *proposed_schema,
+                                         &stamp);
     }
   }
   if (old_schema.ok()) {
@@ -819,11 +1064,55 @@ void SchemaManager::FlushDBIndexSchemas(ValkeyModuleCtx *ctx, int db_num,
         VMSDK_LOG(NOTICE, ctx) << "Recreating index schema on " << flush_cmd
                                << " of DB " << db_num;
       });
-      auto to_add = old_schema.value()->ToProto();
       VMSDK_LOG(DEBUG, ctx)
           << "Recreating index schema " << vmsdk::config::RedactIfNeeded(name)
           << " on " << flush_cmd << " of DB " << db_num;
-      auto add_status = CreateIndexSchemaInternal(ctx, *to_add);
+      // Fetch the authoritative stored proto from MetadataManager.
+      auto stored_proto_or =
+          coordinator::MetadataManager::Instance().GetEntryContent(
+              kSchemaManagerMetadataTypeName,
+              coordinator::ObjName(db_num, name));
+      if (!stored_proto_or.ok()) {
+        if (absl::IsNotFound(stored_proto_or.status())) {
+          // Entry absent: fall back to ToProto(), keeping the old
+          // schema's stamp so its aliases stay as live as they were.
+          auto to_add = old_schema.value()->ToProto();
+          coordinator::IndexFingerprintVersion old_ifv;
+          old_ifv.set_fingerprint(old_schema.value()->GetFingerprint());
+          old_ifv.set_version(old_schema.value()->GetVersion());
+          auto add_status = CreateIndexSchemaInternal(
+              ctx, *to_add,
+              old_schema.value()->IsVersionStamped() ? &old_ifv : nullptr);
+          if (!add_status.ok()) {
+            VMSDK_LOG(WARNING, ctx)
+                << "Unable to recreate index schema "
+                << vmsdk::config::RedactIfNeeded(name) << " on " << flush_cmd
+                << " of DB " << db_num;
+          }
+        } else {
+          VMSDK_LOG(WARNING, ctx) << "MetadataManager lookup failed for "
+                                  << vmsdk::config::RedactIfNeeded(name)
+                                  << " on " << flush_cmd << " of DB " << db_num
+                                  << ": " << stored_proto_or.status().message();
+        }
+        continue;
+      }
+      data_model::IndexSchema stored_schema;
+      if (!stored_proto_or.value().UnpackTo(&stored_schema)) {
+        VMSDK_LOG(WARNING, ctx) << "Unable to unpack stored proto for "
+                                << vmsdk::config::RedactIfNeeded(name) << " on "
+                                << flush_cmd << " of DB " << db_num;
+        continue;
+      }
+      // The recreated schema stands for the same metadata entry. Without its
+      // fingerprint and version it would read as unstamped and every alias
+      // made against it would die.
+      auto entry_ifv =
+          coordinator::MetadataManager::Instance().GetEntryFingerprintVersion(
+              kSchemaManagerMetadataTypeName,
+              coordinator::ObjName(db_num, name));
+      auto add_status = CreateIndexSchemaInternal(
+          ctx, stored_schema, entry_ifv.ok() ? &*entry_ifv : nullptr);
       if (!add_status.ok()) {
         VMSDK_LOG(WARNING, ctx) << "Unable to recreate index schema "
                                 << vmsdk::config::RedactIfNeeded(name) << " on "
@@ -859,6 +1148,12 @@ void SchemaManager::OnSwapDB(ValkeyModuleSwapDbInfo *swap_db_info) {
     CursorTable::Instance().SwapDb(swap_db_info->dbnum_first,
                                    swap_db_info->dbnum_second);
   }
+  // Aliases follow their indexes.
+  db_to_aliases_.insert({static_cast<uint32_t>(swap_db_info->dbnum_first), {}});
+  db_to_aliases_.insert(
+      {static_cast<uint32_t>(swap_db_info->dbnum_second), {}});
+  std::swap(db_to_aliases_[swap_db_info->dbnum_first],
+            db_to_aliases_[swap_db_info->dbnum_second]);
   for (auto &schema : db_to_index_schemas_[swap_db_info->dbnum_first]) {
     schema.second->OnSwapDB(swap_db_info);
   }
@@ -893,6 +1188,7 @@ void SchemaManager::DiscardStagedIndexes() {
   staged_db_to_index_schemas_ = absl::flat_hash_map<
       uint32_t,
       absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
+  staged_db_to_aliases_ = absl::flat_hash_map<uint32_t, AliasMap>();
 }
 
 void SchemaManager::OnLoadingFailed(ValkeyModuleCtx *ctx) {
@@ -940,6 +1236,10 @@ void SchemaManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
         uint32_t,
         absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
     staging_indices_due_to_repl_load_ = false;
+
+    // With the coordinator, RebuildAliasesFromMetadata refills them later.
+    db_to_aliases_ = staged_db_to_aliases_.Get();
+    staged_db_to_aliases_ = absl::flat_hash_map<uint32_t, AliasMap>();
   }
 
   for (const auto &[db_num, inner_map] : db_to_index_schemas_) {
@@ -980,7 +1280,8 @@ absl::Status SchemaManager::SaveIndexes(ValkeyModuleCtx *ctx, SafeRDB *rdb,
                    "Saving aux metadata for SchemaManager to aux RDB");
   for (const auto &[db_num, inner_map] : db_to_index_schemas_) {
     for (const auto &[name, schema] : inner_map) {
-      VMSDK_RETURN_IF_ERROR(schema->RDBSave(rdb));
+      VMSDK_RETURN_IF_ERROR(
+          schema->RDBSave(rdb, StoredAliasesInternal(db_num, name)));
     }
   }
   return absl::OkStatus();
@@ -1014,7 +1315,8 @@ absl::Status SchemaManager::LoadIndex(
         "Unexpected RDB section type passed to SchemaManager");
   }
 
-  // Load the index schema into memory
+  // Load the index schema into memory. IndexSchema keeps no aliases, so take
+  // them off the proto before it is consumed.
   auto index_schema_pb = std::unique_ptr<data_model::IndexSchema>(
       section->release_index_schema_contents());
   // For the messages below: the schema is moved into LoadFromRDB.
@@ -1024,6 +1326,20 @@ absl::Status SchemaManager::LoadIndex(
                    " in DB ", index_schema_pb->db_num(), " from RDB!");
   VMSDK_RETURN_IF_ERROR(ValidateIndexSchema(*index_schema_pb))
       << failed_to_load;
+  std::vector<std::string> loaded_aliases(index_schema_pb->aliases().begin(),
+                                          index_schema_pb->aliases().end());
+  if (coordinator_enabled_ && !loaded_aliases.empty()) {
+    // Aliases are vs_alias metadata entries here. The index section of a
+    // standalone RDB has no entries to move them into.
+    for (const auto &alias : loaded_aliases) {
+      VMSDK_LOG(WARNING, ctx)
+          << "Ignoring alias " << vmsdk::config::RedactIfNeeded(alias)
+          << " of index "
+          << vmsdk::config::RedactIfNeeded(index_schema_pb->name())
+          << " from an RDB written without the coordinator";
+    }
+    loaded_aliases.clear();
+  }
   VMSDK_ASSIGN_OR_RETURN(auto index_schema,
                          IndexSchema::LoadFromRDB(ctx, mutations_thread_pool_,
                                                   std::move(index_schema_pb),
@@ -1040,6 +1356,10 @@ absl::Status SchemaManager::LoadIndex(
                            << vmsdk::config::RedactIfNeeded(name) << " (in db "
                            << db_num << ")";
     staged_db_to_index_schemas_.Get()[db_num][name] = std::move(index_schema);
+    // Stage aliases too; swapped into db_to_aliases_ on loading ended.
+    for (const auto &alias : loaded_aliases) {
+      staged_db_to_aliases_.Get()[db_num][alias] = {name, 0};
+    }
 
     // Increment completed index counter for restore progress tracking
     Metrics::GetStats().rdb_restore_completed_indexes++;
@@ -1068,6 +1388,10 @@ absl::Status SchemaManager::LoadIndex(
   }
 
   db_to_index_schemas_[db_num][name] = std::move(index_schema);
+
+  for (const auto &alias : loaded_aliases) {
+    db_to_aliases_[db_num][alias] = {name, 0};
+  }
 
   // Increment completed index counter for restore progress tracking
   Metrics::GetStats().rdb_restore_completed_indexes++;
@@ -1172,7 +1496,7 @@ absl::StatusOr<vmsdk::ValkeyVersion> SchemaManager::GetMinVersion() const {
   for (const auto &[db_num, schema_map] : db_to_index_schemas_) {
     for (const auto &[name, schema] : schema_map) {
       auto any_proto = std::make_unique<google::protobuf::Any>();
-      auto proto = schema->ToProto();
+      auto proto = schema->ToProto(StoredAliasesInternal(db_num, name));
       any_proto->PackFrom(*proto);
 
       VMSDK_ASSIGN_OR_RETURN(auto this_version,
@@ -1192,7 +1516,8 @@ absl::Status SchemaManager::ShowIndexSchemas(ValkeyModuleCtx *ctx,
     ValkeyModule_ReplyWithLongLong(ctx, db_num);
     ValkeyModule_ReplyWithArray(ctx, inner_map.size());
     for (const auto &[name, schema] : inner_map) {
-      auto proto = schema->ToProto()->DebugString();
+      auto proto =
+          schema->ToProto(StoredAliasesInternal(db_num, name))->DebugString();
       VMSDK_LOG(DEBUG, ctx) << "Index Schema in DB " << db_num << ": "
                             << vmsdk::config::RedactIfNeeded(name) << " "
                             << vmsdk::config::RedactIfNeeded(proto);
@@ -1266,5 +1591,203 @@ static vmsdk::info_field::Integer total_active_write_threads(
       }
       return (unsigned long)0;
     }));
+
+absl::Status SchemaManager::CheckAddAlias(uint32_t db_num,
+                                          absl::string_view alias,
+                                          absl::string_view index_name) const {
+  VMSDK_RETURN_IF_ERROR(VerifyAliasHashTag(alias, index_name));
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  auto target = LookupInternal(db_num, index_name);
+  // A real index shadowing an alias of the same name is a valid target.
+  if (!target.ok() && FindLiveAliasInternal(db_num, index_name) != nullptr) {
+    return absl::InvalidArgumentError("Unknown index name or name is an alias");
+  }
+  if (FindLiveAliasInternal(db_num, alias) != nullptr) {
+    return absl::AlreadyExistsError("Alias already exists");
+  }
+  if (!target.ok()) {
+    return GenerateIndexNotFoundError(db_num, index_name);
+  }
+  if (coordinator_enabled_ && !(*target)->IsVersionStamped()) {
+    return absl::InternalError("Index version not yet known");
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<AliasWrite> SchemaManager::CheckUpdateAlias(
+    uint32_t db_num, absl::string_view alias,
+    absl::string_view index_name) const {
+  VMSDK_RETURN_IF_ERROR(VerifyAliasHashTag(alias, index_name));
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  auto target = LookupInternal(db_num, index_name);
+  if (!target.ok()) {
+    if (FindLiveAliasInternal(db_num, index_name) != nullptr) {
+      return absl::InvalidArgumentError(
+          "Unknown index name or name is an alias");
+    }
+    return GenerateIndexNotFoundError(db_num, index_name);
+  }
+  if (coordinator_enabled_ && !(*target)->IsVersionStamped()) {
+    return absl::InternalError("Index version not yet known");
+  }
+  const AliasTarget *current = FindLiveAliasInternal(db_num, alias);
+  if (current != nullptr && current->index_name == index_name &&
+      (!coordinator_enabled_ ||
+       (current->index_version == (*target)->GetVersion() &&
+        current->index_fingerprint == (*target)->GetFingerprint()))) {
+    return AliasWrite::kNoop;
+  }
+  return AliasWrite::kWrite;
+}
+
+absl::Status SchemaManager::WriteAlias(uint32_t db_num, absl::string_view alias,
+                                       absl::string_view index_name) {
+  data_model::AliasEntry entry;
+  {
+    absl::MutexLock lock(&db_to_index_schemas_mutex_);
+    auto target = LookupInternal(db_num, index_name);
+    if (!target.ok()) {
+      return GenerateIndexNotFoundError(db_num, index_name);
+    }
+    if (!coordinator_enabled_) {
+      db_to_aliases_[db_num][alias] = {std::string(index_name), 0};
+      return absl::OkStatus();
+    }
+    if (!(*target)->IsVersionStamped()) {
+      return absl::InternalError("Index version not yet known");
+    }
+    entry.set_index_name(std::string(index_name));
+    entry.set_index_version((*target)->GetVersion());
+    entry.set_index_fingerprint((*target)->GetFingerprint());
+  }
+  // The lock is released before calling MetadataManager, which calls back into
+  // OnAliasMetadataCallback.
+  VMSDK_RETURN_IF_ERROR(MaybeForceMetadataWriteFailure());
+  auto any_proto = std::make_unique<google::protobuf::Any>();
+  any_proto->PackFrom(entry);
+  return coordinator::MetadataManager::Instance()
+      .CreateEntry(kAliasMetadataTypeName, coordinator::ObjName(db_num, alias),
+                   std::move(any_proto))
+      .status();
+}
+
+absl::Status SchemaManager::AddAlias(uint32_t db_num, absl::string_view alias,
+                                     absl::string_view index_name) {
+  VMSDK_RETURN_IF_ERROR(CheckAddAlias(db_num, alias, index_name));
+  return WriteAlias(db_num, alias, index_name);
+}
+
+absl::Status SchemaManager::UpdateAlias(uint32_t db_num,
+                                        absl::string_view alias,
+                                        absl::string_view index_name) {
+  VMSDK_ASSIGN_OR_RETURN(auto action,
+                         CheckUpdateAlias(db_num, alias, index_name));
+  if (action == AliasWrite::kNoop) {
+    return absl::OkStatus();
+  }
+  return WriteAlias(db_num, alias, index_name);
+}
+
+absl::Status SchemaManager::RemoveAlias(uint32_t db_num,
+                                        absl::string_view alias) {
+  {
+    absl::MutexLock lock(&db_to_index_schemas_mutex_);
+    auto db_alias_it = db_to_aliases_.find(db_num);
+    if (db_alias_it == db_to_aliases_.end() ||
+        !db_alias_it->second.contains(alias)) {
+      return absl::NotFoundError("Alias does not exist");
+    }
+    if (!coordinator_enabled_) {
+      db_alias_it->second.erase(alias);
+      if (db_alias_it->second.empty()) {
+        db_to_aliases_.erase(db_alias_it);
+      }
+      return absl::OkStatus();
+    }
+  }
+  VMSDK_RETURN_IF_ERROR(MaybeForceMetadataWriteFailure());
+  auto status = coordinator::MetadataManager::Instance().DeleteEntry(
+      kAliasMetadataTypeName, coordinator::ObjName(db_num, alias));
+  if (absl::IsNotFound(status)) {
+    return absl::NotFoundError("Alias does not exist");
+  }
+  return status;
+}
+
+std::vector<std::pair<std::string, std::string>> SchemaManager::GetAllAliases(
+    uint32_t db_num) const {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  std::vector<std::pair<std::string, std::string>> result;
+  auto it = db_to_aliases_.find(db_num);
+  if (it == db_to_aliases_.end()) {
+    return result;
+  }
+  for (const auto &[alias, target] : it->second) {
+    if (IsAliasLiveInternal(db_num, target)) {
+      result.emplace_back(alias, target.index_name);
+    }
+  }
+  std::sort(result.begin(), result.end());
+  return result;
+}
+
+std::optional<std::string> SchemaManager::GetAliasOwner(
+    uint32_t db_num, absl::string_view alias) const {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  const AliasTarget *target = FindLiveAliasInternal(db_num, alias);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return target->index_name;
+}
+
+std::optional<std::string> SchemaManager::GetAliasIndexName(
+    uint32_t db_num, absl::string_view alias) const {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  auto db_it = db_to_aliases_.find(db_num);
+  if (db_it == db_to_aliases_.end()) {
+    return std::nullopt;
+  }
+  auto it = db_it->second.find(alias);
+  if (it == db_it->second.end()) {
+    return std::nullopt;
+  }
+  return it->second.index_name;
+}
+
+AliasAclView SchemaManager::GetAliasAclView(
+    uint32_t db_num, absl::string_view alias,
+    absl::string_view index_name) const {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  AliasAclView view;
+  if (const AliasTarget *owner = FindLiveAliasInternal(db_num, alias)) {
+    view.owner = *owner;
+  }
+  if (auto target = LookupInternal(db_num, index_name); target.ok()) {
+    view.target_version = (*target)->GetVersion();
+    view.target_fingerprint = (*target)->GetFingerprint();
+  }
+  if (auto db_it = db_to_aliases_.find(db_num); db_it != db_to_aliases_.end()) {
+    if (auto it = db_it->second.find(alias);
+        it != db_it->second.end() &&
+        LookupInternal(db_num, it->second.index_name).ok()) {
+      view.stored_target = it->second.index_name;
+    }
+  }
+  return view;
+}
+
+std::vector<std::string> SchemaManager::GetAliasesForIndex(
+    uint32_t db_num, absl::string_view index_name) const {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  std::vector<std::string> aliases;
+  // An alias shadowed by a real index of its name resolves to that index.
+  for (auto &alias : GetAliasesForIndexInternal(db_num, index_name)) {
+    if (!LookupInternal(db_num, alias).ok()) {
+      aliases.push_back(std::move(alias));
+    }
+  }
+  return aliases;
+}
 
 }  // namespace valkey_search

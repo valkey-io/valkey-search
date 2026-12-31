@@ -127,6 +127,31 @@ class TestSearchCursor(ValkeySearchTestCaseBase):
         with pytest.raises(ResponseError, match="Cursor not found"):
             client.execute_command("FT.CURSOR", "READ", "idx", cursor)
 
+    def test_alias_changes(self):
+        client = self._client()
+        create_index(client, "other")
+
+        def open_via_alias():
+            _, _, cursor = client.execute_command(
+                "FT.SEARCH", "a", QUERY, "NOCONTENT", "WITHCURSOR", "COUNT", "1")
+            return cursor
+
+        # A cursor opened through an alias belongs to the index, so moving or
+        # deleting the alias does not discard it.
+        client.execute_command("FT.ALIASADD", "a", "idx")
+        moved, deleted = open_via_alias(), open_via_alias()
+        client.execute_command("FT.ALIASUPDATE", "a", "other")
+        batch, _ = client.execute_command("FT.CURSOR", "READ", "idx", moved, "COUNT", "1")
+        assert batch[0] == 1
+        client.execute_command("FT.ALIASDEL", "a")
+        batch, _ = client.execute_command("FT.CURSOR", "READ", "idx", deleted, "COUNT", "1")
+        assert batch[0] == 1
+
+        client.execute_command("FT.ALIASADD", "a", "idx")
+        open_via_alias()
+        client.execute_command("FT.DROPINDEX", "a")
+        assert num_cursors(client) == 0
+
 
 class TestAggregateCursor(ValkeySearchTestCaseBase):
     def _client(self) -> Valkey:

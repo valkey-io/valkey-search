@@ -54,8 +54,21 @@ message IndexSchema {
   optional string score_field = 14;
   optional string filter = 15;
   optional uint32 query_timeout_ms = 16;
+  // Aliases of this index. Only written without the coordinator (standalone
+  // and cluster-without-coordinator); with it every alias is a vs_alias
+  // metadata entry. Field 17 held per-alias epochs and was never released.
+  reserved 17;
+  repeated string aliases = 18;
 }
 
+// Metadata type "vs_alias": one entry per alias, keyed by the alias name. The
+// alias is live only while the index entry it was made against exists at
+// index_version with index_fingerprint.
+message AliasEntry {
+  string index_name = 1;
+  uint32 index_version = 2;
+  uint64 index_fingerprint = 3;
+}
 
 message TextIndex {
   bool with_suffix_trie = 1;

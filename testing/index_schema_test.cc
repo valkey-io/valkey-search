@@ -1336,7 +1336,7 @@ TEST_F(IndexSchemaRDBTest, LoadFailsWhenFilterDoesNotCompile) {
                             &fake_ctx_, "filter_idx", key_prefixes,
                             std::make_unique<HashAttributeDataType>(), nullptr)
                             .value();
-    VMSDK_EXPECT_OK(index_schema->RDBSave(rdb));
+    VMSDK_EXPECT_OK(index_schema->RDBSave(rdb, {}));
   }
 
   ValkeyModuleCtx parent_ctx;
@@ -1381,7 +1381,7 @@ TEST_F(IndexSchemaRDBTest, LoadRejectsSavedAttributeThatDiffersFromSchema) {
             "flat_identifier",
             data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0)
             .value()));
-    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb));
+    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb, {}));
   };
   // Save everything before the expectation below, which the saves would miss.
   constexpr int kLoads = 5;
@@ -1542,7 +1542,7 @@ TEST_F(IndexSchemaRDBTest, SaveAndLoad) ABSL_NO_THREAD_SAFETY_ANALYSIS {
     VMSDK_EXPECT_OK(
         index_schema->AddIndex("tag_attribute", "tag_identifier", tag_index));
 
-    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream));
+    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream, {}));
   }
 
   // Load the saved index schema and validate
@@ -1682,7 +1682,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
                                              interned_key, std::move(data));
     }
 
-    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream));
+    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream, {}));
   }
 
   // Load the saved index schema and validate with vector sharing active
@@ -1846,7 +1846,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
       EXPECT_EQ(result.value(), indexes::RecordResult::kAdded);
     }
 
-    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream));
+    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream, {}));
   }
 
   // Load the saved index schema and validate text index restoration
@@ -2821,7 +2821,7 @@ TEST_F(IndexSchemaRDBTest, DrainMutationQueueOnSaveEnabled) {
   std::thread rdb_saver_thread(
       [index_schema, &rdb_stream, &rdb_save_started, &rdb_save_completed]() {
         rdb_save_started.store(true);
-        auto save_result = index_schema->RDBSave(&rdb_stream);
+        auto save_result = index_schema->RDBSave(&rdb_stream, {});
         rdb_save_completed.store(save_result.ok());
       });
 
@@ -2893,7 +2893,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
                                              interned_key, std::move(data));
     }
     EXPECT_EQ(hnsw_index->GetTrackedKeyCount(), num_vectors);
-    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream_step1));
+    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream_step1, {}));
     LOG(INFO) << "✓ Step 1 completed - saved " << num_vectors
               << " vectors to RDB";
   }
@@ -3119,7 +3119,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
     }
 
     EXPECT_EQ(hnsw_index->GetTrackedKeyCount(), num_vectors);
-    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream_step4));
+    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream_step4, {}));
     LOG(INFO) << "✓ Step 4 completed - saved mixed index with " << num_vectors
               << " records";
   }
@@ -3393,7 +3393,7 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
     EXPECT_EQ(hnsw_index2->GetTrackedKeyCount(), additional_index_vectors);
     EXPECT_EQ(flat_index->GetTrackedKeyCount(), additional_index_vectors);
 
-    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream_multi));
+    VMSDK_EXPECT_OK(index_schema->RDBSave(&rdb_stream_multi, {}));
     LOG(INFO) << "✓ Steps 6-7 completed - saved 3 indexes with "
               << additional_index_vectors << " vectors each";
   }
@@ -4010,6 +4010,25 @@ TEST_F(IndexSchemaTest, IsInDBMatchesDbNum) {
   EXPECT_FALSE(index_schema->IsInDB(1));
 }
 
+// Version 0 is a real metadata version, so a schema that was never stamped
+// must be told apart from one stamped with 0.
+TEST_F(IndexSchemaTest, VersionStampedOnlyAfterSetVersion) {
+  auto index_schema = CreateIndexSchema("stamped").value();
+  EXPECT_FALSE(index_schema->IsVersionStamped());
+  EXPECT_EQ(index_schema->GetVersion(), 0);
+
+  index_schema->SetFingerprint(7);
+  EXPECT_FALSE(index_schema->IsVersionStamped());
+
+  index_schema->SetVersion(0);
+  EXPECT_TRUE(index_schema->IsVersionStamped());
+  EXPECT_EQ(index_schema->GetVersion(), 0);
+
+  index_schema->SetVersion(5);
+  EXPECT_TRUE(index_schema->IsVersionStamped());
+  EXPECT_EQ(index_schema->GetVersion(), 5);
+}
+
 // GetMinVersion must move an index schema to the 1.3 floor if and ONLY IF it
 // uses one of the new low-precision vector storage types. Nothing else about a
 // schema may push it to 1.3, or older modules would needlessly refuse to load
@@ -4077,8 +4096,7 @@ TEST(IndexSchemaMinVersionTest, DbNumDoesNotRequire13) {
   EXPECT_EQ(MinVersionOf(schema), kRelease11);
 }
 
-// Low precision wins over every other contributor, since 1.3 is the highest
-// floor any of them can demand.
+// Low precision wins over the lower contributors: db_num and a text index.
 TEST(IndexSchemaMinVersionTest, LowPrecisionDominatesOtherContributors) {
   auto schema = MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_BFLOAT16);
   schema.set_db_num(3);
@@ -4087,6 +4105,30 @@ TEST(IndexSchemaMinVersionTest, LowPrecisionDominatesOtherContributors) {
   attr->set_identifier("t");
   attr->mutable_index()->mutable_text_index();
   EXPECT_EQ(MinVersionOf(schema), kRelease13);
+}
+
+// An index with an alias requires 1.4.0, over every lower contributor: an
+// older module does not know the aliases field and would drop it on load.
+TEST(IndexSchemaMinVersionTest, AliasDominatesFilterAndLowPrecision) {
+  data_model::IndexSchema with_text;
+  with_text.set_name("idx");
+  auto *attr = with_text.add_attributes();
+  attr->set_alias("t");
+  attr->set_identifier("t");
+  attr->mutable_index()->mutable_text_index();
+  with_text.add_aliases("idx_alias");
+  EXPECT_EQ(MinVersionOf(with_text), kRelease14);
+
+  auto with_filter =
+      MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_FLOAT32);
+  with_filter.set_filter("@x > 1");
+  with_filter.add_aliases("idx_alias");
+  EXPECT_EQ(MinVersionOf(with_filter), kRelease14);
+
+  auto with_float16 =
+      MakeSchemaWithVectorType(data_model::VECTOR_DATA_TYPE_FLOAT16);
+  with_float16.add_aliases("idx_alias");
+  EXPECT_EQ(MinVersionOf(with_float16), kRelease14);
 }
 
 }  // namespace

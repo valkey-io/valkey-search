@@ -7,7 +7,7 @@ FT.INFO <index-name>
   [CONSISTENT | INCONSISTENT]
 ```
 
-- `<index-name>` (required): The name of the index to return information about.
+- `<index-name>` (required): The name of the index to return information about, or an alias of it. Called with an alias, the reply describes the index the alias resolves to.
 
 - `LOCAL` (optional): Only the executing (local) node provides index information. This is the default.
 - `PRIMARY` (optional): The primary nodes of every shard in the cluster are queried to generate index information. This is only valid when cluster mode is enabled.
@@ -28,6 +28,7 @@ The LOCAL response contains both the definition of the index as well as the stat
 An array of key value pairs.
 
 - `index_name` (string) The index name
+- `aliases` (array of strings) The aliases of the index, sorted; empty if none.
 - `index_definition` (an array of key/value pairs)
   - `key_type` (string) `HASH` or `JSON`
   - `prefixes` (array of strings) The declared prefixes for this index

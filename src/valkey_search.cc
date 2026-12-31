@@ -511,6 +511,18 @@ static vmsdk::info_field::Integer metadata_validation_failures_cnt(
       return Metrics::GetStats().metadata_validation_failures_cnt;
     }));
 
+static vmsdk::info_field::Integer metadata_old_peer_warnings_cnt(
+    "coordinator", "metadata_old_peer_warnings_cnt",
+    vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
+      return Metrics::GetStats().metadata_old_peer_warnings_cnt;
+    }));
+
+static vmsdk::info_field::Integer metadata_old_peer_pulls_cnt(
+    "coordinator", "metadata_old_peer_pulls_cnt",
+    vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {
+      return Metrics::GetStats().metadata_old_peer_pulls_cnt;
+    }));
+
 static vmsdk::info_field::Integer process_internal_update_callback_failures_cnt(
     "coordinator", "process_internal_update_callback_failures_cnt",
     vmsdk::info_field::IntegerBuilder().Dev().Computed([]() -> long long {

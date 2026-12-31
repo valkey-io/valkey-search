@@ -2939,8 +2939,9 @@ class TestFullTextCluster(ValkeySearchClusterTestCaseDebugMode):
         both send a mask that covers some of the text fields."""
         primaries = self.get_all_primary_clients()
         cluster = self.new_cluster_client()
-        # Turn on search.text-fields-in-alias-order on every primary. With the
-        # setting off, FT.CREATE numbers the text fields in the written order.
+        # The nodes agree only with search.text-fields-in-alias-order on, so
+        # turn it on on every primary. With it off (the default), FT.CREATE
+        # keeps the written order for backward compatibility.
         for primary in primaries:
             primary.execute_command(
                 "CONFIG", "SET", "search.text-fields-in-alias-order", "yes")

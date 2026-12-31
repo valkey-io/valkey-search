@@ -321,10 +321,16 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
       vmsdk::DestructByMainThread<IndexSchema>{});
   VMSDK_RETURN_IF_ERROR(res->Init(ctx));
   if (!skip_attributes) {
-    // RDB load (reload) always builds the text indexes in alias order. For an
-    // index built from its definition, search.text-fields-in-alias-order
-    // decides: with that setting off (the default), text_indexes stays empty
-    // and the loop below builds each text index in the written order.
+    // The full fix is alias order everywhere, as on main.
+    // - RDB load (reload; it builds the attributes here when
+    //   search.skip-rdb-load is on) always uses alias order. Loading a file
+    //   saved by 1.2.1 or later already numbered the fields that way, so
+    //   there is no behavior to keep compatible.
+    // - A node that builds an index from its definition uses alias order
+    //   only with search.text-fields-in-alias-order on. The default keeps
+    //   the written order for backward compatibility: nodes without this
+    //   change use it, so in a mixed-version cluster patched and unpatched
+    //   nodes would otherwise number the fields differently.
     absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>>
         text_indexes;
     if (reload || options::GetTextFieldsInAliasOrder().GetValue()) {

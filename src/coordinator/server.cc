@@ -430,6 +430,9 @@ grpc::ServerUnaryReactor *Service::MultiSearchIndexPartition(
   completion->remaining.store(n, std::memory_order_relaxed);
 
   // 4. Dispatch each arm in parallel via SearchOneArm.
+  // These are FT.HYBRID filters, where 'a b' is always a phrase. Under the
+  // default search.emulate-release the parser would ignore the quotes.
+  options::ScopedMinimumRelease minimum(vmsdk::ValkeyVersion(1, 3, 0));
   for (int i = 0; i < n; ++i) {
     auto *sub_resp = response->mutable_sub_responses(i);
     SearchOneArm(

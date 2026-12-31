@@ -62,8 +62,6 @@ inline bool operator&(QueryOperations a, QueryOperations b) {
 
 struct FilterParseResults {
   std::unique_ptr<query::Predicate> root_predicate;
-  // Not sent to shards. BuildPredicateFromGRPC (search_converter.cc) derives it
-  // again from the wire predicate.
   absl::flat_hash_set<std::string> filter_identifiers;
   QueryOperations query_operations = QueryOperations::kNone;
   bool is_match_all = false;

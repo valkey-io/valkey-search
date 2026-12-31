@@ -2742,6 +2742,46 @@ absl::Status query::SearchParameters::PostParseQueryString() {
 
   // Counted after any re-parse, so the counters describe the tree that runs.
   IncrementQueryOperationMetrics(filter_parse_results.query_operations);
+
+  if (filter_parse_results.root_predicate && !local_only &&
+      ValkeySearch::Instance().UsingCoordinator() &&
+      ValkeySearch::Instance().IsCluster()) {
+    CaptureFilterInput();
+  }
+  return absl::OkStatus();
+}
+
+void query::SearchParameters::CaptureFilterInput() {
+  filter_input = std::make_unique<coordinator::FilterInput>();
+  filter_input->set_expression(parse_vars.filter_expression);
+  filter_input->set_verbatim(verbatim);
+  filter_input->set_inorder(inorder);
+  if (slop.has_value()) {
+    filter_input->set_slop(*slop);
+  }
+  // PARAMS required for substitution.
+  for (const auto &[name, value] : parse_vars.params) {
+    auto *param = filter_input->add_params();
+    param->set_name(name);
+    param->set_value(value.second);
+  }
+}
+
+absl::Status query::SearchParameters::ParseFilterInput(
+    const coordinator::FilterInput &input) {
+  verbatim = input.verbatim();
+  inorder = input.inorder();
+  if (input.has_slop()) {
+    slop = input.slop();
+  }
+  parse_vars.filter_expression = input.expression();
+  for (const auto &param : input.params()) {
+    parse_vars.params.emplace(
+        param.name(), std::make_pair(0, absl::string_view(param.value())));
+  }
+  VMSDK_RETURN_IF_ERROR(ParseFilter());
+  VMSDK_RETURN_IF_ERROR(PostParseVectorRangeParameters(*this));
+  parse_vars.ClearAtEndOfParse();
   return absl::OkStatus();
 }
 

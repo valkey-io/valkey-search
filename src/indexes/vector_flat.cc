@@ -364,6 +364,11 @@ int VectorFlat<T>::RespondWithInfoImpl(ValkeyModuleCtx *ctx) const {
 }
 
 template <typename T>
+std::string VectorFlat<T>::GetAlgorithmInfo() const {
+  return absl::StrCat("FLAT blocksize:", block_size_);
+}
+
+template <typename T>
 absl::Status VectorFlat<T>::SaveIndexImpl(
     RDBChunkOutputStream chunked_out) const {
   absl::ReaderMutexLock lock(&resize_mutex_);

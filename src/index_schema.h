@@ -182,6 +182,7 @@ class IndexSchema : public KeyspaceEventSubscription,
                         AttributeOptions options = {});
 
   void RespondWithInfo(ValkeyModuleCtx *ctx) const;
+  std::string GetIndexInfoLine() const;
 
   inline const AttributeDataType &GetAttributeDataType() const override {
     return *attribute_data_type_;
@@ -728,6 +729,7 @@ class IndexSchema : public KeyspaceEventSubscription,
   // Orphan multi/exec key is skipped on save (test-only access).
   FRIEND_TEST(IndexSchemaFriendTest, OrphanMultiKeySkippedOnSave);
   FRIEND_TEST(ValkeySearchTest, Info);
+  FRIEND_TEST(IndexInfoTest, IndexInfoLine);
   FRIEND_TEST(OnSwapDBCallbackTest, OnSwapDBCallback);
 };
 

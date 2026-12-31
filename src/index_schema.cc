@@ -253,6 +253,38 @@ absl::StatusOr<std::shared_ptr<indexes::IndexBase>> IndexFactory(
   }
 }
 
+// Alias order, the order RDB saves attributes in. RDB load always numbers text
+// fields in this order. An index built from its definition does when
+// search.text-fields-in-alias-order is on.
+static bool InAliasOrder(absl::string_view a, absl::string_view b) {
+  return a < b;
+}
+
+// A text index takes the next field number when built, so build them all in
+// alias order. Returns them by alias.
+static absl::StatusOr<
+    absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>>>
+BuildTextIndexes(ValkeyModuleCtx *ctx, IndexSchema *index_schema,
+                 const data_model::IndexSchema &index_schema_proto) {
+  std::vector<const data_model::Attribute *> attributes;
+  for (const auto &attribute : index_schema_proto.attributes()) {
+    if (attribute.index().has_text_index()) {
+      attributes.push_back(&attribute);
+    }
+  }
+  std::sort(attributes.begin(), attributes.end(),
+            [](const auto *a, const auto *b) {
+              return InAliasOrder(a->alias(), b->alias());
+            });
+  absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>> indexes;
+  for (const auto *attribute : attributes) {
+    VMSDK_ASSIGN_OR_RETURN(
+        indexes[attribute->alias()],
+        IndexFactory(ctx, index_schema, *attribute, std::nullopt));
+  }
+  return indexes;
+}
+
 absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
     ValkeyModuleCtx *ctx, const data_model::IndexSchema &index_schema_proto,
     vmsdk::ThreadPool *mutations_thread_pool, bool skip_attributes,
@@ -289,10 +321,31 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::Create(
       vmsdk::DestructByMainThread<IndexSchema>{});
   VMSDK_RETURN_IF_ERROR(res->Init(ctx));
   if (!skip_attributes) {
-    for (const auto &attribute : index_schema_proto.attributes()) {
+    // The full fix is alias order everywhere, as on main.
+    // - RDB load (reload; it builds the attributes here when
+    //   search.skip-rdb-load is on) always uses alias order. Loading a file
+    //   saved by 1.2.1 or later already numbered the fields that way, so
+    //   there is no behavior to keep compatible.
+    // - A node that builds an index from its definition uses alias order
+    //   only with search.text-fields-in-alias-order on. The default keeps
+    //   the written order for backward compatibility: nodes without this
+    //   change use it, so in a mixed-version cluster patched and unpatched
+    //   nodes would otherwise number the fields differently.
+    absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>>
+        text_indexes;
+    if (reload || options::GetTextFieldsInAliasOrder().GetValue()) {
       VMSDK_ASSIGN_OR_RETURN(
-          std::shared_ptr<indexes::IndexBase> index,
-          IndexFactory(ctx, res.get(), attribute, std::nullopt));
+          text_indexes, BuildTextIndexes(ctx, res.get(), index_schema_proto));
+    }
+    for (const auto &attribute : index_schema_proto.attributes()) {
+      std::shared_ptr<indexes::IndexBase> index;
+      if (auto text = text_indexes.find(attribute.alias());
+          text != text_indexes.end()) {
+        index = text->second;
+      } else {
+        VMSDK_ASSIGN_OR_RETURN(
+            index, IndexFactory(ctx, res.get(), attribute, std::nullopt));
+      }
       VMSDK_RETURN_IF_ERROR(res->AddIndex(
           attribute.alias(), attribute.identifier(), index,
           {.sortable = attribute.sortable(), .unf = attribute.unf()}));
@@ -1292,7 +1345,7 @@ IndexSchema::GetSortedAttributes() const {
       std::reference_wrapper<const std::pair<const std::string, Attribute>>>
       sorted(attributes_.begin(), attributes_.end());
   std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
-    return a.get().first < b.get().first;
+    return InAliasOrder(a.get().first, b.get().first);
   });
   return sorted;
 }
@@ -1891,6 +1944,16 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
     index_schema->MarkAsDestructing();
   };
 
+  // Text sections can arrive out of alias order. A text index saves no content,
+  // so build the text indexes now.
+  absl::flat_hash_map<std::string, std::shared_ptr<indexes::IndexBase>>
+      text_indexes;
+  if (!skip_loading_index_data) {
+    VMSDK_ASSIGN_OR_RETURN(
+        text_indexes,
+        BuildTextIndexes(ctx, index_schema.get(), *index_schema_proto));
+  }
+
   // A vector attribute's key labels precede its index content.
   absl::flat_hash_map<std::string, indexes::TrackedKeys> key_labels_by_alias;
   // Supplemental content will include indices and any content for them
@@ -1910,11 +1973,20 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
               << "Loading Index Content for attribute: "
               << vmsdk::config::RedactIfNeeded(attribute.alias());
           auto key_labels = key_labels_by_alias.extract(attribute.alias());
-          VMSDK_ASSIGN_OR_RETURN(
-              std::shared_ptr<indexes::IndexBase> index,
-              IndexFactory(ctx, index_schema.get(), attribute,
-                           supplemental_iter.IterateChunks(),
-                           key_labels ? &key_labels.mapped() : nullptr));
+          // Making the iterator reads the end marker, a text section's only
+          // chunk.
+          auto chunks = supplemental_iter.IterateChunks();
+          std::shared_ptr<indexes::IndexBase> index;
+          if (auto text = text_indexes.find(attribute.alias());
+              text != text_indexes.end()) {
+            index = text->second;
+          } else {
+            VMSDK_ASSIGN_OR_RETURN(
+                index,
+                IndexFactory(ctx, index_schema.get(), attribute,
+                             std::move(chunks),
+                             key_labels ? &key_labels.mapped() : nullptr));
+          }
           VMSDK_RETURN_IF_ERROR(index_schema->AddIndex(
               attribute.alias(), attribute.identifier(), index,
               {.sortable = attribute.sortable(), .unf = attribute.unf()}));

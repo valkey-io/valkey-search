@@ -176,6 +176,53 @@ def validate_bare_wildcard_queries(client: Valkey):
     assert result[0] == 4
     assert len(result) == 5
 
+def create_numeric_sortby_data(index_client: Valkey, data_client):
+    """
+        30 docs priced 10..300, inserted out of price order, plus one doc
+        without a price and one whose price does not parse.
+    """
+    assert index_client.execute_command(
+        "FT.CREATE", "sortby_idx", "ON", "HASH", "PREFIX", "1", "sb:",
+        "SCHEMA", "price", "NUMERIC", "category", "TAG") == b"OK"
+    order = list(range(30))
+    random.Random(7).shuffle(order)
+    for i in order:
+        data_client.execute_command(
+            "HSET", f"sb:{i}", "category", "all", "price", str((i + 1) * 10))
+    data_client.execute_command("HSET", "sb:missing", "category", "all")
+    data_client.execute_command(
+        "HSET", "sb:bad", "category", "all", "price", "N/A")
+
+def validate_numeric_sortby_queries(client: Valkey):
+    """
+        A numeric SORTBY is trimmed in the background by the index value; every
+        page must match a full sort. The index holds no value for sb:missing or
+        sb:bad: both sort last in either order, the unparsable value before the
+        missing field. Under emulate-release >= 1.3.0 sb:bad is not indexed at
+        all.
+    """
+    def page(order, offset, count):
+        result = client.execute_command(
+            "FT.SEARCH", "sortby_idx", "@category:{all}", "SORTBY", "price",
+            order, "LIMIT", str(offset), str(count), "RETURN", "1", "price")
+        # A doc without a price returns no fields.
+        return [(key, fields[1] if fields else None) for key, fields in
+                zip(result[1::2], result[2::2])]
+
+    release = client.execute_command(
+        "CONFIG", "GET", "search.emulate-release")[1].decode()
+    bad_indexed = tuple(map(int, release.split("."))) < (1, 3, 0)
+    priced = [(f"sb:{i}".encode(), str((i + 1) * 10).encode())
+              for i in range(30)]
+    bad = [(b"sb:bad", b"N/A")] if bad_indexed else []
+    missing = [(b"sb:missing", None)]
+    expected = {"ASC": priced + bad + missing,
+                "DESC": priced[::-1] + bad + missing}
+    for order, docs in expected.items():
+        for offset, count in ((0, 3), (5, 3), (28, 5), (29, 5)):
+            assert page(order, offset, count) == docs[offset:offset + count], \
+                f"{order} LIMIT {offset} {count}"
+
 def create_bulk_data_standalone(client: Valkey):
     """
         Create bulk data for standalone testing.
@@ -1250,6 +1297,12 @@ class TestNonVector(ValkeySearchTestCaseBase):
             )[0] == 0
         )
 
+    def test_numeric_sortby(self):
+        client: Valkey = self.server.get_new_client()
+        create_numeric_sortby_data(client, client)
+        IndexingTestHelper.wait_for_indexing_complete_on_node(client, "sortby_idx")
+        validate_numeric_sortby_queries(client)
+
     def test_json_match_all_sortby(self):
         """A bare `*` on a JSON index has no filter, so the fetch is returned
         without revalidation. The sortby field must still be found under its
@@ -1753,6 +1806,19 @@ class TestNonVectorCluster(ValkeySearchClusterTestCase):
         validate_limit_queries(client)
         # Test bulk limit functionality
         validate_bulk_limit_queries(client)
+
+    def test_numeric_sortby_cluster(self):
+        """
+            Each shard trims its numeric SORTBY candidates in the background;
+            the coordinator's merged page must still match a full sort.
+        """
+        cluster_client: ValkeyCluster = self.new_cluster_client()
+        client: Valkey = self.new_client_for_primary(0)
+        create_numeric_sortby_data(client, cluster_client)
+        IndexingTestHelper.wait_for_indexing_complete_on_all_nodes(
+            [self.new_client_for_primary(i) for i in range(self.CLUSTER_SIZE)],
+            "sortby_idx")
+        validate_numeric_sortby_queries(client)
 
     def test_bare_wildcard_cluster(self):
         """

@@ -6,9 +6,11 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -141,12 +143,29 @@ TEST_F(MultiExecTest, Basic) {
     absl::MutexLock lock(&mutex);
     EXPECT_TRUE(added_keys.empty());
   }
+  EXPECT_TRUE(index_schema->HasQueuedMultiMutations());
+  // The writers apply the queue; the flag must stay set until they are done.
+  std::atomic<int> cleared_during_apply{0};
+  EXPECT_CALL(*mock_index, AddRecord(testing::_, testing::_))
+      .Times(max_keys)
+      .WillRepeatedly([this, &cleared_during_apply](
+                          const InternedStringPtr &key, AttributeData &&) {
+        if (!index_schema->HasQueuedMultiMutations()) {
+          ++cleared_during_apply;
+        }
+        absl::MutexLock lock(&mutex);
+        added_keys.push_back(std::string(*key));
+        return indexes::RecordResult::kAdded;
+      })
+      .RetiresOnSaturation();
   WaitWorkerTasksAreCompleted(*mutations_thread_pool);
   absl::AnyInvocable<void()> *fn = (absl::AnyInvocable<void()> *)cb_data;
   (*fn)();
   delete fn;
   cb_data = nullptr;
   WaitWorkerTasksAreCompleted(*mutations_thread_pool);
+  EXPECT_EQ(cleared_during_apply.load(), 0);
+  EXPECT_FALSE(index_schema->HasQueuedMultiMutations());
   {
     absl::MutexLock lock(&mutex);
     EXPECT_THAT(expected_keys, testing::UnorderedElementsAreArray(added_keys));
@@ -214,6 +233,42 @@ TEST_F(MultiExecTest, SmallGroupAppliedBeforeFork) {
     EXPECT_NE(add_record_thread, std::this_thread::get_id());
   }
   EXPECT_TRUE(mutations_thread_pool->IsSuspended());
+  index_schema = nullptr;
+}
+
+TEST_F(MultiExecTest, SuspendedPoolDrainClearsQueuedFlag) {
+  // With the writer pool suspended, as during a fork, the queue drains on this
+  // thread, and the index no longer reports queued writes.
+  EXPECT_CALL(*kMockValkeyModule, GetContextFlags(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_CTX_FLAGS_MULTI));
+  EXPECT_CALL(*kMockValkeyModule, EventLoopAddOneShot(testing::_, testing::_))
+      .Times(0);
+  const std::string key = key_prefix + "0";
+  auto key_valkey_str = vmsdk::MakeUniqueValkeyString(key);
+  index_schema->OnKeyspaceNotification(&fake_ctx_, VALKEYMODULE_NOTIFY_HASH,
+                                       "event", key_valkey_str.get());
+  EXPECT_TRUE(index_schema->HasQueuedMultiMutations());
+  // The inline drain applies the write on this thread; the flag must still be
+  // set while it does.
+  std::optional<bool> queued_during_apply;
+  EXPECT_CALL(*mock_index, AddRecord(testing::_, testing::_))
+      .WillOnce([this, &queued_during_apply](const InternedStringPtr &key,
+                                             AttributeData &&) {
+        queued_during_apply = index_schema->HasQueuedMultiMutations();
+        absl::MutexLock lock(&mutex);
+        added_keys.push_back(std::string(*key));
+        return indexes::RecordResult::kAdded;
+      });
+
+  VMSDK_EXPECT_OK(mutations_thread_pool->SuspendWorkers());
+  index_schema->ProcessMultiQueue();
+  EXPECT_EQ(queued_during_apply, std::optional<bool>(true));
+  EXPECT_FALSE(index_schema->HasQueuedMultiMutations());
+  {
+    absl::MutexLock lock(&mutex);
+    EXPECT_THAT(added_keys, testing::ElementsAre(key));
+  }
+  VMSDK_EXPECT_OK(mutations_thread_pool->ResumeWorkers());
   index_schema = nullptr;
 }
 

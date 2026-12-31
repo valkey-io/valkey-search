@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
@@ -331,6 +332,21 @@ class IndexSchema : public KeyspaceEventSubscription,
   void MarkAsDestructing();
   bool IsMarkedDestructing() const { return is_destructing_.load(); }
   void ProcessMultiQueue();
+  // Main thread only. Applies every write queued so far by MULTI/EXEC or a
+  // script. A reader that needs every queued write calls this first.
+  void EnsureMultiQueueApplied() {
+    if (ABSL_PREDICT_FALSE(HasQueuedMultiMutations())) {
+      ProcessMultiQueue();
+    }
+  }
+  // As EnsureMultiQueueApplied, for RunByMain callbacks. Inside a slow script
+  // or an RDB load it applies nothing.
+  void EnsureMultiQueueAppliedFromEventLoop();
+  // Any thread may call this: true from a write queued by MULTI/EXEC or a
+  // script until ProcessMultiQueue has applied it.
+  bool HasQueuedMultiMutations() const {
+    return has_queued_multi_mutations_.load(std::memory_order_acquire);
+  }
   uint64_t GetBackfillScannedKeyCount() const;
   uint64_t GetBackfillDbSize() const;
   InfoIndexPartitionData GetInfoIndexPartitionData() const;
@@ -701,6 +717,7 @@ class IndexSchema : public KeyspaceEventSubscription,
   mutable vmsdk::TimeSlicedMRMWMutex time_sliced_mutex_;
   vmsdk::MainThreadAccessGuard<std::deque<Key>> multi_mutations_keys_;
   vmsdk::MainThreadAccessGuard<bool> schedule_multi_exec_processing_{false};
+  std::atomic<bool> has_queued_multi_mutations_{false};
 
   // Evaluates the compiled FILTER expression for a document. `open_key` is the
   // still-open key of the document (may be null for a deleted key) and `key` is

@@ -1134,7 +1134,7 @@ void SchemaManager::AtFork() {
     }
   }
   for (const auto &schema : schemas) {
-    schema->ProcessMultiQueue();
+    schema->EnsureMultiQueueApplied();
   }
 }
 

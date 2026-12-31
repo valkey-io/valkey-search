@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "absl/functional/any_invocable.h"
+#include "absl/status/status.h"
 #include "grpcpp/server.h"
 #include "grpcpp/server_context.h"
 #include "grpcpp/support/server_callback.h"
@@ -35,6 +36,30 @@ struct RemoteResponderSearch;
 // operation (the gRPC reactor for single-arm, the multi-arm completion
 // counter for multi-arm).
 using ArmCompletionCallback = absl::AnyInvocable<void(grpc::Status)>;
+
+// Holds an arm's completion callback while the arm waits for the main thread.
+// RunByMain drops the callback without running it once shutdown starts; the
+// holder then completes the arm with UNAVAILABLE, so the arm still completes
+// exactly once.
+class CompleteArmOnDrop {
+ public:
+  explicit CompleteArmOnDrop(ArmCompletionCallback on_done)
+      : on_done_(std::move(on_done)) {}
+  CompleteArmOnDrop(CompleteArmOnDrop&& other) noexcept
+      : on_done_(std::exchange(other.on_done_, nullptr)) {}
+  CompleteArmOnDrop& operator=(CompleteArmOnDrop&&) = delete;
+  ~CompleteArmOnDrop() {
+    if (on_done_) {
+      std::exchange(on_done_, nullptr)(grpc::Status(
+          grpc::StatusCode::UNAVAILABLE, "the server is shutting down"));
+    }
+  }
+  // Takes the callback back; the holder then completes nothing.
+  ArmCompletionCallback Release() { return std::exchange(on_done_, nullptr); }
+
+ private:
+  ArmCompletionCallback on_done_;
+};
 
 // Sends shard replies inline or on a pool, per background-shard-reply.
 class ShardReplyDispatcher {
@@ -109,6 +134,10 @@ class Service final : public Coordinator::CallbackService {
                     const SearchIndexPartitionRequest& request,
                     SearchIndexPartitionResponse* response,
                     ArmCompletionCallback on_done, bool multi_arm = false);
+
+  // ResourceExhausted when the reader thread pool's queue is at the
+  // configured limit.
+  absl::Status CheckReaderQueueDepth() const;
 
   void EnqueueSearchRequest(
       std::unique_ptr<RemoteResponderSearch> vector_search_parameters,

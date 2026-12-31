@@ -176,11 +176,8 @@ TEST_F(Bm25StdScorerTest, ComposeInfiniteSumWithZeroDocumentScoreIsNotNaN) {
   EXPECT_EQ(scorer.ComposeDocumentScore(kNegInf, 0.0f), kNegInf);
 }
 
-// IsInf/IsNaN exist because the build uses -ffast-math (-ffinite-math-only),
-// under which the compiler assumes no inf/NaN and may fold std::isinf,
-// std::isnan and the `f != f` idiom to a constant. Construct the NaN from its
-// bit pattern so the test does not depend on the optimizer preserving one
-// either.
+// Construct the NaN from its bit pattern so the test does not depend on the
+// optimizer preserving one.
 TEST_F(ScorerFloatClassificationTest, DetectsInfAndNaNBitPatterns) {
   static constexpr uint32_t kQuietNaNBits = 0x7FC00000U;
   float nan_value;

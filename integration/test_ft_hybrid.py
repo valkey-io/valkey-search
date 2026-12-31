@@ -1872,7 +1872,7 @@ class TestFtHybridAtomicValidation(ValkeySearchTestCaseDebugMode):
 # `1 / (1 + distance)`. Cosine distance is nominally in [0, 2], but for a
 # document whose vector matches the query it lands within a float ulp of zero
 # because the arithmetic does not cancel exactly. Whether it lands just below
-# or just above zero depends on the build (release's -ffast-math vs debug's
+# or just above zero depends on the build (release vs debug's
 # -O0), so the tests check the fused scores against the distance actually
 # returned rather than assuming its sign. Every other FT.HYBRID test in this
 # file uses L2, where a distance is never negative.

@@ -175,7 +175,7 @@ class Value {
 // Canonicalizes a double's bit pattern so equal values hash and serialize
 // identically: every NaN collapses to one bit pattern and -0.0 maps to +0.0,
 // matching the equivalences value comparison already treats as equal.
-// Integer checks only -- no float compares, since -ffast-math can fold those.
+// Integer checks only -- no float compares.
 uint64_t CanonicalDoubleBits(double d);
 
 enum Ordering { kLESS, kEQUAL, kGREATER, kUNORDERED };

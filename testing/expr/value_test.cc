@@ -368,8 +368,7 @@ TEST_F(ValueTest, CompatibilityFixGates) {
 
   // --- numeric_unary_nan_on_unparsable ---------------------------------
   // abs("a"): legacy → Nil; fix → NaN.
-  // std::isnan is unreliable under -ffast-math, so do a bit-pattern check
-  // (same approach as the IsNan helper in value.cc).
+  // Bit-pattern check (same approach as the IsNan helper in value.cc).
   auto is_nan_bits = [](double d) {
     uint64_t bits;
     std::memcpy(&bits, &d, sizeof(bits));

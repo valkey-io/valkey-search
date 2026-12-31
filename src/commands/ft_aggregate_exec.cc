@@ -601,8 +601,6 @@ class Min : public GroupBy::ReducerInstance {
     }
   }
   // A group that folded no value at all replies with the identity of min.
-  // Written as an explicit constant because -ffast-math assumes finite
-  // arithmetic, so computing an infinity is not reliable.
   expr::Value GetResult() const override {
     if (!min_.IsNil()) {
       return min_;
@@ -1537,8 +1535,7 @@ absl::Status CreateRecordsFromNeighbors(
     // In the single-VR model the matched distance is carried in
     // Neighbor::distance; a non-VR OR-branch match outside the radius carries
     // no VR distance (has_vr_distance == false) and is omitted. Gate on the
-    // flag, not the float: the build uses -ffast-math (-ffinite-math-only), so
-    // a float sentinel comparison is unreliable.
+    // flag, not the float sentinel.
     if (!parameters.vr_score_field_name_.empty() && n.has_vr_distance) {
       auto it = parameters.record_indexes_by_alias_.find(
           parameters.vr_score_field_name_);

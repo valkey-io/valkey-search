@@ -82,15 +82,8 @@ vmsdk::config::Number& GetFuzzyMaxDistance() {
 }  // namespace options
 
 namespace {
-#if defined(__clang__)
-//  std::numeric_limits<..>::infinity() can not be used with clang when
-// -ffast-math is enabled
-constexpr double kPositiveInf = std::numeric_limits<double>::max();
-constexpr double kNegativeInf = std::numeric_limits<double>::lowest();
-#else
 constexpr double kPositiveInf = std::numeric_limits<double>::infinity();
 constexpr double kNegativeInf = -std::numeric_limits<double>::infinity();
-#endif
 }  // namespace
 
 // Helper function to print predicate tree structure using DFS

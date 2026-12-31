@@ -41,8 +41,7 @@ namespace {
 // A non-VR OR-branch match that lies outside the radius carries no VR distance;
 // SearchVectorRangeQuery marks it with has_vr_distance=false (the distance
 // float then holds a sort-last sentinel). Gate the yielded-distance field,
-// sorting, and sort keys on the flag rather than the float, which is unreliable
-// under -ffast-math (-ffinite-math-only folds infinity comparisons away).
+// sorting, and sort keys on the flag rather than the float.
 inline bool HasVrDistance(const indexes::Neighbor &neighbor) {
   return neighbor.has_vr_distance;
 }

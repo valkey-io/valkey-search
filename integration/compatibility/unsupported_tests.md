@@ -496,11 +496,7 @@ answer, so none are swept:
 | `WINDOW 4294967295` | rejected, above `max-combine-window` | accepted |
 
 `ALPHA` and `BETA` are checked by IEEE bit pattern rather than with
-`std::isfinite`, because this project builds with `-ffast-math`, which implies
-`-ffinite-math-only` and lets the compiler fold that call to `true`. It did:
-`ALPHA inf` was accepted and produced infinite scores with the call in place.
-`src/expr/value.cc` and `src/indexes/scoring/scorer.h` avoid the same trap the
-same way.
+`std::isfinite`, as in `src/expr/value.cc` and `src/indexes/scoring/scorer.h`.
 
 The fractional constants and the out-of-range weights the reference does take
 are swept, in `test_rrf_fractional_constants` and `test_linear_weight_range`.

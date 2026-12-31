@@ -852,9 +852,7 @@ TEST_F(FTHybridParserTest, RrfConstantAcceptsZeroAndLargeValues) {
 
 TEST_F(FTHybridParserTest, AlphaAndBetaMustBeFiniteNumbers) {
   // `nan` and `inf` reach a fused score and poison every comparison against
-  // it. std::isfinite cannot catch them here: the project builds with
-  // -ffast-math, which folds that call to true, so the parser tests the IEEE
-  // bit pattern instead. These cases are what prove it.
+  // it. The parser tests the IEEE bit pattern to reject them.
   for (absl::string_view bad :
        {"abc", "", "nan", "inf", "-inf", "1e400", "0.5.5", "1,5", "1/2"}) {
     auto alpha = Parse({"SEARCH", "@n:[0 10]", "VSIM", "@vector", "$q", "KNN",

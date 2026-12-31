@@ -1474,9 +1474,9 @@ ABSL_NO_THREAD_SAFETY_ANALYSIS {
   // An infinite component overflows the dot product with any query that is
   // non-zero in that dimension, so this record is at a NaN or -inf distance
   // whatever its reciprocal magnitude comes out as. FLT_MAX is not enough: the
-  // squared magnitude overflows, its reciprocal then depends on -ffast-math
-  // and the optimisation level, and against the normalized range query the
-  // distance can be finite. Three records are few enough that inserting the
+  // squared magnitude overflows, its reciprocal then depends on the
+  // optimisation level, and against the normalized range query the distance
+  // can be finite. Three records are few enough that inserting the
   // infinite component does not hit the greedy-descent hang described at the
   // DISABLED test below.
   std::vector<float> overflow(kDims, 0.0f);
@@ -4363,9 +4363,7 @@ TEST_F(VectorIndexTest, SearchRangeCosineNearDuplicatesHighDims) {
 // distance non-finite. As on Redis, a NaN or +inf distance is within no
 // radius, and neither is any non-finite COSINE distance, while an IP distance
 // of -inf is within every radius and reported as -inf. An infinite radius
-// reaches VectorBase as the largest float. Under -ffast-math the radius
-// comparison admitted NaN distances at every radius, and std::clamp turned a
-// non-finite COSINE distance into 0 or 2.
+// reaches VectorBase as the largest float.
 TEST_F(VectorIndexTest, SearchRangeNonFiniteDistance) {
   const int kDim = 4;
   auto from_bits = [](uint32_t bits) {

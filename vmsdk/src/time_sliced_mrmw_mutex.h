@@ -66,7 +66,11 @@ class ABSL_LOCKABLE TimeSlicedMRMWMutex {
       ABSL_SHARED_LOCK_FUNCTION() ABSL_LOCKS_EXCLUDED(mutex_);
 
   void Unlock(bool may_prolong, bool ignore_time_quota) ABSL_UNLOCK_FUNCTION();
-  void IncMayProlongCount() ABSL_LOCKS_EXCLUDED(mutex_);
+  // While a may-prolong holder is active, new same-mode lockers are admitted
+  // past the quota. Returns false, granting nothing, once the quota is spent
+  // and the inverse mode waits: otherwise overlapping holders could renew the
+  // exemption forever and starve the inverse mode.
+  bool TryIncMayProlongCount() ABSL_LOCKS_EXCLUDED(mutex_);
 
   // True in write mode, or while writers wait (new readers may then block).
   // A point-in-time answer for scheduling decisions; stale once it returns.
@@ -145,6 +149,7 @@ class ABSL_LOCKABLE TimeSlicedMRMWMutex {
   uint32_t may_prolong_count_ ABSL_GUARDED_BY(mutex_){0};
   uint32_t ignore_time_quota_count_ ABSL_GUARDED_BY(mutex_){0};
   FRIEND_TEST(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter);
+  FRIEND_TEST(MRMWMutexTest, LateMayProlongDoesNotStarveWriter);
 };
 
 class ABSL_SCOPED_LOCKABLE ReaderMutexLock {

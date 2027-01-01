@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <thread>
 
 #include "absl/random/random.h"
@@ -618,6 +619,56 @@ TEST_F(MRMWMutexTest, IgnoreTimeQuotaReleasesParkedWriter) {
   done.Wait();
   EXPECT_TRUE(thread_pool.MarkForStop(ThreadPool::StopMode::kGraceful).ok());
   thread_pool.JoinWorkers();
+}
+
+// A reader that calls SetMayProlong() after the quota is spent, with a writer
+// waiting, must not let later readers in ahead of that writer.
+TEST_F(MRMWMutexTest, LateMayProlongDoesNotStarveWriter) {
+  MRMWMutexOptions options;
+  options.read_quota_duration = absl::Milliseconds(10);
+  options.read_switch_grace_period = absl::Milliseconds(1);
+  options.write_quota_duration = absl::Milliseconds(1);
+  options.write_switch_grace_period = absl::Microseconds(200);
+  TimeSlicedMRMWMutex mrmw_mutex(options);
+  // Does not abort on timeout, so the threads still finish.
+  auto wait_until = [](auto condition, const char* what) {
+    const absl::Time deadline = absl::Now() + absl::Seconds(5);
+    while (absl::Now() < deadline) {
+      if (condition()) {
+        return;
+      }
+      absl::SleepFor(absl::Milliseconds(1));
+    }
+    ADD_FAILURE() << "Timed out waiting for " << what;
+  };
+
+  auto first_reader = std::make_unique<ReaderMutexLock>(&mrmw_mutex);
+  first_reader->SetMayProlong();
+  std::thread writer([&] { WriterMutexLock lock(&mrmw_mutex); });
+  wait_until([&] { return mrmw_mutex.InWritePhase(); }, "the parked writer");
+  absl::SleepFor(2 * options.read_quota_duration);
+
+  // Admitted past the quota because the first reader still holds the lock.
+  auto second_reader = std::make_unique<ReaderMutexLock>(&mrmw_mutex);
+  second_reader->SetMayProlong();
+  first_reader.reset();
+
+  absl::Notification third_reader_admitted;
+  std::thread third_reader([&] {
+    ReaderMutexLock lock(&mrmw_mutex);
+    third_reader_admitted.Notify();
+  });
+  wait_until(
+      [&] {
+        absl::MutexLock lock(&mrmw_mutex.mutex_);
+        return mrmw_mutex.reader_waiters_ == 1 ||
+               third_reader_admitted.HasBeenNotified();
+      },
+      "the third reader to park or enter");
+  EXPECT_FALSE(third_reader_admitted.HasBeenNotified());
+  second_reader.reset();
+  writer.join();
+  third_reader.join();
 }
 
 }  // namespace vmsdk

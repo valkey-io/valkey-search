@@ -2506,8 +2506,7 @@ class TestVectorRangeEfRuntimeSweep(ValkeySearchTestCaseBase):
     QUERY_EFS = (None, 2, 5, 50)
     # From the narrowest EF_RUNTIME to ten times the widest.
     BALL_SIZES = (2, 5, 10, 20, 25, 50, 100, 500)
-    # Floor for every cell at the widest per-query EF_RUNTIME (measured
-    # minimum 0.967).
+    # Floor for every cell at the widest per-query EF_RUNTIME.
     WIDE_EF_MIN_RECALL = 0.93
     # Floor for every cell at any EF_RUNTIME, to catch a walk that returns
     # little or nothing.

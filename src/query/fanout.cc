@@ -952,6 +952,9 @@ absl::Status PerformMultiSearchFanoutAsync(
     // Every arm must be accounted for, so nothing in this loop returns early.
     // A failed arm is reported to the gate, so it still counts down.
     auto gate = std::make_shared<LocalMultiArmGate>(per_arm_trackers);
+    // These are FT.HYBRID filters, where 'a b' is always a phrase. Under the
+    // default search.emulate-release the parser would ignore the quotes.
+    options::ScopedMinimumRelease minimum(vmsdk::ValkeyVersion(1, 3, 0));
     for (size_t i = 0; i < num_arms; ++i) {
       auto local_parameters = std::make_unique<LocalMultiArmResponder>();
       auto convert = coordinator::GRPCSearchRequestToParameters(

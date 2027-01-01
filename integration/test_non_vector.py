@@ -1758,7 +1758,7 @@ class TestNonVectorCluster(ValkeySearchClusterTestCase):
         """
             Test bare '*' match-all FT.SEARCH in Valkey Search CME. The
             match-all flag is derived on the coordinating node and has to reach
-            each shard, which never re-parses the query string.
+            each shard, which gets no filter text to parse.
         """
         cluster_client: ValkeyCluster = self.new_cluster_client()
         client: Valkey = self.new_client_for_primary(0)

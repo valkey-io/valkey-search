@@ -42,6 +42,9 @@ message LimitParameter {
   uint64 number = 2;
 }
 
+// Predicate and the messages it is built from are frozen. They carry a filter
+// only to a shard of a release that predates FilterInput. Extend the filter
+// grammar, not these.
 message TagPredicate {
   string attribute_alias = 1;
   string raw_tag_string = 2;
@@ -157,6 +160,24 @@ enum HybridPolicy {
   HYBRID_POLICY_ADHOC_BF = 2;
 }
 
+// The filter of a query as text, and the arguments of the command that parsing
+// it depends on. The shard parses it as if it had received the command itself,
+// so new filter syntax needs no new message.
+message FilterInput {
+  message Parameter {
+    bytes name = 1;
+    bytes value = 2;
+  }
+
+  // The filter alone. KNN travels in the typed fields of the request.
+  bytes expression = 1;
+  // The VERBATIM, INORDER and SLOP arguments. FT.HYBRID has none.
+  bool verbatim = 2;
+  bool inorder = 3;
+  optional uint32 slop = 4;
+  repeated Parameter params = 5;
+}
+
 message SearchIndexPartitionRequest {
   uint32 db_num = 1;
   string index_schema_name = 2;
@@ -187,8 +208,8 @@ message SearchIndexPartitionRequest {
   // Set when the query was the bare match-all (`*`). The match-all form leaves
   // root_filter_predicate unset and query_operations at kNone, so without this
   // flag the shard cannot tell match-all from an absent filter and would
-  // evaluate a null predicate. The shard never re-parses the query string, so
-  // it has to cross the wire.
+  // evaluate a null predicate. A match-all query carries no filter_input, so it
+  // has to cross the wire.
   bool is_match_all = 22;
   optional InkeysFilter inkeys = 23;
   HybridPolicy hybrid_policy = 24;
@@ -210,6 +231,9 @@ message SearchIndexPartitionRequest {
   // content for every result. A shard that predates this field ignores it and
   // returns full content.
   optional uint64 content_limit = 28;
+  // Set when the query has a filter. root_filter_predicate and
+  // query_operations are still filled in, for a shard that predates it.
+  optional FilterInput filter_input = 29;
 }
 
 message InkeysFilter {

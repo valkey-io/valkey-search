@@ -344,9 +344,12 @@ absl::Status GRPCSearchRequestToParameters(
   parameters->db_num = request.db_num();
   parameters->index_schema_name = request.index_schema_name();
   parameters->attribute_alias = request.attribute_alias();
-  VMSDK_ASSIGN_OR_RETURN(parameters->index_schema,
-                         SchemaManager::Instance().GetIndexSchema(
-                             request.db_num(), request.index_schema_name()));
+  // An RPC handler has already set the index that it checked.
+  if (!parameters->index_schema) {
+    VMSDK_ASSIGN_OR_RETURN(parameters->index_schema,
+                           SchemaManager::Instance().GetIndexSchema(
+                               request.db_num(), request.index_schema_name()));
+  }
   if (request.has_score_as()) {
     parameters->score_as = vmsdk::MakeUniqueValkeyString(request.score_as());
   } else {
@@ -369,12 +372,19 @@ absl::Status GRPCSearchRequestToParameters(
   }
   parameters->enable_partial_results = request.enable_partial_results();
   parameters->enable_consistency = request.enable_consistency();
-  if (request.has_root_filter_predicate()) {
-    VMSDK_ASSIGN_OR_RETURN(
-        parameters->filter_parse_results.root_predicate,
-        GRPCPredicateToPredicate(
-            request.root_filter_predicate(), parameters->index_schema,
-            parameters->filter_parse_results.filter_identifiers));
+  if (request.has_filter_input()) {
+    VMSDK_RETURN_IF_ERROR(parameters->ParseFilterInput(request.filter_input()));
+  } else {
+    if (request.has_root_filter_predicate()) {
+      VMSDK_ASSIGN_OR_RETURN(
+          parameters->filter_parse_results.root_predicate,
+          GRPCPredicateToPredicate(
+              request.root_filter_predicate(), parameters->index_schema,
+              parameters->filter_parse_results.filter_identifiers));
+    }
+    parameters->filter_parse_results.query_operations =
+        static_cast<QueryOperations>(request.query_operations());
+    parameters->filter_parse_results.is_match_all = request.is_match_all();
   }
   for (auto& return_parameter : request.return_parameters()) {
     parameters->return_attributes.emplace_back(query::ReturnAttribute(
@@ -383,9 +393,6 @@ absl::Status GRPCSearchRequestToParameters(
   }
   parameters->index_fingerprint_version = request.index_fingerprint_version();
   parameters->slot_fingerprint = request.slot_fingerprint();
-  parameters->filter_parse_results.query_operations =
-      static_cast<QueryOperations>(request.query_operations());
-  parameters->filter_parse_results.is_match_all = request.is_match_all();
   parameters->sortby_parameter = SortByFromGRPC(request);
   // Detect VectorRangePredicate nodes in the deserialized predicate tree so the
   // search path can handle single-VR queries. Single-VR model: the matched
@@ -640,6 +647,9 @@ std::unique_ptr<SearchIndexPartitionRequest> ParametersToGRPCSearchRequest(
     }
   }
   request->set_hybrid_policy(HybridPolicyToGRPC(parameters.hybrid_policy));
+  if (parameters.filter_input) {
+    *request->mutable_filter_input() = *parameters.filter_input;
+  }
   return request;
 }
 

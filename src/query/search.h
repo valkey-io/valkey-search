@@ -344,6 +344,9 @@ struct SearchParameters {
   bool inorder{false};
   std::optional<uint32_t> slop;
   bool verbatim{false};
+  // What a shard needs to parse the filter itself. Set on a query that fans
+  // out and has a filter.
+  std::unique_ptr<coordinator::FilterInput> filter_input;
   // Seeded from the `default-scorer` config; an explicit SCORER overrides it.
   indexes::scoring::ScorerType scorer{static_cast<indexes::scoring::ScorerType>(
       options::GetDefaultScorer().GetValue())};
@@ -354,7 +357,7 @@ struct SearchParameters {
   vmsdk::ShardedAtomic<uint64_t> *content_resolution_cpu_time_usec{nullptr};
   struct ParseTimeVariables {
     // Members of this struct are only valid during the parsing of
-    // VectorSearchParameters on the mainthread. They get cleared
+    // VectorSearchParameters. They get cleared
     // at the end of the parse to ensure no dangling pointers.
     absl::string_view query_string;
     // The filter (non-vector) portion of query_string.
@@ -422,6 +425,13 @@ struct SearchParameters {
   // command has read VERBATIM / INORDER / SLOP.
   absl::Status ParseFilter();
   virtual absl::Status PostParseQueryString();
+  // Coordinator side: fills filter_input from the parsed query. Every command
+  // argument that ParseFilter or the PARAMS lookup in the filter reads must be
+  // written here and read in ParseFilterInput.
+  void CaptureFilterInput();
+  // Shard side: parses the filter the coordinator captured, under this node's
+  // own configuration.
+  absl::Status ParseFilterInput(const coordinator::FilterInput &input);
   // Virtual so specialized parameter types (e.g. FT.HYBRID's fused-result
   // resolver) can force a particular content-processing mode.
   virtual ContentProcessing GetContentProcessing() const;

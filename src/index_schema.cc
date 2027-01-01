@@ -526,16 +526,14 @@ FieldMaskPredicate IndexSchema::GetAllTextFieldMask(bool with_suffix) const {
 absl::flat_hash_set<std::string> IndexSchema::GetTextIdentifiersByFieldMask(
     FieldMaskPredicate field_mask) const {
   absl::flat_hash_set<std::string> matches;
-  for (const auto &identifier : all_text_identifiers_) {
-    auto index_result = GetIndex(identifier);
-    if (index_result.ok() &&
-        index_result.value()->GetIndexerType() == indexes::IndexerType::kText) {
-      const auto *text_index =
-          dynamic_cast<const indexes::Text *>(index_result.value().get());
-      FieldMaskPredicate field_bit = 1ULL << text_index->GetTextFieldNumber();
-      if (field_mask & field_bit) {
-        matches.insert(identifier);
-      }
+  for (const auto &[_, attribute] : attributes_) {
+    const auto index = attribute.GetIndex();
+    if (index->GetIndexerType() != indexes::IndexerType::kText) {
+      continue;
+    }
+    const auto *text_index = dynamic_cast<const indexes::Text *>(index.get());
+    if (field_mask & (1ULL << text_index->GetTextFieldNumber())) {
+      matches.insert(attribute.GetIdentifier());
     }
   }
   return matches;

@@ -315,6 +315,19 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
   auto latency_sample = SAMPLE_EVERY_N(100);
   auto StatusWrapper = [&]() -> absl::Status {
     auto search_operation = std::make_unique<RemoteResponderSearch>();
+    // perform index consistency check (index fingerprint/version), required.
+    // Before the parse, which can fail on a stale index and hide this error.
+    VMSDK_ASSIGN_OR_RETURN(search_operation->index_schema,
+                           SchemaManager::Instance().GetIndexSchema(
+                               request.db_num(), request.index_schema_name()));
+    VMSDK_RETURN_IF_ERROR(ToAbslStatus(PerformIndexConsistencyCheck(
+        request.index_fingerprint_version(), search_operation->index_schema)));
+
+    if (request.enable_consistency()) {
+      // Perform slot consistency check
+      VMSDK_RETURN_IF_ERROR(ToAbslStatus(
+          PerformSlotConsistencyCheck(request.slot_fingerprint())));
+    }
     VMSDK_RETURN_IF_ERROR(GRPCSearchRequestToParameters(
         request, context, search_operation.get()));
     if (ForceIgnoreContentLimit.GetValue()) {
@@ -322,19 +335,6 @@ void Service::SearchOneArm(grpc::CallbackServerContext *context,
     }
     search_operation->multi_arm = multi_arm;
 
-    // perform index consistency check (index fingerprint/version), required
-    auto schema = SchemaManager::Instance()
-                      .GetIndexSchema(search_operation->db_num,
-                                      search_operation->index_schema_name)
-                      .value();
-    VMSDK_RETURN_IF_ERROR(ToAbslStatus(PerformIndexConsistencyCheck(
-        request.index_fingerprint_version(), schema)));
-
-    if (request.enable_consistency()) {
-      // Perform slot consistency check
-      VMSDK_RETURN_IF_ERROR(ToAbslStatus(
-          PerformSlotConsistencyCheck(request.slot_fingerprint())));
-    }
     // Consistency checks passed, now enqueue the search
     // Server-side queue depth check: reject partition requests when the reader
     // thread pool is overloaded. Without this, coordinators keep sending work
@@ -430,6 +430,9 @@ grpc::ServerUnaryReactor *Service::MultiSearchIndexPartition(
   completion->remaining.store(n, std::memory_order_relaxed);
 
   // 4. Dispatch each arm in parallel via SearchOneArm.
+  // These are FT.HYBRID filters, where 'a b' is always a phrase. Under the
+  // default search.emulate-release the parser would ignore the quotes.
+  options::ScopedMinimumRelease minimum(vmsdk::ValkeyVersion(1, 3, 0));
   for (int i = 0; i < n; ++i) {
     auto *sub_resp = response->mutable_sub_responses(i);
     SearchOneArm(

@@ -762,8 +762,8 @@ class TestHybridCompatibility(BaseCompatibilityTest):
     def test_sortby(self, key_type):
         """The page is wide enough to hold every fused row, deliberately.
 
-        K also covers the corpus: a wide page shows the whole fused set, and
-        while the vector field is HNSW its tail is approximate.
+        K also covers the corpus, because a wide page shows the whole fused
+        set.
 
         Two documents here share a fused score, and the usual page of ten cuts
         between them. Which of two equally-scored rows survives that cut is
@@ -818,8 +818,7 @@ class TestHybridCompatibility(BaseCompatibilityTest):
         for sort in cases:
             # Wide page, for the reason test_sortby gives: the default page
             # cuts between two rows that share a fused score. And K covering
-            # the corpus, because a wide page shows the whole fused set,
-            # whose tail is approximate while the vector field is HNSW.
+            # the corpus, because a wide page shows the whole fused set.
             self.hybrid(key_type, "@title:alpha", tail=sort,
                         limit=("0", "100"), knn=("2", ["K", "40"]),
                         vector_score_as="vector_score")

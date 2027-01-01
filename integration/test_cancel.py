@@ -20,7 +20,9 @@ def canceller(client, client_id):
     client.execute_command("client kill id ", client_id)
 
 
-def search_command(index: str, filter: Union[int, None], enable_partial_results: bool = True, enable_consistency: bool = False) -> list[str]:
+def search_command(index: str, filter: Union[int, None], enable_partial_results: bool = True, enable_consistency: bool = False, timeout_ms: Union[int, None] = None) -> list[str]:
+    """Pass `timeout_ms` only to test the deadline itself: a short one can
+    expire on a search that should succeed, or beat ForceTimeout."""
     predicate = "*" if filter is None else f"(@n:[0 {filter}])"
     return [
         "FT.SEARCH",
@@ -30,8 +32,7 @@ def search_command(index: str, filter: Union[int, None], enable_partial_results:
         "2",
         "BLOB",
         float_to_bytes([10.0, 10.0, 10.0]),
-        "TIMEOUT",
-        "10",
+        *([] if timeout_ms is None else ["TIMEOUT", str(timeout_ms)]),
         "SOMESHARDS" if enable_partial_results else "ALLSHARDS",
         "CONSISTENT" if enable_consistency else "INCONSISTENT"
     ]
@@ -45,22 +46,24 @@ def search(
     filter: Union[int, None] = None,
     enable_partial_results: bool = True,
     expect_consistency_error = False,
-    enable_consistency: bool = False
+    enable_consistency: bool = False,
+    timeout_ms: Union[int, None] = None
 ) -> list[tuple[str, float]]:
-    print("Search command: ", search_command(index, filter, enable_partial_results, enable_consistency))
+    command = search_command(index, filter, enable_partial_results, enable_consistency, timeout_ms)
+    print("Search command: ", command)
     if expect_consistency_error:
         try:
-            x = client.execute_command(*search_command(index, filter, enable_partial_results, enable_consistency))
+            x = client.execute_command(*command)
             assert False, "Expected error, but got result: " + str(x)
         except ResponseError as e:
             print(e)
             assert str(e) == "Index or slot consistency check failed"
         return []
     elif not timeout:
-        return client.execute_command(*search_command(index, filter, enable_partial_results, enable_consistency))
+        return client.execute_command(*command)
     else:
         try:
-            x = client.execute_command(*search_command(index, filter, enable_partial_results, enable_consistency))
+            x = client.execute_command(*command)
             assert False, "Expected timeout, but got result: " + str(x)
         except ResponseError as e:
             assert str(e) == "Search operation cancelled due to timeout"
@@ -280,19 +283,22 @@ class TestCancelCMD(ValkeySearchTestCaseDebugMode):
             client.execute_command("FT._DEBUG CONTROLLED_VARIABLE SET ForceTimeout no")
             == b"OK"
         )
+        # The worker reaches this pausepoint even if it starts after the
+        # deadline, so the Valkey timeout always finds the search unfinished.
+        pausepoint = "background_search_completing"
         assert (
-            client.execute_command("FT._DEBUG PAUSEPOINT SET Cancel")
+            client.execute_command("FT._DEBUG", "PAUSEPOINT", "SET", pausepoint)
             == b"OK"
         )
-        assert(client.execute_command("FT._DEBUG PAUSEPOINT LIST") == [b"Cancel", []])
+        assert(client.execute_command("FT._DEBUG PAUSEPOINT LIST") == [pausepoint.encode(), []])
 
-        hnsw_result = search(client, "hnsw", True, 2, enable_partial_results=False)
-        waiters.wait_for_true(lambda: client.execute_command("FT._DEBUG PAUSEPOINT TEST Cancel") > 0)
+        hnsw_result = search(client, "hnsw", True, 2, enable_partial_results=False, timeout_ms=10)
+        waiters.wait_for_true(lambda: pausepoint_hit(client, pausepoint))
         w = client.execute_command("FT._DEBUG PAUSEPOINT LIST")
-        assert(w[0] == b'Cancel')
+        assert(w[0] == pausepoint.encode())
         assert(len(w[1]) > 0)
         assert (
-            client.execute_command("FT._DEBUG PAUSEPOINT RESET Cancel")
+            client.execute_command("FT._DEBUG", "PAUSEPOINT", "RESET", pausepoint)
             == b"OK"
         )
         assert(client.execute_command("FT._DEBUG PAUSEPOINT LIST") == [])

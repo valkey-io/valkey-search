@@ -10,6 +10,7 @@
 #include <cmath>
 #include <ctime>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <system_error>
 
@@ -1239,6 +1240,21 @@ Value FuncConcat(const absl::InlinedVector<Value, 4>& values) {
   return Value(std::move(result));
 }
 
+// Converts a timestamp to UTC calendar time. Returns false when the timestamp
+// can't be represented: NaN, out of range for time_t, or with a year that
+// doesn't fit in an int. In the last case gmtime_r fails without filling in
+// all the fields, so the contents of `tm` must not be used.
+static bool TimestampToTm(double timestamp, struct ::tm& tm) {
+  // The minimum is a power of two, so it converts to double exactly.
+  constexpr double kMin =
+      static_cast<double>(std::numeric_limits<time_t>::min());
+  if (!(timestamp >= kMin && timestamp < -kMin)) {
+    return false;
+  }
+  time_t time = static_cast<time_t>(timestamp);
+  return ::gmtime_r(&time, &tm) != nullptr;
+}
+
 // Macro for the date-component extractors that still depend on gmtime_r.
 // Guards: timestamp must be a finite number. The negative-timestamp guard
 // is the 1.2.1 fix (gated via DateNegativeTsReturnsNil); the finite guard
@@ -1257,9 +1273,10 @@ Value FuncConcat(const absl::InlinedVector<Value, 4>& values) {
     if (*ts < 0 && DateNegativeTsReturnsNil()) {                 \
       return Value(Value::Nil("timestamp is before the epoch")); \
     }                                                            \
-    time_t time = (time_t) * ts;                                 \
     struct ::tm tm = {};                                         \
-    gmtime_r(&time, &tm);                                        \
+    if (!TimestampToTm(*ts, tm)) {                               \
+      return Value(Value::Nil("timestamp is out of range"));     \
+    }                                                            \
     return Value(double(tm.field + (adjustment)));               \
   }
 
@@ -1321,8 +1338,9 @@ Value FuncTimefmt(const Value& ts, const Value& fmt) {
   // a view into storage that isn't NUL-terminated (e.g. a substring), so copy.
   std::string fmt_z(*fmtstr);
   struct tm tm = {};
-  time_t timestamp = (time_t)*timestampd;
-  ::gmtime_r(&timestamp, &tm);
+  if (!TimestampToTm(*timestampd, tm)) {
+    return Value(Value::Nil("timefmt: timestamp is out of range"));
+  }
 
   // strftime() returns 0 both when the buffer is too small and when the format
   // legitimately produces no output, and the two are indistinguishable. The
@@ -1385,9 +1403,10 @@ Value FuncMonth(const Value& o) {
   if (*tsd < 0 && DateNegativeTsReturnsNil()) {
     return Value(Value::Nil("month: timestamp is before the epoch"));
   }
-  time_t ts = (time_t)(*tsd);
   struct tm tm = {};
-  gmtime_r(&ts, &tm);
+  if (!TimestampToTm(*tsd, tm)) {
+    return Value(Value::Nil("month: timestamp is out of range"));
+  }
   tm.tm_sec = 0;
   tm.tm_min = 0;
   tm.tm_hour = 0;

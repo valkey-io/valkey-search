@@ -348,6 +348,25 @@ TEST_F(ValueTest, timetest) {
   }
 }
 
+TEST_F(ValueTest, time_out_of_range) {
+  // 1e17 fits in time_t but its year doesn't fit in an int, so gmtime_r fails.
+  // 1e19 doesn't fit in time_t.
+  for (double ts : {1e17, 1e19, -1e17, -1e19, std::nan("")}) {
+    EXPECT_TRUE(FuncYear(Value(ts)).IsNil()) << ts;
+    EXPECT_TRUE(FuncDayofmonth(Value(ts)).IsNil()) << ts;
+    EXPECT_TRUE(FuncDayofyear(Value(ts)).IsNil()) << ts;
+    EXPECT_TRUE(FuncMonthofyear(Value(ts)).IsNil()) << ts;
+    EXPECT_TRUE(FuncMonth(Value(ts)).IsNil()) << ts;
+    EXPECT_TRUE(FuncTimefmt(Value(ts), Value("%FT%TZ")).IsNil()) << ts;
+  }
+
+  // Large timestamps that can be represented still work.
+  Value year_10000(253402300800.0);
+  EXPECT_EQ(FuncYear(year_10000), Value(10000));
+  EXPECT_EQ(FuncDayofmonth(year_10000), Value(1));
+  EXPECT_EQ(FuncTimefmt(year_10000, Value("%F")), Value("10000-01-01"));
+}
+
 // Walk every COMPATIBILITY_FIX site in value.cc through both branches and
 // verify the result actually differs as documented. Pin emulate-release
 // explicitly per phase rather than relying on the runtime default.

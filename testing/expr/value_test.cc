@@ -362,9 +362,10 @@ TEST_F(ValueTest, time_out_of_range) {
 
   // Large timestamps that can be represented still work.
   Value year_10000(253402300800.0);
-  EXPECT_EQ(FuncYear(year_10000), Value(10000));
-  EXPECT_EQ(FuncDayofmonth(year_10000), Value(1));
-  EXPECT_EQ(FuncTimefmt(year_10000, Value("%F")), Value("10000-01-01"));
+  // Compare the contents, since a nil Value compares equal to anything.
+  EXPECT_EQ(FuncYear(year_10000).AsDouble(), 10000.0);
+  EXPECT_EQ(FuncDayofmonth(year_10000).AsDouble(), 1.0);
+  EXPECT_EQ(FuncTimefmt(year_10000, Value("%F")).AsString(), "10000-01-01");
 }
 
 // Walk every COMPATIBILITY_FIX site in value.cc through both branches and

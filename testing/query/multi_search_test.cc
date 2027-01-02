@@ -305,10 +305,12 @@ TEST_F(MultiSearchFanoutTest, RemoteTargetsBracketIpv6) {
   targets[1].socket_address = {.primary_endpoint = "2001:db8::5", .port = 6379};
 
   auto mock_client = std::make_shared<coordinator::MockClient>();
-  EXPECT_CALL(*mock_client, MultiSearchIndexPartition(testing::_, testing::_))
+  EXPECT_CALL(*mock_client,
+              MultiSearchIndexPartition(testing::_, testing::_, testing::_))
       .WillRepeatedly(
           [](std::unique_ptr<coordinator::MultiSearchIndexPartitionRequest> req,
-             coordinator::MultiSearchIndexPartitionCallback done) {
+             coordinator::MultiSearchIndexPartitionCallback done,
+             cancel::Token) {
             coordinator::MultiSearchIndexPartitionResponse response;
             response.add_sub_responses();
             done(grpc::Status::OK, response);

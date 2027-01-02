@@ -7,15 +7,19 @@
 
 #include "src/coordinator/client.h"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "src/coordinator/coordinator.pb.h"
 #include "src/metrics.h"
+#include "src/utils/cancel.h"
+#include "vmsdk/src/testing_infra/module.h"
 #include "vmsdk/src/testing_infra/utils.h"
 
 namespace valkey_search::coordinator {
@@ -71,11 +75,11 @@ class FakeCoordinatorAsync final
   }
 
   void MultiSearchIndexPartition(
-      ::grpc::ClientContext *, const MultiSearchIndexPartitionRequest *,
+      ::grpc::ClientContext *context,
+      const MultiSearchIndexPartitionRequest *request,
       MultiSearchIndexPartitionResponse *response,
       std::function<void(::grpc::Status)> done) override {
-    *response = multi_search_response;
-    done(multi_search_status);
+    done(on_multi_search(*context, *request, *response));
   }
 
   void MultiSearchIndexPartition(::grpc::ClientContext *,
@@ -89,8 +93,10 @@ class FakeCoordinatorAsync final
   grpc::Status search_status = grpc::Status::OK;
   InfoIndexPartitionResponse info_response;
   grpc::Status info_status = grpc::Status::OK;
-  MultiSearchIndexPartitionResponse multi_search_response;
-  grpc::Status multi_search_status = grpc::Status::OK;
+  std::function<grpc::Status(const grpc::ClientContext &,
+                             const MultiSearchIndexPartitionRequest &,
+                             MultiSearchIndexPartitionResponse &)>
+      on_multi_search;
 };
 
 class FakeCoordinatorStub final : public Coordinator::StubInterface {
@@ -200,6 +206,98 @@ class FakeCoordinatorStub final : public Coordinator::StubInterface {
 };
 
 }  // namespace
+
+class SearchRetryTest : public vmsdk::ValkeyTest {
+ protected:
+  void SetUp() override {
+    vmsdk::ValkeyTest::SetUp();
+    ON_CALL(*kMockValkeyModule, Milliseconds()).WillByDefault([this] {
+      return now_ms_;
+    });
+  }
+
+  void RunSearch(const grpc::Status &first, const grpc::Status &last,
+                 int expected_attempts, uint64_t elapsed_ms = 300,
+                 bool cancel_query = false) {
+    auto request = std::make_unique<MultiSearchIndexPartitionRequest>();
+    for (const char *query : {"text", "vector"}) {
+      auto *arm = request->add_sub_requests();
+      arm->set_timeout_ms(1000);
+      arm->set_query(query);
+      arm->set_slot_fingerprint(42);
+      arm->mutable_index_fingerprint_version()->set_version(7);
+    }
+
+    auto token = cancel::Make(1000, nullptr);
+    now_ms_ += 200;  // Spent in the coordinator before dispatch.
+    int attempts = 0;
+    auto stub = std::make_unique<FakeCoordinatorStub>();
+    stub->async_stub()->on_multi_search =
+        [&](const grpc::ClientContext &context, const auto &req, auto &resp) {
+          if (++attempts == 1) {
+            now_ms_ += elapsed_ms;
+            if (cancel_query) {
+              token.Cancel();
+            }
+            return first;
+          }
+          EXPECT_EQ(req.sub_requests_size(), 2);
+          EXPECT_EQ(req.sub_requests(0).query(), "text");
+          EXPECT_EQ(req.sub_requests(1).query(), "vector");
+          for (const auto &arm : req.sub_requests()) {
+            EXPECT_EQ(arm.timeout_ms(), 800 - elapsed_ms);
+            EXPECT_EQ(arm.slot_fingerprint(), 42);
+            EXPECT_EQ(arm.index_fingerprint_version().version(), 7);
+            if (last.ok()) {
+              resp.add_sub_responses();
+            }
+          }
+          const auto remaining = std::chrono::milliseconds(800 - elapsed_ms);
+          EXPECT_LE(context.deadline(),
+                    std::chrono::system_clock::now() + remaining);
+          return last;
+        };
+
+    ClientImpl client(nullptr, "shard", std::move(stub));
+    int completions = 0;
+    client.MultiSearchIndexPartition(
+        std::move(request),
+        [&](grpc::Status status, MultiSearchIndexPartitionResponse &response) {
+          ++completions;
+          EXPECT_EQ(status.error_code(), last.error_code());
+          EXPECT_EQ(status.error_message(), last.error_message());
+          if (last.ok()) {
+            EXPECT_EQ(response.sub_responses_size(), 2);
+          }
+        },
+        token);
+    EXPECT_EQ(attempts, expected_attempts);
+    EXPECT_EQ(completions, 1);
+  }
+
+  long long now_ms_{100};
+  const grpc::Status mismatch_{grpc::FAILED_PRECONDITION,
+                               "Slot fingerprint mismatch"};
+};
+
+TEST_F(SearchRetryTest, RetriesWholeShardWithinOriginalQueryDeadline) {
+  RunSearch(mismatch_, grpc::Status::OK, 2);
+  RunSearch(mismatch_, grpc::Status::OK, 2, /*elapsed_ms=*/799);
+}
+
+TEST_F(SearchRetryTest, PersistentMismatchReturnsErrorAfterOneRetry) {
+  RunSearch(mismatch_, mismatch_, 2);
+}
+
+TEST_F(SearchRetryTest, NoRetryAfterDeadlineOrCancellation) {
+  RunSearch(mismatch_, mismatch_, 1, /*elapsed_ms=*/800);
+  RunSearch(mismatch_, mismatch_, 1, /*elapsed_ms=*/1, /*cancel_query=*/true);
+}
+
+TEST_F(SearchRetryTest, DoesNotRetryQueueRejection) {
+  const grpc::Status busy(grpc::RESOURCE_EXHAUSTED, "queue full");
+  RunSearch(busy, busy, 1);
+}
 
 // Test to verify the byte counting functionality in client.cc
 class ClientByteCountingTest : public vmsdk::ValkeyTest {

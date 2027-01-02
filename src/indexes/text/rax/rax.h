@@ -265,6 +265,26 @@ typedef enum {
     SUBTRACT
 } item_count_op;
 
+/* Node layout math, shared by the macros in rax.c and by Rax::PathIterator in
+ * rax_wrapper.cc. The _Static_assert next to raxPadding in rax.c guards it. */
+
+/* Padding after the 'nodesize' characters of a node. See raxPadding. */
+static inline size_t raxNodePadding(size_t nodesize) {
+    return (sizeof(void *) - ((nodesize + 4) % sizeof(void *))) & (sizeof(void *) - 1);
+}
+
+/* Child pointers of a node. A compressed node has exactly one. */
+static inline raxNode **raxNodeChildren(raxNode *n) {
+    return (raxNode **)(n->data + n->size + raxNodePadding(n->size));
+}
+
+/* Total size of a node, including the value pointer if it has one. */
+static inline size_t raxNodeLength(const raxNode *n) {
+    return sizeof(raxNode) + n->size + raxNodePadding(n->size) +
+           (n->iscompr ? sizeof(raxNode *) : sizeof(raxNode *) * n->size) +
+           ((n->iskey && !n->isnull) * sizeof(void *));
+}
+
 /* Callback type for raxMutate. Receives current value (NULL if key doesn't
  * exist) and the passed through caller context. Returns new value (NULL to
  * delete the key). */

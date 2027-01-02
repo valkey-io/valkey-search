@@ -149,7 +149,7 @@ static inline void raxStackFree(raxStack *ts) {
  * 'nodesize'. The padding is needed to store the child pointers to aligned
  * addresses. Note that we add 4 to the node size because the node has a four
  * bytes header. */
-#define raxPadding(nodesize) ((sizeof(void *) - (((nodesize) + 4) % sizeof(void *))) & (sizeof(void *) - 1))
+#define raxPadding(nodesize) raxNodePadding(nodesize) // SEARCH
 _Static_assert(offsetof(raxNode, data) == sizeof(raxNode) && // SEARCH
                    sizeof(raxNode) % sizeof(void *) == 4 % sizeof(void *), // SEARCH
                "raxPadding assumes a header that is 4 mod pointer size"); // SEARCH
@@ -161,15 +161,12 @@ _Static_assert(offsetof(raxNode, data) == sizeof(raxNode) && // SEARCH
                   (((n)->iskey && !(n)->isnull) ? sizeof(void *) : 0)))
 
 /* Return the pointer to the first child pointer. */
-#define raxNodeFirstChildPtr(n) ((raxNode **)((n)->data + (n)->size + raxPadding((n)->size)))
+#define raxNodeFirstChildPtr(n) raxNodeChildren(n) // SEARCH
 
-/* Return the current total size of the node. Note that the second line
- * computes the padding after the string of characters, needed in order to
- * save pointers to aligned addresses. */
-#define raxNodeCurrentLength(n)                                           \
-    (sizeof(raxNode) + (n)->size + raxPadding((n)->size) +                \
-     ((n)->iscompr ? sizeof(raxNode *) : sizeof(raxNode *) * (n)->size) + \
-     (((n)->iskey && !(n)->isnull) * sizeof(void *)))
+/* Return the current total size of the node, including the padding after the
+ * string of characters, needed in order to save pointers to aligned
+ * addresses. */
+#define raxNodeCurrentLength(n) raxNodeLength(n) // SEARCH
 
 /* Allocate a new non compressed node with the specified number of children.
  * If datafield is true, the allocation is made large enough to hold the
